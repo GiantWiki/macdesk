@@ -1257,10 +1257,15 @@ fn try_restore_pid_window(pid: u32) -> bool {
     }
 }
 
-fn try_restore_matching_exe_window(target_exe_low: &str, target_norm: &str) -> bool {
+fn try_restore_matching_exe_window(
+    target_exe_low: &str,
+    target_norm: &str,
+    visible_only: bool,
+) -> bool {
     struct Ctx<'a> {
         target_exe_low: &'a str,
         target_norm: &'a str,
+        visible_only: bool,
         pid_exe_cache: HashMap<u32, String>,
         best_hwnd: HWND,
         best_pid: u32,
@@ -1269,6 +1274,9 @@ fn try_restore_matching_exe_window(target_exe_low: &str, target_norm: &str) -> b
     unsafe extern "system" fn enum_cb(hwnd: HWND, lp: LPARAM) -> BOOL {
         unsafe {
             let ctx = &mut *(lp.0 as *mut Ctx<'_>);
+            if ctx.visible_only && !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             if pid == 0 {
@@ -1278,7 +1286,10 @@ fn try_restore_matching_exe_window(target_exe_low: &str, target_norm: &str) -> b
                 .pid_exe_cache
                 .entry(pid)
                 .or_insert_with(|| query_pid_exe(pid));
-            if !wake_exe_matches(exe, ctx.target_exe_low, ctx.target_norm) {
+            if !wake_exe_matches(exe, ctx.target_exe_low, ctx.target_norm)
+                || (ctx.visible_only
+                    && !crate::windows::is_live_app_window(hwnd_to_isize(hwnd), pid))
+            {
                 return BOOL(1);
             }
             let score = score_restorable_window(hwnd);
@@ -1293,6 +1304,7 @@ fn try_restore_matching_exe_window(target_exe_low: &str, target_norm: &str) -> b
     let mut ctx = Ctx {
         target_exe_low,
         target_norm,
+        visible_only,
         pid_exe_cache: HashMap::new(),
         best_hwnd: HWND::default(),
         best_pid: 0,
@@ -1303,9 +1315,60 @@ fn try_restore_matching_exe_window(target_exe_low: &str, target_norm: &str) -> b
         if ctx.best_hwnd.0.is_null() {
             return false;
         }
+        if visible_only {
+            // A denied foreground request is still handled. Only a stale window
+            // should fall through to the client's own activation entry.
+            return crate::windows::focus_live_app_window(
+                hwnd_to_isize(ctx.best_hwnd),
+                ctx.best_pid,
+                None,
+            )
+            .is_some();
+        }
         activate_restored_window(ctx.best_hwnd, ctx.best_pid);
         true
     }
+}
+
+// Only one worker may send a tray gesture or launch fallback for a given chat client.
+// Do not hold the set lock while waiting on Explorer or a foreground handoff.
+fn with_chat_wake(group: &'static str, wake: impl FnOnce()) {
+    static ACTIVE: std::sync::LazyLock<parking_lot::Mutex<HashSet<&'static str>>> =
+        std::sync::LazyLock::new(Default::default);
+    struct Pending(&'static str);
+    impl Drop for Pending {
+        fn drop(&mut self) {
+            ACTIVE.lock().remove(self.0);
+        }
+    }
+    if ACTIVE.lock().insert(group) {
+        let _pending = Pending(group);
+        wake();
+    }
+}
+
+// A chat client may suspend its input controller while hiding via its own hotkey.
+// Keep discovery of hidden windows for tray icons, but let the client show its UI.
+fn try_wake_chat_app(
+    target_exe_low: &str,
+    target_norm: &str,
+    load_tray: impl FnOnce() -> Vec<TrayAppItem>,
+) -> bool {
+    if try_restore_matching_exe_window(target_exe_low, target_norm, true) {
+        return true;
+    }
+    // Win11 may only expose an XAML icon. Once a click is sent, the client owns
+    // the transition even if its window does not take focus immediately. If the
+    // icon is unavailable, false delegates to the original shortcut or executable.
+    load_tray()
+        .iter()
+        .find(|item| {
+            !item.is_system && wake_exe_matches(&item.exe_path, target_exe_low, target_norm)
+        })
+        .is_some_and(|item| {
+            // An in-flight UI Automation request can still deliver its click after a timeout.
+            send_tray_click(item, false, crate::windows::get_cursor_pos()).unwrap_or(true)
+        })
 }
 
 /// Smartly wakes an already-running tray / background-resident app (WeChat / Weixin / QQ /
@@ -1318,14 +1381,13 @@ fn try_restore_matching_exe_window(target_exe_low: &str, target_norm: &str) -> b
 /// Strategy:
 /// 1. Resolve `.lnk` shortcut to the real target `.exe` (with WeChat/Weixin & QQ/QQNT alias normalization).
 /// 2. Skip multi-window apps (browsers, terminals, Explorer, code editors) so they still launch fresh windows.
-/// 3. Pass 1: Match live system tray icons (`list_tray_items()`) and trigger a native tray click.
-/// 4. Pass 2 (Win11 XAML overflow fallback): Scan `EnumWindows` for a hidden/minimized main window
-///    belonging to the same app (including frameless Qt/Electron/DirectUI windows) and restore it cleanly.
-pub fn try_wake_running_app(path: &str) -> bool {
+/// 3. Let chat clients handle hidden windows through their own tray or launch entry.
+/// 4. Keep legacy tray and main-window restoration for other resident applications.
+pub(crate) fn wake_or_launch(path: &str, launch: impl FnOnce()) {
     let shortcut = resolve_shortcut(path);
     // Launch arguments may request a specific document/profile or a new window.
     if shortcut.as_ref().is_some_and(|r| !r.arguments.is_empty()) {
-        return false;
+        return launch();
     }
     let resolved = shortcut
         .filter(|r| !r.target_path.is_empty())
@@ -1335,10 +1397,20 @@ pub fn try_wake_running_app(path: &str) -> bool {
     let stem = exe_stem_lower(&resolved);
     let target_norm = normalize_wake_app_stem(&stem);
 
-    if target_norm.is_empty() || is_multi_window_launch_app(target_norm) {
-        return false;
+    if is_multi_window_launch_app(target_norm) {
+        launch();
+    } else if let Some(group) = crate::windows::tray_chat_group_for_exe_path(target_norm) {
+        with_chat_wake(group, || {
+            if !try_wake_chat_app(&target_exe_low, target_norm, list_tray_items) {
+                launch();
+            }
+        });
+    } else if !try_wake_other_app(&target_exe_low, target_norm) {
+        launch();
     }
+}
 
+fn try_wake_other_app(target_exe_low: &str, target_norm: &str) -> bool {
     // Pass 1: Native Win10 / classic ToolbarWindow32 tray icon click ONLY when legacy toolbars
     // exist! Skips the expensive 2048-PID EnumProcesses + Win11 NotifyIconSettings registry scan
     // on every Dock app click on Windows 11 22H2/23H2/24H2!
@@ -1346,7 +1418,7 @@ pub fn try_wake_running_app(path: &str) -> bool {
         let tray_items = list_tray_items();
         if let Some(item) = tray_items
             .iter()
-            .find(|it| !it.is_system && wake_exe_matches(&it.exe_path, &target_exe_low, target_norm))
+            .find(|it| !it.is_system && wake_exe_matches(&it.exe_path, target_exe_low, target_norm))
         {
             let sent = click_tray_item(item, false);
             if sent {
@@ -1355,7 +1427,7 @@ pub fn try_wake_running_app(path: &str) -> bool {
                 // screenshot tools and background utilities intentionally don't take focus.
                 std::thread::sleep(std::time::Duration::from_millis(75));
                 if !is_pid_foreground(item.pid) && !try_restore_pid_window(item.pid) {
-                    let _ = try_restore_matching_exe_window(&target_exe_low, target_norm);
+                    let _ = try_restore_matching_exe_window(target_exe_low, target_norm, false);
                 }
                 return true;
             }
@@ -1363,7 +1435,7 @@ pub fn try_wake_running_app(path: &str) -> bool {
     }
 
     // Pass 2: Fast EnumWindows wake for Win11 XAML overflow tray & hidden-window apps
-    try_restore_matching_exe_window(&target_exe_low, target_norm)
+    try_restore_matching_exe_window(target_exe_low, target_norm, false)
 }
 
 fn is_pid_foreground(pid: u32) -> bool {
@@ -1431,10 +1503,18 @@ pub fn click_tray_item(item: &TrayAppItem, right_click: bool) -> bool {
     click_tray_item_at(item, right_click, crate::windows::get_cursor_pos())
 }
 
-pub fn click_tray_item_at(item: &TrayAppItem, right_click: bool, (x, y): (i32, i32)) -> bool {
+pub fn click_tray_item_at(item: &TrayAppItem, right_click: bool, pos: (i32, i32)) -> bool {
+    send_tray_click(item, right_click, pos).unwrap_or(false)
+}
+
+fn send_tray_click(item: &TrayAppItem, right_click: bool, (x, y): (i32, i32)) -> Option<bool> {
     unsafe {
         let hwnd = hwnd_from_isize(item.hwnd);
-        if item.callback_msg == 0 || hwnd.0.is_null() || !IsWindow(Some(hwnd)).as_bool() {
+        if item.callback_msg == 0
+            || hwnd.0.is_null()
+            || !IsWindow(Some(hwnd)).as_bool()
+            || (item.pid != 0 && !crate::windows::window_belongs_to_process(item.hwnd, item.pid))
+        {
             return crate::native_tray::invoke_native_tray_icon(item, right_click);
         }
         let mut pid = item.pid;
@@ -1460,10 +1540,10 @@ pub fn click_tray_item_at(item: &TrayAppItem, right_click: bool, (x, y): (i32, i
                 PostMessageW(Some(hwnd), item.callback_msg, wp_v3, LPARAM(ev as isize))
             };
             if sent.is_err() {
-                return false;
+                return Some(false);
             }
         }
-        true
+        Some(true)
     }
 }
 
@@ -1570,6 +1650,138 @@ mod tests {
                 score, 0,
                 "do not show a renderer host as the chat application's main window"
             );
+        }
+    }
+
+    #[test]
+    fn overlapping_chat_clicks_only_dispatch_once_and_allow_a_later_retry() {
+        use std::sync::mpsc::sync_channel;
+        use std::time::Duration;
+
+        let group = crate::windows::tray_chat_group_for_exe_path("Weixin.exe").unwrap();
+        let alias = crate::windows::tray_chat_group_for_exe_path("WeChat.exe").unwrap();
+        let (started, waiting) = sync_channel(1);
+        let (release, blocked) = sync_channel(1);
+        let first = std::thread::spawn(move || {
+            with_chat_wake(group, || {
+                started.send(()).unwrap();
+                blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+            });
+        });
+        waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+        with_chat_wake(alias, || panic!("duplicate activation or launch"));
+        let mut calls = Vec::new();
+        with_chat_wake("qq", || calls.push("qq"));
+        release.send(()).unwrap();
+        first.join().unwrap();
+        with_chat_wake(alias, || calls.push(alias));
+        assert_eq!(calls, ["qq", "wechat"]);
+    }
+
+    #[test]
+    fn hidden_chat_window_needs_its_own_activation_before_it_accepts_input() {
+        use windows::Win32::Foundation::LRESULT;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, MSG,
+            PM_REMOVE, PeekMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SendMessageW,
+            SetWindowLongPtrW, ShowWindow, UnregisterClassW, WINDOW_EX_STYLE, WM_APP, WM_CHAR,
+            WM_HOTKEY, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        };
+        const TRAY: u32 = WM_APP + 73;
+        // Model a client whose own hotkey/tray handler must resume input. SW_SHOW alone
+        // cannot transition the client's internal state. No global hotkey is registered.
+        unsafe extern "system" fn client(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            unsafe {
+                match msg {
+                    WM_HOTKEY => {
+                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    TRAY if lp.0 as u32 == WM_LBUTTONUP => {
+                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1);
+                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    }
+                    WM_CHAR => return LRESULT(GetWindowLongPtrW(hwnd, GWLP_USERDATA)),
+                    _ => return DefWindowProcW(hwnd, msg, wp, lp),
+                }
+                LRESULT(0)
+            }
+        }
+        unsafe {
+            let class = to_wide("mmui::MainWindow");
+            let module = GetModuleHandleW(None).unwrap();
+            assert_ne!(
+                RegisterClassW(&WNDCLASSW {
+                    lpfnWndProc: Some(client),
+                    hInstance: module.into(),
+                    lpszClassName: PCWSTR(class.as_ptr()),
+                    ..Default::default()
+                }),
+                0
+            );
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(class.as_ptr()),
+                PCWSTR::null(),
+                WS_OVERLAPPEDWINDOW,
+                100,
+                100,
+                480,
+                320,
+                None,
+                None,
+                Some(module.into()),
+                None,
+            )
+            .unwrap();
+            let pid = GetCurrentProcessId();
+            let item = TrayAppItem {
+                hwnd: hwnd_to_isize(hwnd),
+                pid,
+                callback_msg: TRAY,
+                uid: 42,
+                ..Default::default()
+            };
+            let accepts_input = || SendMessageW(hwnd, WM_CHAR, Some(WPARAM(65)), None).0 != 0;
+            SendMessageW(hwnd, TRAY, None, Some(LPARAM(WM_LBUTTONUP as isize)));
+            assert!(IsWindowVisible(hwnd).as_bool() && accepts_input());
+            SendMessageW(hwnd, WM_HOTKEY, None, None);
+            assert!(!IsWindowVisible(hwnd).as_bool() && !accepts_input());
+            // Exact fixture path only. Never look for another user's WeChat installation.
+            let exe = query_pid_exe(pid).to_ascii_lowercase();
+            assert!(!exe.is_empty());
+            // With no icon the caller must launch the original shortcut. A real
+            // tray scan must still be able to discover this hidden main window.
+            assert!(score_restorable_window(hwnd) > 0);
+            let forced = try_wake_chat_app(&exe, "", Vec::new);
+            // ShowWindowAsync posts to the owning UI thread. Drain only this fixture.
+            let mut pending = MSG::default();
+            while PeekMessageW(&mut pending, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&pending);
+            }
+            let stale = IsWindowVisible(hwnd).as_bool() && !accepts_input();
+            let item = TrayAppItem {
+                exe_path: exe.clone(),
+                ..item
+            };
+            assert!(try_wake_chat_app(&exe, "", || vec![item]));
+            assert!(
+                !IsWindowVisible(hwnd).as_bool(),
+                "the tray callback is still queued"
+            );
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, Some(hwnd), TRAY, TRAY, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+            let resumed = IsWindowVisible(hwnd).as_bool() && accepts_input();
+            let _ = DestroyWindow(hwnd);
+            let _ = UnregisterClassW(PCWSTR(class.as_ptr()), Some(module.into()));
+            assert!(
+                !forced && !stale,
+                "forced={forced}, visible without input={stale}"
+            );
+            assert!(resumed, "the client must own both visibility and input");
         }
     }
 

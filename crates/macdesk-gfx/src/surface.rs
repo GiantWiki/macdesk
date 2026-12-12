@@ -337,17 +337,17 @@ unsafe fn apply_ime_position(hwnd: HWND, px: i32, py: i32, ph: i32) {
 
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CreateCaret, CreateWindowExW, DefWindowProcW, DestroyCaret, DestroyWindow,
-    GetWindowLongPtrW, GetWindowRect, LoadCursorW, RegisterClassExW, RegisterWindowMessageW,
-    SetCaretPos, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, ShowWindowAsync, CS_DBLCLKS, GWLP_USERDATA, GWL_EXSTYLE, HWND_BOTTOM,
-    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DROPFILES, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_USER, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    BringWindowToTop, CS_DBLCLKS, CreateCaret, CreateWindowExW, DefWindowProcW, DestroyCaret,
+    DestroyWindow, GWL_EXSTYLE, GWLP_USERDATA, GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM,
+    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IsIconic, IsWindowVisible, LWA_ALPHA,
+    LoadCursorW, RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetCaretPos, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE,
+    WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
+    WM_USER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 const HTTRANSPARENT: isize = -1;
 
@@ -1160,6 +1160,46 @@ impl ComposedWindow {
         }
     }
 
+    /// The shell can hide or minimize a widget without changing our requested visibility.
+    /// Restore its normal bounds without activating it, then let the caller re-anchor and repaint.
+    pub fn restore_desktop_visibility(&self) -> bool {
+        if !self.desktop_layer || !self.visible {
+            return false;
+        }
+        unsafe {
+            let visible = IsWindowVisible(self.hwnd).as_bool();
+            let restore = !visible || IsIconic(self.hwnd).as_bool();
+            if restore {
+                if visible {
+                    // Hide the minimized icon first so restoring it cannot take focus.
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                if !IsWindowVisible(self.hwnd).as_bool() || IsIconic(self.hwnd).as_bool() {
+                    return false;
+                }
+            }
+
+            // Show Desktop can clear IsIconic but leave the minimized icon's rectangle.
+            // set_bounds would skip this repair because our cached layout hasn't changed.
+            let expected = self.screen_rect();
+            let mut actual = RECT::default();
+            if GetWindowRect(self.hwnd, &mut actual).is_ok() && actual != expected {
+                return SetWindowPos(
+                    self.hwnd,
+                    None,
+                    expected.left,
+                    expected.top,
+                    expected.right - expected.left,
+                    expected.bottom - expected.top,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                )
+                .is_ok();
+            }
+            restore
+        }
+    }
+
     pub fn show(&mut self) {
         if self.visible {
             return;
@@ -1195,8 +1235,14 @@ impl ComposedWindow {
         self.visible = true;
         unsafe {
             let z = if self.topmost { HWND_TOPMOST } else { HWND_TOP };
-            let _ = ShowWindowAsync(self.hwnd, SW_RESTORE);
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            // This window belongs to the UI thread. A posted restore can run after
+            // a click in the same frame already minimized or closed the window.
+            let cmd = if IsIconic(self.hwnd).as_bool() {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            };
+            let _ = ShowWindow(self.hwnd, cmd);
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(z),
@@ -1679,6 +1725,87 @@ mod tests {
         let filtered = all_ones & !ISC_SHOWUICOMPOSITIONWINDOW;
         assert_eq!((filtered as u64) & 0xFFFF_FFFF, 0x7FFF_FFFF);
         assert_eq!((filtered as u64) >> 32, 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn visible_widget_with_minimized_bounds_recovers_without_taking_focus() -> anyhow::Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+        let mut win = ComposedWindow::new(
+            "MacDesk Widget Bounds Test",
+            WindowSpec {
+                x: 120,
+                y: 160,
+                width: 180,
+                height: 170,
+                topmost: false,
+                no_activate: true,
+                accept_drops: false,
+                desktop_layer: true,
+            },
+        )?;
+        win.show();
+        let hwnd = win.hwnd();
+        let expected = win.screen_rect();
+        unsafe {
+            // The shell can clear IsIconic before it restores the normal rectangle.
+            SetWindowPos(hwnd, None, 0, 1012, 160, 28, SWP_NOACTIVATE | SWP_NOZORDER)?;
+            assert!(IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool());
+            let mut actual = RECT::default();
+            GetWindowRect(hwnd, &mut actual)?;
+            assert_ne!(actual, expected);
+            assert!(win.restore_desktop_visibility());
+            GetWindowRect(hwnd, &mut actual)?;
+            assert_eq!(actual, expected);
+            assert_ne!(GetForegroundWindow(), hwnd);
+            assert!(!win.restore_desktop_visibility());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hiding_a_just_raised_window_survives_the_next_message_pump() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SW_SHOWMINNOACTIVE,
+        };
+        let mut win = ComposedWindow::new(
+            "MacDesk Preferences Visibility Test",
+            WindowSpec {
+                x: -32000,
+                y: -32000,
+                width: 180,
+                height: 120,
+                topmost: false,
+                no_activate: false,
+                accept_drops: false,
+                desktop_layer: false,
+            },
+        )
+        .expect("create window");
+        let hwnd = win.hwnd();
+        unsafe {
+            let pump = || {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+            };
+            // Clicking minimize on an inactive window raises it and hides it in the same frame.
+            win.bring_to_front();
+            pump();
+            win.bring_to_front();
+            win.hide_and_release();
+            assert!(!IsWindowVisible(hwnd).as_bool());
+            pump();
+            assert!(
+                !IsWindowVisible(hwnd).as_bool(),
+                "a queued restore undid the minimize"
+            );
+            let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            assert!(IsIconic(hwnd).as_bool());
+            win.bring_to_front();
+            assert!(IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool());
+        }
     }
 
     #[test]

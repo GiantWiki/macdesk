@@ -336,7 +336,10 @@ pub fn launch_async(
     std::thread::spawn(move || completed(launch(&target, &args)));
 }
 
-pub fn launch_async_on_monitor(
+/// Run tray discovery and activation on the launch thread. Win11 UI Automation
+/// can wait for Explorer, so it must not hold up the shared command worker.
+/// Report only actual launches to the caller, just as for a normal shortcut.
+pub fn wake_or_launch_async_on_monitor(
     target: &str,
     args: &str,
     monitor: Option<ScreenRect>,
@@ -344,7 +347,14 @@ pub fn launch_async_on_monitor(
 ) {
     let target = target.to_string();
     let args = args.to_string();
-    std::thread::spawn(move || completed(launch_on_monitor(&target, &args, monitor)));
+    std::thread::spawn(move || {
+        let launch = || completed(launch_on_monitor(&target, &args, monitor));
+        if args.is_empty() {
+            crate::traybridge::wake_or_launch(&target, launch);
+        } else {
+            launch();
+        }
+    });
 }
 
 fn visible_launch_windows(outcome: Option<&LaunchOutcome>, existing: &HashSet<isize>) -> HashSet<isize> {

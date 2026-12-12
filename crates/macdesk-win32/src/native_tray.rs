@@ -2,8 +2,8 @@ use crate::traybridge::native_tray_name_matches;
 use crate::util::to_wide;
 use macdesk_core::logger::Logger;
 use macdesk_core::state::TrayAppItem;
+use parking_lot::Mutex;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{
@@ -448,14 +448,30 @@ impl TrayAccess for UiaTrayAccess {
 
 // UI Automation belongs on a dedicated MTA thread. The command worker is STA and also
 // owns disk/audio commands; an unresponsive Explorer provider must not stall that queue.
-static UIA_BUSY: AtomicBool = AtomicBool::new(false);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrayRequest {
+    Activate(&'static str),
+    Other,
+}
 
-fn on_uia_thread(action: impl FnOnce() -> bool + Send + 'static) -> bool {
-    if UIA_BUSY
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-        .is_err()
+static UIA_BUSY: Mutex<Option<TrayRequest>> = Mutex::new(None);
+
+// None is reserved for a click that Explorer may still deliver to this client.
+// A different client's request was never dispatched and may use its shortcut.
+fn on_uia_thread(
+    request: TrayRequest,
+    action: impl FnOnce() -> bool + Send + 'static,
+) -> Option<bool> {
     {
-        return false;
+        let mut busy = UIA_BUSY.lock();
+        if let Some(active) = *busy {
+            return if active == request && request != TrayRequest::Other {
+                None
+            } else {
+                Some(false)
+            };
+        }
+        *busy = Some(request);
     }
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     let spawned = std::thread::Builder::new()
@@ -464,34 +480,37 @@ fn on_uia_thread(action: impl FnOnce() -> bool + Send + 'static) -> bool {
             struct ResetBusy;
             impl Drop for ResetBusy {
                 fn drop(&mut self) {
-                    UIA_BUSY.store(false, Ordering::Release);
+                    *UIA_BUSY.lock() = None;
                 }
             }
-            let _reset = ResetBusy;
-            unsafe {
-                if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
-                    let _ = sender.send(false);
-                    return;
+            let reset = ResetBusy;
+            let result = unsafe {
+                if CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() {
+                    let result = action();
+                    CoUninitialize();
+                    result
+                } else {
+                    false
                 }
-                let result = action();
-                CoUninitialize();
-                let _ = sender.send(result);
-            }
+            };
+            drop(reset);
+            let _ = sender.send(result);
         });
     if spawned.is_err() {
-        UIA_BUSY.store(false, Ordering::Release);
-        return false;
+        *UIA_BUSY.lock() = None;
+        return Some(false);
     }
     // A single in-flight request also bounds abandoned threads if a provider ignores
     // its COM timeouts. Subsequent requests fail safely instead of creating more workers.
-    receiver
-        .recv_timeout(Duration::from_secs(3))
-        .unwrap_or(false)
+    receiver.recv_timeout(Duration::from_secs(3)).ok()
 }
 
-pub(crate) fn invoke_native_tray_icon(item: &TrayAppItem, right: bool) -> bool {
+pub(crate) fn invoke_native_tray_icon(item: &TrayAppItem, right: bool) -> Option<bool> {
     let item = item.clone();
-    on_uia_thread(move || invoke_on_uia_thread(&item, right))
+    let request = crate::windows::tray_chat_group_for_exe_path(&item.exe_path)
+        .filter(|_| !right)
+        .map_or(TrayRequest::Other, TrayRequest::Activate);
+    on_uia_thread(request, move || invoke_on_uia_thread(&item, right))
 }
 
 fn invoke_on_uia_thread(item: &TrayAppItem, right: bool) -> bool {
@@ -520,7 +539,7 @@ fn invoke_on_uia_thread(item: &TrayAppItem, right: bool) -> bool {
 }
 
 pub(crate) fn reveal_native_tray_overflow(logger: Arc<Logger>) -> bool {
-    on_uia_thread(move || reveal_on_uia_thread(logger))
+    on_uia_thread(TrayRequest::Other, move || reveal_on_uia_thread(logger)).unwrap_or(false)
 }
 
 /// True while the Windows overflow flyout (classic or XAML) is on screen.
@@ -579,6 +598,33 @@ fn reveal_on_uia_thread(logger: Arc<Logger>) -> bool {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+
+    #[test]
+    fn busy_tray_suppresses_only_the_same_pending_client() {
+        use std::sync::mpsc::sync_channel;
+        let chat = TrayRequest::Activate("wechat");
+        let (started, waiting) = sync_channel(1);
+        let (release, blocked) = sync_channel(1);
+        let first = std::thread::spawn(move || {
+            on_uia_thread(chat, move || {
+                started.send(()).unwrap();
+                blocked.recv_timeout(Duration::from_secs(3)).is_ok()
+            })
+        });
+        waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(on_uia_thread(chat, || unreachable!()), None);
+        assert_eq!(
+            on_uia_thread(TrayRequest::Activate("qq"), || unreachable!()),
+            Some(false)
+        );
+        assert_eq!(
+            on_uia_thread(TrayRequest::Other, || unreachable!()),
+            Some(false)
+        );
+        release.send(()).unwrap();
+        assert_eq!(first.join().unwrap(), Some(true));
+        assert_eq!(on_uia_thread(chat, || false), Some(false));
+    }
 
     #[test]
     fn classic_explorer_chevron_is_recognized_without_relying_on_tooltip_language() {

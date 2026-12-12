@@ -44,6 +44,7 @@ pub enum ActivePopover {
         widget_id: String,
         anchor_x_phys: i32,
         anchor_y_phys: i32,
+        work: ScreenRect,
     },
     DockPreview {
         source_uid: String,
@@ -238,9 +239,16 @@ impl PopoverHost {
         self.dock_preview_hide_at = None;
         self.opened_at = Some(Instant::now());
         if self.dock_monitor != monitor {
-            let (x, y) = monitor.map_or((0, 0), |(rect, _)|
-                (rect.left + rect.width() / 2, rect.top + rect.height() / 2));
+            let (x, y) = monitor.map_or((0, 0), |(rect, _)| {
+                let size = self.win.screen_rect();
+                (
+                    rect.left + (rect.width() - (size.right - size.left)).max(0) / 2,
+                    rect.top + (rect.height() - (size.bottom - size.top)).max(0) / 2,
+                )
+            });
             self.win.set_bounds(x, y, self.win.width, self.win.height);
+            self.win.refresh_dpi_scale();
+        } else if matches!(next, ActivePopover::WidgetContextMenu { .. }) {
             self.win.refresh_dpi_scale();
         }
         self.dock_monitor = monitor;
@@ -315,13 +323,9 @@ impl PopoverHost {
         if self.active.is_none() {
             return false;
         }
-        let scale = self.win.dpi_scale.max(0.5);
-        let pw = (self.win.width as f32 * scale).round() as i32;
-        let ph = (self.win.height as f32 * scale).round() as i32;
-        let inside_panel = gx_phys >= self.win.x
-            && gx_phys <= self.win.x + pw
-            && gy_phys >= self.win.y
-            && gy_phys <= self.win.y + ph;
+        let rect = self.win.screen_rect();
+        let inside_panel = (rect.left..rect.right).contains(&gx_phys)
+            && (rect.top..rect.bottom).contains(&gy_phys);
         inside_panel || self.tray_context_started.is_some_and(|start| {
             // Native menus can change mouse capture and post input before their window appears.
             // Once visible, let the native menu consume the click that dismisses it.
@@ -452,6 +456,24 @@ impl PopoverHost {
                 }
             }
             match ev {
+                WindowEvent::DisplayChanged => {
+                    self.win.refresh_dpi_scale();
+                    if let ActivePopover::WidgetContextMenu {
+                        anchor_x_phys,
+                        anchor_y_phys,
+                        work,
+                        ..
+                    } = &mut self.active
+                    {
+                        let (monitor, area) = macdesk_win32::windows::monitor_rects_at(
+                            *anchor_x_phys,
+                            *anchor_y_phys,
+                        );
+                        *work = area;
+                        self.dock_monitor = Some((monitor, (monitor.bottom - area.bottom).max(0)));
+                    }
+                    self.dirty = !self.active.is_none();
+                }
                 WindowEvent::Deactivated => {
                     // Activation can change again before a queued event is drained.
                     // Do not discard a menu click because of an older focus-loss event.
@@ -1287,6 +1309,7 @@ impl PopoverHost {
             (screen_h - lift - ph - gap_phys).max(top_y)
         };
 
+        let mut widget_zoom = 1.0;
         let (w, h, px, py) = match &self.active {
             ActivePopover::None => return,
             ActivePopover::ControlCenter { anchor_x } => {
@@ -1397,6 +1420,7 @@ impl PopoverHost {
                 widget_id,
                 anchor_x_phys,
                 anchor_y_phys,
+                work,
             } => {
                 let item_opt = cfg.widgets.items.iter().find(|w| w.id == *widget_id);
                 let has_primary = item_opt.is_some_and(|it| {
@@ -1405,24 +1429,24 @@ impl PopoverHost {
                         "note" | "todo" | "weather" | "countdown" | "battery" | "ai_quota"
                     )
                 });
-                let w = 242;
-                let h = if has_primary { 334 } else { 296 };
-                let pw = (w as f32 * scale).round() as i32;
-                let ph = (h as f32 * scale).round() as i32;
-                let margin = (8.0 * scale).round() as i32;
-                let max_x = (self.screen_w - pw - margin).max(margin);
-                let max_y = (self.screen_h - self.taskbar_lift_px - ph - margin).max(top_y);
-                let px = if *anchor_x_phys + pw + margin <= self.screen_w {
-                    (*anchor_x_phys).clamp(margin, max_x)
+                let show_bar = if (shift_x, shift_y) == (0, 0) {
+                    cfg.menubar.enabled
                 } else {
-                    (*anchor_x_phys - pw).clamp(margin, max_x)
+                    cfg.menubar.secondary.enabled
                 };
-                let py = if *anchor_y_phys + ph + margin <= self.screen_h - self.taskbar_lift_px {
-                    (*anchor_y_phys).clamp(top_y, max_y)
-                } else {
-                    (*anchor_y_phys - ph).clamp(top_y, max_y)
-                };
-                (w, h, px, py)
+                let mut area = *work;
+                if show_bar {
+                    area.top = area.top.max(shift_y + top_y);
+                }
+                let layout =
+                    widget_menu_layout(area, (*anchor_x_phys, *anchor_y_phys), scale, has_primary);
+                widget_zoom = layout.zoom;
+                (
+                    layout.width,
+                    layout.height,
+                    layout.x - shift_x,
+                    layout.y - shift_y,
+                )
             }
             ActivePopover::DockPreview { anchor_x, hwnds, .. } => {
                 let count = hwnds.len().clamp(1, 5) as i32;
@@ -3404,8 +3428,10 @@ impl PopoverHost {
                         }
                     }
                 }
-                ActivePopover::WidgetContextMenu { widget_id, .. } => {
-                    let inner = panel.inset(10.0, 10.0);
+                ActivePopover::WidgetContextMenu { widget_id, .. } => c.draw_scaled(widget_zoom, |c| {
+                    let hover_pos = hover_pos.map(|(x, y)| (x / widget_zoom, y / widget_zoom));
+                    let inner = RectF::new(0.0, 0.0, w as f32 / widget_zoom, h as f32 / widget_zoom)
+                        .inset(16.0, 16.0);
                     let Some(item) = cfg.widgets.items.iter().find(|w| w.id == *widget_id) else {
                         c.draw_text(
                             "小组件已移除",
@@ -3673,6 +3699,14 @@ impl PopoverHost {
                         false,
                         AppAction::OpenWidgetGallery,
                     );
+                    ry = draw_row(
+                        c,
+                        &mut hits,
+                        ry,
+                        "MacDesk 偏好设置…",
+                        false,
+                        AppAction::OpenSettings(0),
+                    );
 
                     c.draw_line(
                         inner.x + 8.0,
@@ -3692,7 +3726,12 @@ impl PopoverHost {
                         true,
                         AppAction::WidgetRemove(item.id.clone()),
                     );
-                }
+                    // Pointer events already use client DIPs. Only apply the extra fit factor.
+                    for hit in &mut hits {
+                        let r = hit.rect;
+                        hit.rect = RectF::new(r.x * widget_zoom, r.y * widget_zoom, r.w * widget_zoom, r.h * widget_zoom);
+                    }
+                }),
                 ActivePopover::DockPreview { app_name, hwnds, .. } => {
                     c.draw_text_ex(
                         &format!("{app_name} · {} 个窗口（点击切换）", hwnds.len()),
@@ -4061,6 +4100,44 @@ fn draw_tray_icon(
     );
 }
 
+struct WidgetMenuLayout {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    zoom: f32,
+}
+
+// Position in physical desktop pixels. ComposedWindow accepts integer DIP sizes.
+fn widget_menu_layout(
+    work: ScreenRect,
+    anchor: (i32, i32),
+    dpi: f32,
+    primary: bool,
+) -> WidgetMenuLayout {
+    let margin = (8.0 * dpi).round() as i32;
+    let max_dip = |extent: i32| (((extent - 2 * margin) as f32 / dpi).floor() as i32).max(16);
+    let natural_h = if primary { 364.0 } else { 326.0 };
+    let zoom = (max_dip(work.width()) as f32 / 242.0)
+        .min(max_dip(work.height()) as f32 / natural_h)
+        .min(1.0);
+    let width = (242.0 * zoom).round() as i32;
+    let height = (natural_h * zoom).round() as i32;
+    let place = |point: i32, start: i32, end: i32, dip: i32| {
+        let size = (dip as f32 * dpi).round() as i32;
+        let last = (end - margin - size).max(start + margin);
+        let pos = if point <= last { point } else { point - size };
+        pos.clamp(start + margin, last)
+    };
+    WidgetMenuLayout {
+        x: place(anchor.0, work.left, work.right, width),
+        y: place(anchor.1, work.top, work.bottom, height),
+        width,
+        height,
+        zoom,
+    }
+}
+
 fn compute_popover_anchor_px(screen_w: i32, scale: f32, anchor_log_x: f32, log_w: i32) -> i32 {
     let scale = scale.max(0.5);
     let margin = (10.0 * scale).round() as i32;
@@ -4073,6 +4150,116 @@ fn compute_popover_anchor_px(screen_w: i32, scale: f32, anchor_log_x: f32, log_w
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn widget_menu_fits_work_areas_and_preserves_desktop_coordinates() {
+        for (left, top, width, height) in [
+            (0, 0, 1280, 720),
+            (-1366, -120, 1366, 768),
+            (0, -1080, 1920, 1080),
+            (1920, 50, 720, 1280),
+        ] {
+            for inset in [0, 48] {
+                let area = ScreenRect {
+                    left: left + inset,
+                    top: top + inset,
+                    right: left + width - inset,
+                    bottom: top + height - inset,
+                };
+                for dpi in [1.0, 1.25, 1.5, 2.0, 3.0] {
+                    for primary in [false, true] {
+                        for x in [left + 1, left + 100, left + width - 1] {
+                            for y in [top + 1, top + 100, top + height - 1] {
+                                let m = widget_menu_layout(area, (x, y), dpi, primary);
+                                let pw = (m.width as f32 * dpi).round() as i32;
+                                let ph = (m.height as f32 * dpi).round() as i32;
+                                assert!(m.x >= area.left && m.x + pw <= area.right);
+                                assert!(m.y >= area.top && m.y + ph <= area.bottom);
+                                if (x, y, dpi) == (left + 100, top + 100, 1.0) {
+                                    assert_eq!((m.x, m.y, m.width, m.zoom), (x, y, 242, 1.0));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn widget_menu_keeps_preferences_and_remove_inside_every_card_layout() -> anyhow::Result<()> {
+        let gpu = GpuDevice::new_with_mode(macdesk_gfx::device::RendererMode::Warp)?;
+        let mut cfg = MacDeskConfig::default();
+        cfg.menubar.enabled = false;
+        cfg.dock.enabled = false;
+        cfg.taskbar.mode = "hidden".into();
+        cfg.widgets.locked = true;
+        let mut host = PopoverHost::new(1280, 720)?;
+        for kind in [
+            "clock",
+            "calendar",
+            "stats",
+            "media",
+            "ai_quota",
+            "countdown",
+            "todo",
+            "note",
+            "weather",
+            "battery",
+        ] {
+            cfg.widgets.items = vec![macdesk_core::config::WidgetItemConfig {
+                id: kind.into(),
+                kind: kind.into(),
+                ..Default::default()
+            }];
+            for bottom in [720, 300] {
+                let work = ScreenRect {
+                    left: 40,
+                    top: 32,
+                    right: 1280,
+                    bottom,
+                };
+                host.toggle(ActivePopover::WidgetContextMenu {
+                    widget_id: kind.into(),
+                    anchor_x_phys: 1278,
+                    anchor_y_phys: bottom - 2,
+                    work,
+                });
+                host.render(&gpu, &cfg, &AppSnapshot::default(), &Theme::LIGHT);
+                let settings = host
+                    .hits
+                    .iter()
+                    .find(|hit| matches!(hit.action, AppAction::OpenSettings(0)))
+                    .unwrap_or_else(|| panic!("missing preferences for {kind}"));
+                let remove = host
+                    .hits
+                    .iter()
+                    .find(|hit| matches!(hit.action, AppAction::WidgetRemove(_)))
+                    .unwrap();
+                assert!(settings.rect.bottom() < remove.rect.y, "{kind}");
+                let bounds = host.win.screen_rect();
+                assert!(bounds.left >= work.left && bounds.right <= work.right);
+                assert!(bounds.top >= work.top && bounds.bottom <= work.bottom);
+                for hit in &host.hits {
+                    let r = hit.rect;
+                    assert!(r.x >= 0.0 && r.right() <= host.win.width as f32, "{kind}");
+                    assert!(
+                        r.y >= 0.0 && r.bottom() <= host.win.height as f32 - 6.0,
+                        "clipped {kind}"
+                    );
+                    assert_eq!(
+                        host.hits
+                            .iter()
+                            .filter(|h| h.rect.contains(r.cx(), r.cy()))
+                            .count(),
+                        1
+                    );
+                }
+                host.close();
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn finder_menu_opens_files_and_keeps_window_actions() {

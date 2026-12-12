@@ -113,8 +113,13 @@ pub struct WindowScanResult {
 }
 
 pub fn get_primary_monitor_rects() -> (ScreenRect, ScreenRect) {
+    monitor_rects_at(0, 0)
+}
+
+/// Both rectangles use physical virtual-desktop coordinates, including negative origins.
+pub fn monitor_rects_at(x: i32, y: i32) -> (ScreenRect, ScreenRect) {
     unsafe {
-        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -272,7 +277,7 @@ pub fn move_window_to_monitor(hwnd_id: isize, rect: ScreenRect) -> bool {
     let Some(target) = monitor_handle(rect) else { return false };
     let hwnd = hwnd_from_isize(hwnd_id);
     unsafe {
-        if !IsWindow(Some(hwnd)).as_bool() || IsHungAppWindow(hwnd).as_bool() {
+        if !IsWindowVisible(hwnd).as_bool() || is_cloaked(hwnd) || IsHungAppWindow(hwnd).as_bool() {
             return false;
         }
         let source = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -292,7 +297,7 @@ pub fn move_window_to_monitor(hwnd_id: isize, rect: ScreenRect) -> bool {
         placement.rcNormalPosition = RECT { left, top, right: left + width, bottom: top + height };
         // WPF_ASYNCWINDOWPLACEMENT avoids blocking the shell if the target owns another queue.
         placement.flags |= windows::Win32::UI::WindowsAndMessaging::WPF_ASYNCWINDOWPLACEMENT;
-        SetWindowPlacement(hwnd, &placement).is_ok()
+        IsWindowVisible(hwnd).as_bool() && SetWindowPlacement(hwnd, &placement).is_ok()
     }
 }
 
@@ -301,7 +306,7 @@ pub fn move_window_to_monitor(hwnd_id: isize, rect: ScreenRect) -> bool {
 pub fn force_move_window_to_monitor(hwnd_id: isize, rect: ScreenRect) -> bool {
     let hwnd = hwnd_from_isize(hwnd_id);
     unsafe {
-        if !IsWindow(Some(hwnd)).as_bool() {
+        if !IsWindowVisible(hwnd).as_bool() || is_cloaked(hwnd) {
             return false;
         }
         let Some((left, top, width, height, maximized)) = monitor_transfer_rect(hwnd, rect) else {
@@ -317,7 +322,7 @@ pub fn force_move_window_to_monitor(hwnd_id: isize, rect: ScreenRect) -> bool {
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         )
         .is_ok();
-        if moved && maximized && !IsZoomed(hwnd).as_bool() {
+        if moved && maximized && IsWindowVisible(hwnd).as_bool() && !IsZoomed(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_MAXIMIZE);
         }
         moved
@@ -328,18 +333,27 @@ pub fn force_move_window_to_monitor(hwnd_id: isize, rect: ScreenRect) -> bool {
 /// Office, UWP frames) can undo a cross-monitor move. Re-assert the target monitor a few times in a
 /// short bounded background pass; verification falls back to an explicit rectangle move.
 pub fn schedule_monitor_correction(hwnd_id: isize, rect: ScreenRect) {
+    correct_monitor_for_process(hwnd_id, window_process_id(hwnd_id), rect);
+}
+
+fn correct_monitor_for_process(hwnd_id: isize, pid: u32, rect: ScreenRect) {
+    if !is_live_app_window(hwnd_id, pid) {
+        return;
+    }
     std::thread::spawn(move || {
         for (index, delay) in [90_u64, 260, 520].into_iter().enumerate() {
             std::thread::sleep(std::time::Duration::from_millis(delay));
-            let hwnd = hwnd_from_isize(hwnd_id);
-            if unsafe { !IsWindow(Some(hwnd)).as_bool() } {
+            if !is_live_app_window(hwnd_id, pid) {
                 return;
             }
             if window_is_on_monitor(hwnd_id, rect) {
                 continue;
             }
             move_window_to_monitor(hwnd_id, rect);
-            if index == 2 && !window_is_on_monitor(hwnd_id, rect) {
+            if index == 2
+                && is_live_app_window(hwnd_id, pid)
+                && !window_is_on_monitor(hwnd_id, rect)
+            {
                 force_move_window_to_monitor(hwnd_id, rect);
             }
         }
@@ -1585,12 +1599,23 @@ pub fn is_window_foreground(hwnd_id: isize) -> bool {
     }
 }
 
+/// Minimized windows retain WS_VISIBLE. A client that cleared it owns its hidden
+/// state, even if it had previously been minimized and still reports IsIconic.
+pub fn is_live_app_window(hwnd_id: isize, process_id: u32) -> bool {
+    let hwnd = hwnd_from_isize(hwnd_id);
+    window_belongs_to_process(hwnd_id, process_id)
+        && unsafe { IsWindowVisible(hwnd).as_bool() }
+        && !is_cloaked(hwnd)
+}
+
+fn window_process_id(hwnd_id: isize) -> u32 {
+    let mut owner = 0;
+    unsafe { GetWindowThreadProcessId(hwnd_from_isize(hwnd_id), Some(&mut owner)) };
+    owner
+}
+
 pub fn window_belongs_to_process(hwnd_id: isize, process_id: u32) -> bool {
-    unsafe {
-        let hwnd = hwnd_from_isize(hwnd_id);
-        let mut owner = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut owner)) != 0 && owner == process_id
-    }
+    process_id != 0 && window_process_id(hwnd_id) == process_id
 }
 
 /// Returns `true` if MacDesk is currently running with Administrator elevation.
@@ -1798,18 +1823,47 @@ pub fn focus_window(hwnd_id: isize) -> bool {
         focus_window_async(hwnd_id, |_| {});
         return true;
     };
-    focus_window_inner(hwnd_id)
+    focus_window_inner(hwnd_id, false)
 }
 
 /// Serializes background activations. Only call on a worker that owns no windows.
 /// Returns the same result as [`focus_window`].
 pub(crate) fn focus_window_serial(hwnd_id: isize) -> bool {
     let _guard = FOCUS_SERIAL.lock();
-    focus_window_inner(hwnd_id)
+    focus_window_inner(hwnd_id, true)
+}
+
+/// Recheck after acquiring the lock. The client can hide or replace a window
+/// between enumeration and a previous foreground handoff finishing.
+pub(crate) fn focus_live_app_window(
+    hwnd_id: isize,
+    pid: u32,
+    monitor: Option<ScreenRect>,
+) -> Option<bool> {
+    let _guard = FOCUS_SERIAL.lock();
+    if !is_live_app_window(hwnd_id, pid) {
+        return None;
+    }
+    let transfer = monitor.filter(|&rect| !window_is_on_monitor(hwnd_id, rect));
+    if let Some(rect) = transfer {
+        move_window_to_monitor(hwnd_id, rect);
+        if !is_live_app_window(hwnd_id, pid) {
+            return None;
+        }
+    }
+    let _ = unsafe { AllowSetForegroundWindow(pid) };
+    let ok = focus_window_inner(hwnd_id, false);
+    if !is_live_app_window(hwnd_id, pid) {
+        return None;
+    }
+    if let Some(rect) = transfer.filter(|_| ok) {
+        correct_monitor_for_process(hwnd_id, pid, rect);
+    }
+    Some(ok)
 }
 
 /// The activation itself, shared by `focus_window` and `focus_window_serial`.
-fn focus_window_inner(hwnd_id: isize) -> bool {
+fn focus_window_inner(hwnd_id: isize, allow_hidden: bool) -> bool {
     unsafe {
         let base_hwnd = hwnd_from_isize(hwnd_id);
         if !IsWindow(Some(base_hwnd)).as_bool() {
@@ -1883,6 +1937,10 @@ fn focus_window_inner(hwnd_id: isize) -> bool {
             target_hwnd
         };
 
+        // Only the legacy tray path intentionally shows a hidden main window.
+        if !allow_hidden && !IsWindowVisible(hwnd).as_bool() {
+            return true;
+        }
         restore_iconic_or_hidden_hwnd(hwnd);
 
         let _ = AllowSetForegroundWindow(ASFW_ANY);
@@ -1925,7 +1983,7 @@ fn focus_window_inner(hwnd_id: isize) -> bool {
                     0,
                     0,
                     0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
                 );
                 let _ = SetWindowPos(
                     hwnd,
@@ -1934,7 +1992,7 @@ fn focus_window_inner(hwnd_id: isize) -> bool {
                     0,
                     0,
                     0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
                 );
             } else {
                 let _ = SetWindowPos(
@@ -1944,7 +2002,7 @@ fn focus_window_inner(hwnd_id: isize) -> bool {
                     0,
                     0,
                     0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
                 );
             }
             let _ = BringWindowToTop(hwnd);
@@ -1966,29 +2024,66 @@ fn focus_window_inner(hwnd_id: isize) -> bool {
     }
 }
 
-/// Queue Dock activations in click order without waiting for a foreground handoff
-/// on the UI thread. Callbacks run on this same worker after releasing the lock.
-pub fn focus_window_async<F>(hwnd_id: isize, on_done: F)
-where
-    F: FnOnce(bool) + Send + 'static,
-{
-    type Request = (isize, Box<dyn FnOnce(bool) + Send>);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusResult {
+    Requested,
+    Blocked,
+    Unavailable,
+}
+
+pub fn focus_window_async(hwnd_id: isize, on_done: impl FnOnce(FocusResult) + Send + 'static) {
+    focus_window_on_monitor_async(hwnd_id, None, on_done);
+}
+
+/// Capture the owner before queueing. The worker serializes the move and the
+/// foreground request, then runs the callback without holding the focus lock.
+pub fn focus_window_on_monitor_async(
+    hwnd_id: isize,
+    monitor: Option<ScreenRect>,
+    on_done: impl FnOnce(FocusResult) + Send + 'static,
+) {
+    type Request = (
+        isize,
+        u32,
+        Option<ScreenRect>,
+        Box<dyn FnOnce(FocusResult) + Send>,
+    );
+    let pid = window_process_id(hwnd_id);
     static QUEUE: OnceLock<std::sync::mpsc::Sender<Request>> = OnceLock::new();
     let queue = QUEUE.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<Request>();
         std::thread::Builder::new()
             .name("macdesk-focus".into())
             .spawn(move || {
-                for (hwnd, done) in rx {
-                    let result = focus_window_serial(hwnd);
-                    done(result);
+                for (hwnd, pid, monitor, done) in rx {
+                    let result = focus_live_app_window(hwnd, pid, monitor);
+                    if result.is_none()
+                        && window_belongs_to_process(hwnd, pid)
+                        && !unsafe { IsWindowVisible(hwnd_from_isize(hwnd)).as_bool() }
+                    {
+                        // The hotkey may have hidden the client while this request waited.
+                        let path = query_exe_path(pid);
+                        if tray_chat_group_for_exe_path(&path).is_some() {
+                            crate::launch::wake_or_launch_async_on_monitor(
+                                &path,
+                                "",
+                                monitor,
+                                |_| {},
+                            );
+                        }
+                    }
+                    done(match result {
+                        Some(true) => FocusResult::Requested,
+                        Some(false) => FocusResult::Blocked,
+                        None => FocusResult::Unavailable,
+                    });
                 }
             })
             .expect("start Dock focus worker");
         tx
     });
     queue
-        .send((hwnd_id, Box::new(on_done)))
+        .send((hwnd_id, pid, monitor, Box::new(on_done)))
         .expect("Dock focus worker exited");
 }
 
@@ -3549,6 +3644,7 @@ pub fn read_wide_to_str(buf: &[u16]) -> String {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RealWindowSnapshot {
     pub hwnd: isize,
+    pub pid: u32,
     pub normal_rect: ScreenRect,
     pub flags: u32,
     pub was_topmost: bool,
@@ -3561,7 +3657,8 @@ pub struct RealWindowSnapshot {
 pub fn snapshot_real_window(hwnd_id: isize) -> Option<RealWindowSnapshot> {
     unsafe {
         let hwnd = hwnd_from_isize(hwnd_id);
-        if !IsWindow(Some(hwnd)).as_bool() {
+        let pid = window_process_id(hwnd_id);
+        if pid == 0 {
             return None;
         }
         let mut wp = WINDOWPLACEMENT {
@@ -3578,6 +3675,7 @@ pub fn snapshot_real_window(hwnd_id: isize) -> Option<RealWindowSnapshot> {
         let was_hidden = !IsWindowVisible(hwnd).as_bool();
         Some(RealWindowSnapshot {
             hwnd: hwnd_id,
+            pid,
             normal_rect: ScreenRect {
                 left: wp.rcNormalPosition.left,
                 top: wp.rcNormalPosition.top,
@@ -3630,10 +3728,11 @@ pub fn mount_real_window_in_stage(
 ) -> bool {
     unsafe {
         let hwnd = hwnd_from_isize(hwnd_id);
-        if !IsWindow(Some(hwnd)).as_bool() {
+        // The client may have hidden itself since the stage last rendered.
+        if !IsWindowVisible(hwnd).as_bool() || is_cloaked(hwnd) {
             return false;
         }
-        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+        if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
             let _ = ShowWindow(
                 hwnd,
                 if activate {
@@ -3651,18 +3750,15 @@ pub fn mount_real_window_in_stage(
         let y = target.top - pt;
         let w = (target.width() + pl + pr).max(160);
         let h = (target.height() + pt + pb).max(120);
-        let mut flags = if IsWindowVisible(hwnd).as_bool() {
-            windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(0)
+        let flags = if activate {
+            Default::default()
         } else {
-            SWP_SHOWWINDOW
+            SWP_NOACTIVATE
         };
-        if !activate {
-            flags |= SWP_NOACTIVATE;
-        }
         if SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, flags).is_err() {
             return false;
         }
-        if activate {
+        if activate && IsWindowVisible(hwnd).as_bool() {
             let _ = focus_window(hwnd_id);
         }
         true
@@ -3761,7 +3857,7 @@ pub fn sync_stage_below_real_windows(stage_hwnd_id: isize, mounted_hwnds: &[isiz
 pub fn restore_real_window_snapshot(snap: RealWindowSnapshot) {
     unsafe {
         let hwnd = hwnd_from_isize(snap.hwnd);
-        if !IsWindow(Some(hwnd)).as_bool() {
+        if !window_belongs_to_process(snap.hwnd, snap.pid) {
             return;
         }
         let z = if snap.was_topmost {
@@ -3781,7 +3877,11 @@ pub fn restore_real_window_snapshot(snap: RealWindowSnapshot) {
         let wp = WINDOWPLACEMENT {
             length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
             flags: windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT_FLAGS(snap.flags),
-            showCmd: if snap.was_iconic {
+            // Preserve client-owned hiding while undoing the stage's position and size.
+            // Showing even briefly can leave chat windows visible without working input.
+            showCmd: if snap.was_hidden || !IsWindowVisible(hwnd).as_bool() {
+                SW_HIDE.0 as u32
+            } else if snap.was_iconic {
                 SW_SHOWMINNOACTIVE.0 as u32
             } else if snap.was_zoomed {
                 SW_SHOWMAXIMIZED.0 as u32
@@ -3798,9 +3898,6 @@ pub fn restore_real_window_snapshot(snap: RealWindowSnapshot) {
             },
         };
         let _ = SetWindowPlacement(hwnd, &wp);
-        if snap.was_hidden {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-        }
     }
 }
 
@@ -3963,6 +4060,112 @@ mod tests {
     static RESTORE_TEST: Mutex<()> = Mutex::new(());
 
     #[test]
+    fn queued_activation_skips_hidden_destroyed_and_wrong_owner_windows() {
+        use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
+        let _test = RESTORE_TEST.lock();
+        let (monitor, _) = get_primary_monitor_rects();
+        let (tx, rx) = std::sync::mpsc::channel();
+        for destroy in [false, true] {
+            let class = to_wide("STATIC");
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    PCWSTR(class.as_ptr()),
+                    PCWSTR::null(),
+                    WS_OVERLAPPEDWINDOW,
+                    100,
+                    100,
+                    480,
+                    320,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let id = hwnd_to_isize(hwnd);
+            let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+            assert_eq!(
+                focus_live_app_window(id, std::process::id() + 1, Some(monitor)),
+                None
+            );
+            let lock = FOCUS_SERIAL.lock();
+            let sender = tx.clone();
+            focus_window_on_monitor_async(id, Some(monitor), move |outcome| {
+                let _ = sender.send(outcome);
+            });
+            unsafe {
+                if destroy {
+                    DestroyWindow(hwnd).unwrap();
+                } else {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+            drop(lock);
+            assert_eq!(
+                rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap(),
+                FocusResult::Unavailable
+            );
+            if !destroy {
+                assert!(!move_window_to_monitor(id, monitor));
+                assert!(!force_move_window_to_monitor(id, monitor));
+                assert!(!unsafe { IsWindowVisible(hwnd).as_bool() });
+                unsafe { DestroyWindow(hwnd).unwrap() };
+            }
+        }
+    }
+
+    #[test]
+    fn stage_release_restores_placement_without_showing_a_hidden_client() {
+        use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
+
+        let _test = RESTORE_TEST.lock();
+        unsafe {
+            let class = to_wide("STATIC");
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                PCWSTR(class.as_ptr()),
+                PCWSTR::null(),
+                WS_OVERLAPPEDWINDOW,
+                100,
+                100,
+                480,
+                320,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let id = hwnd_to_isize(hwnd);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let before = snapshot_real_window(id).unwrap();
+            let target = ScreenRect {
+                left: 140,
+                top: 160,
+                right: 480,
+                bottom: 390,
+            };
+            assert!(mount_real_window_in_stage(id, target, false));
+            let mounted = snapshot_real_window(id).unwrap();
+            restore_real_window_snapshot(RealWindowSnapshot {
+                pid: before.pid + 1,
+                ..before
+            });
+            assert_eq!(snapshot_real_window(id).unwrap(), mounted);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            assert!(!mount_real_window_in_stage(id, target, false));
+            restore_real_window_snapshot(before);
+            let after = snapshot_real_window(id).unwrap();
+            let _ = DestroyWindow(hwnd);
+            assert!(after.was_hidden);
+            assert_eq!(after.normal_rect, before.normal_rect);
+            assert_eq!(after.was_topmost, before.was_topmost);
+        }
+    }
+
+    #[test]
     fn restoring_minimized_windows_preserves_native_maximized_state() {
         check_native_restore(false);
     }
@@ -4021,12 +4224,13 @@ mod tests {
                 assert_eq!(IsZoomed(hwnd).as_bool(), maximized);
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
                 assert!(IsIconic(hwnd).as_bool());
+                assert!(is_live_app_window(hwnd_to_isize(hwnd), std::process::id()));
 
                 let started = Instant::now();
                 let (sender, receiver) = sync_channel(1);
                 if background {
-                    focus_window_async(hwnd_to_isize(hwnd), move |ok| {
-                        let _ = sender.send(ok);
+                    focus_window_async(hwnd_to_isize(hwnd), move |result| {
+                        let _ = sender.send(result == FocusResult::Requested);
                     });
                 } else {
                     sender.send(focus_window(hwnd_to_isize(hwnd))).unwrap();
@@ -4081,7 +4285,7 @@ mod tests {
             let (index, ok, id) = rx
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .unwrap();
-            assert!(ok);
+            assert_eq!(ok, FocusResult::Unavailable);
             assert_eq!(index, i);
             assert_eq!(id, *worker.get_or_insert(id));
             assert_ne!(id, std::thread::current().id());

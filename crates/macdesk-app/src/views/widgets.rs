@@ -292,6 +292,10 @@ impl WidgetsView {
             if !slot.win.visible {
                 continue;
             }
+            if slot.win.restore_desktop_visibility() {
+                slot.dirty = true;
+                self.dirty = true;
+            }
             let hwnd = slot.win.hwnd_isize();
             macdesk_win32::windows::set_widget_topmost(hwnd, showing);
             if !showing && macdesk_win32::windows::widget_below_desktop_host(hwnd) {
@@ -687,13 +691,14 @@ impl WidgetsView {
                     }
                     WindowEvent::PointerDown {
                         button: MouseButton::Right,
-                        ..
+                        x,
+                        y,
                     } => {
-                        let (gx, gy) = macdesk_win32::windows::get_cursor_pos();
+                        // Use the original click even if the cursor has since crossed monitors.
                         actions.push(AppAction::ShowWidgetContextMenu {
                             widget_id: slot.id.clone(),
-                            anchor_x_phys: gx,
-                            anchor_y_phys: gy,
+                            anchor_x_phys: slot.win.x + (x * slot.win.dpi_scale).round() as i32,
+                            anchor_y_phys: slot.win.y + (y * slot.win.dpi_scale).round() as i32,
                         });
                     }
                     WindowEvent::PointerUp {
@@ -2423,6 +2428,65 @@ pub fn draw_peripheral_glyph(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_reconciliation_restores_only_externally_hidden_or_minimized_widgets()
+    -> anyhow::Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible, SW_HIDE,
+            SW_SHOWMINNOACTIVE, ShowWindow,
+        };
+
+        let mut cfg = MacDeskConfig::default();
+        cfg.widgets.items = vec![WidgetItemConfig {
+            id: "restore".into(),
+            kind: "clock".into(),
+            ..Default::default()
+        }];
+        let mut view = WidgetsView::new(1280, 720, &cfg)?;
+        view.sync_slots(&mut cfg, 1.0);
+        view.slots[0].win.show();
+        let hwnd = view.slots[0].win.hwnd();
+        let mut original = windows::Win32::Foundation::RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut original)? };
+        for commands in [
+            &[SW_HIDE][..],
+            &[SW_SHOWMINNOACTIVE],
+            &[SW_SHOWMINNOACTIVE, SW_HIDE],
+        ] {
+            view.dirty = false;
+            view.slots[0].dirty = false;
+            unsafe {
+                for &cmd in commands {
+                    let _ = ShowWindow(hwnd, cmd);
+                }
+                assert!(!IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool());
+            }
+            let before = unsafe { GetForegroundWindow() };
+            view.reconcile_desktop_layer();
+            unsafe {
+                assert!(IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool());
+                assert_ne!(
+                    GetForegroundWindow(),
+                    hwnd,
+                    "commands={commands:?}, before={before:?}"
+                );
+                let mut restored = windows::Win32::Foundation::RECT::default();
+                GetWindowRect(hwnd, &mut restored)?;
+                assert_eq!(restored, original, "commands={commands:?}");
+            }
+            assert!(view.dirty && view.slots[0].dirty);
+            view.dirty = false;
+            view.slots[0].dirty = false;
+            view.reconcile_desktop_layer();
+            assert!(!view.dirty && !view.slots[0].dirty);
+        }
+        view.slots[0].win.hide_and_release();
+        view.reconcile_desktop_layer();
+        assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+        assert!(!view.dirty && view.live_hwnds().is_empty());
+        Ok(())
+    }
 
     #[test]
     fn free_slot_layout_never_overlaps_and_spills_to_second_column() {

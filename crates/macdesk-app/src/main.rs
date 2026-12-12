@@ -66,22 +66,24 @@ use macdesk_win32::windows::{
     snap_foreground_window, snapshot_original_system_state, toggle_pin_top, SnapLayout,
 };
 use std::collections::{HashMap, HashSet};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
-use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Dwm::DwmFlush;
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, ResetEvent, SetEvent, WaitForSingleObject,
+};
 use windows::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW, TranslateMessage, MSG,
-    MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, WM_QUIT,
+    DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
+    PeekMessageW, QS_ALLINPUT, TranslateMessage, WM_QUIT,
 };
+use windows::core::PCWSTR;
 
 fn main() {
     if let Err(err) = run() {
@@ -180,6 +182,44 @@ fn acquire_instance(name: &str, timeout: Duration) -> anyhow::Result<Option<Owne
     }
 }
 
+// A duplicate launch can request exactly one action, even while the first window is
+// still being constructed. Create the event before competing for the instance mutex.
+struct SettingsRequest(OwnedHandle);
+
+impl SettingsRequest {
+    fn new(instance: &str) -> anyhow::Result<Self> {
+        let name = to_wide(&format!("{instance}_OpenSettings"));
+        let event = unsafe { CreateEventW(None, true, false, PCWSTR(name.as_ptr()))? };
+        // SAFETY: CreateEventW returned an owned handle, including on an existing event.
+        Ok(Self(unsafe { OwnedHandle::from_raw_handle(event.0) }))
+    }
+
+    fn handle(&self) -> HANDLE {
+        HANDLE(self.0.as_raw_handle())
+    }
+
+    fn send(&self) -> windows::core::Result<()> {
+        unsafe { SetEvent(self.handle()) }
+    }
+
+    fn take(&self) -> windows::core::Result<bool> {
+        // A manual-reset event stays signaled through the idle wait. Bursts of launches
+        // before the next frame coalesce into one request to raise the same window.
+        unsafe {
+            if WaitForSingleObject(self.handle(), 0) == WAIT_OBJECT_0 {
+                ResetEvent(self.handle())?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn recover_settings_on_start(cfg: &MacDeskConfig, first_launch: bool, relaunch: bool) -> bool {
+    // Existing Run entries have no separate login switch. Keep login and updates quiet.
+    !first_launch && !relaunch && !cfg.launch_at_login && !cfg.menubar.enabled && !cfg.dock.enabled
+}
+
 fn queue_save_cfg(bg: &BackgroundRuntime, store: &ConfigStore) {
     bg.send(WorkerCommand::SaveConfigDisk {
         dir: store.data_dir().to_path_buf(),
@@ -219,23 +259,38 @@ fn run() -> anyhow::Result<()> {
                 .find(|w| w[0] == "--renderer")
                 .and_then(|w| RendererMode::from_str_opt(&w[1]))
         });
-    let open_settings_on_start = args.iter().any(|a| a == "--settings");
+    let explicit_settings = args.iter().any(|a| a == "--settings");
     let wait_relaunch = args.iter().any(|a| a == "--relaunch");
 
     // 2. Single-instance OS mutex (isolated for automated benchmark / smoke runs so live shell stays untouched!)
+    let data_dir = test_run.data_dir(ConfigStore::default_data_dir())?;
     let mutex_str = if is_test_run {
-        format!("Local\\MacDeskRS_Bench_{}", std::process::id())
+        // Only isolated runs sharing the same canonical test profile can notify one another.
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        data_dir.hash(&mut hash);
+        format!("Local\\MacDeskRS_Bench_{:016x}", hash.finish())
     } else {
         "Local\\MacDeskRS_SingleInstance_v2".to_string()
     };
+    let settings_request = SettingsRequest::new(&mutex_str)?;
     let timeout = if wait_relaunch { Duration::from_secs(120) } else { Duration::ZERO };
     let Some(_instance_mutex) = acquire_instance(&mutex_str, timeout)? else {
         anyhow::ensure!(!wait_relaunch, "等待旧版本退出超时");
+        if !desktop_test {
+            settings_request.send()?;
+        }
         return Ok(());
     };
 
-    let data_dir = test_run.data_dir(ConfigStore::default_data_dir())?;
     let mut cfg_store = ConfigStore::load_from(data_dir)?;
+    let open_settings_on_start = explicit_settings
+        || (!desktop_test
+            && recover_settings_on_start(
+                &cfg_store.data,
+                cfg_store.is_first_launch,
+                wait_relaunch,
+            ));
     let logger = Arc::new(Logger::new(
         cfg_store.data_dir().join("logs"),
         cfg_store.data.logging.debug,
@@ -515,11 +570,15 @@ fn run() -> anyhow::Result<()> {
     // come back to the main loop instead of being opened from the worker.
     let (focus_blocked_tx, focus_blocked_rx) = unbounded::<()>();
 
-    if open_settings_on_start {
-        settings.open_tab(0);
+    let open_settings = |settings: &mut SettingsView, tab: usize| {
+        logger.debug("ui", format!("打开/置顶偏好设置 (tab={tab})"));
+        settings.open_tab(tab);
         bg.send(WorkerCommand::LoadCatalog);
         bg.send(WorkerCommand::LoadWallpapers);
         bg.send(WorkerCommand::LoadLogs);
+    };
+    if open_settings_on_start {
+        open_settings(&mut settings, 0);
     }
 
     // 8. Main 180Hz DWM-Synced / 0Hz Idle-Sleeping Event & Render Loop
@@ -703,6 +762,16 @@ fn run() -> anyhow::Result<()> {
                 }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+        }
+
+        if settings_request.take()? {
+            // Apply the request before draining window events. A close or minimize in
+            // the same frame must win over the last request in a burst of launches.
+            if settings.open {
+                settings.open_tab(settings.active_tab);
+            } else {
+                open_settings(&mut settings, 0);
             }
         }
 
@@ -1552,9 +1621,7 @@ fn run() -> anyhow::Result<()> {
         // either timer, and the hook atomic is read on the same tick.
         let in_anchor_burst = show_desktop_burst_active()
             || widget_anchor_burst_until.is_some_and(|t| Instant::now() < t);
-        if was_in_anchor_burst && !in_anchor_burst {
-            widgets.reconcile_desktop_layer();
-        }
+        let anchor_burst_ended = was_in_anchor_burst && !in_anchor_burst;
         was_in_anchor_burst = in_anchor_burst;
 
         // Event-driven cursor hit-regions + click-outside dismiss + hot corners!
@@ -1594,7 +1661,12 @@ fn run() -> anyhow::Result<()> {
             last_widget_pin_sync = Instant::now();
             macdesk_win32::keyhook::set_show_desktop_pin_hwnds(widgets.live_hwnds());
         }
-        if last_widget_anchor_probe.elapsed() >= anchor_interval {
+        if (anchor_burst_ended || last_widget_anchor_probe.elapsed() >= anchor_interval)
+            && !session_locked
+            && !snap.shell_suspended()
+            && cfg_store.data.widgets.enabled
+            && widgets.any_visible()
+        {
             last_widget_anchor_probe = Instant::now();
             // Same reconciler in both modes: during the burst it just runs at 60 Hz so the widget
             // lands in the right layer within a frame of the shell's state changing (that state
@@ -1897,13 +1969,7 @@ fn run() -> anyhow::Result<()> {
                 .filter(|_| cfg_store.data.dock.launch_on_source_monitor);
             match act {
                 AppAction::DockOnMonitor { .. } => unreachable!("nested dock action"),
-                AppAction::OpenSettings(tab) => {
-                    logger.debug("ui", format!("打开/置顶偏好设置 (tab={tab})"));
-                    settings.open_tab(tab);
-                    bg.send(WorkerCommand::LoadCatalog);
-                    bg.send(WorkerCommand::LoadWallpapers);
-                    bg.send(WorkerCommand::LoadLogs);
-                }
+                AppAction::OpenSettings(tab) => open_settings(&mut settings, tab),
                 AppAction::OpenDockMeters => settings.open_dock_meters(),
                 AppAction::ToggleControlCenter(ax) => {
                     popovers.toggle_on_dock_monitor(ActivePopover::ControlCenter { anchor_x: ax }, dock_monitor);
@@ -2012,11 +2078,17 @@ fn run() -> anyhow::Result<()> {
                     anchor_x_phys,
                     anchor_y_phys,
                 } => {
-                    popovers.toggle(ActivePopover::WidgetContextMenu {
-                        widget_id,
-                        anchor_x_phys,
-                        anchor_y_phys,
-                    });
+                    let (monitor, work) =
+                        macdesk_win32::windows::monitor_rects_at(anchor_x_phys, anchor_y_phys);
+                    popovers.toggle_on_dock_monitor(
+                        ActivePopover::WidgetContextMenu {
+                            widget_id,
+                            anchor_x_phys,
+                            anchor_y_phys,
+                            work,
+                        },
+                        Some((monitor, (monitor.bottom - work.bottom).max(0))),
+                    );
                 }
                 AppAction::ClosePopovers => popovers.close(),
                 AppAction::TrayClick { item, right_click } => {
@@ -2647,37 +2719,31 @@ fn run() -> anyhow::Result<()> {
                     // handoff). Running it inline dropped 4-12 frames at 180Hz — the "点击程序坞
                     // 图标会卡一会". Hand the whole carry+focus sequence to a worker and report the
                     // UIPI-blocked case back through `focus_blocked_tx`.
-                    let mut carried = false;
-                    if let Some(monitor) = launch_monitor {
-                        carried = !macdesk_win32::windows::window_is_on_monitor(h, monitor);
-                        if carried {
-                            macdesk_win32::windows::move_window_to_monitor(h, monitor);
-                        }
-                    }
-                    let correction = if carried { launch_monitor } else { None };
                     let tx = focus_blocked_tx.clone();
                     let log = logger.clone();
-                    macdesk_win32::windows::focus_window_async(h, move |ok| {
-                        if !ok {
-                            let _ = tx.send(());
-                            log.warn(
+                    macdesk_win32::windows::focus_window_on_monitor_async(
+                        h,
+                        launch_monitor,
+                        move |result| {
+                            if result == macdesk_win32::windows::FocusResult::Blocked {
+                                let _ = tx.send(());
+                                log.warn(
                                 "window",
                                 "目标最小化窗口以管理员权限运行，Windows UIPI 拦截了非管理员恢复请求",
                             );
-                        } else if let Some(monitor) = correction {
-                            // Focus can make some apps re-apply their own remembered placement.
-                            macdesk_win32::windows::schedule_monitor_correction(h, monitor);
-                            log.debug("window", "将已运行窗口搬到程序坞所在屏");
-                        }
-                    });
+                            }
+                        },
+                    );
                 }
                 AppAction::MinimizeWindow(h) => {
-                    if let Some(monitor) = launch_monitor.filter(|rect| {
-                        !macdesk_win32::windows::window_is_on_monitor(h, *rect)
-                    }) {
-                        if macdesk_win32::windows::move_window_to_monitor(h, monitor) {
-                            macdesk_win32::windows::focus_window_async(h, |_| {});
-                        }
+                    if let Some(monitor) = launch_monitor
+                        .filter(|rect| !macdesk_win32::windows::window_is_on_monitor(h, *rect))
+                    {
+                        macdesk_win32::windows::focus_window_on_monitor_async(
+                            h,
+                            Some(monitor),
+                            |_| {},
+                        );
                     } else {
                         minimize_window(h);
                     }
@@ -2708,10 +2774,11 @@ fn run() -> anyhow::Result<()> {
                             }
                             None => hwnds[0],
                         };
-                        if let Some(monitor) = launch_monitor {
-                            macdesk_win32::windows::move_window_to_monitor(target, monitor);
-                        }
-                        macdesk_win32::windows::focus_window_async(target, |_| {});
+                        macdesk_win32::windows::focus_window_on_monitor_async(
+                            target,
+                            launch_monitor,
+                            |_| {},
+                        );
                     }
                 }
                 AppAction::PinFileToDock(p) => {
@@ -4615,7 +4682,12 @@ fn run() -> anyhow::Result<()> {
                     }
                     ms
                 };
-                MsgWaitForMultipleObjectsEx(None, sleep_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                MsgWaitForMultipleObjectsEx(
+                    Some(&[settings_request.handle()]),
+                    sleep_ms,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                );
                 woke_from_sleep = true;
             }
         }
@@ -4730,6 +4802,45 @@ fn detect_hot_corner_action<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_settings_requests_wake_only_the_matching_instance_once() -> anyhow::Result<()> {
+        let name = format!("Local\\MacDeskRS_RequestTest_{}", std::process::id());
+        let receiver = SettingsRequest::new(&name)?;
+        let other = SettingsRequest::new(&format!("{name}_Other"))?;
+        assert!(!receiver.take()?);
+        let sender = SettingsRequest::new(&name)?;
+        sender.send()?;
+        sender.send()?;
+        drop(sender);
+        assert!(!other.take()?);
+        let wake = unsafe {
+            MsgWaitForMultipleObjectsEx(
+                Some(&[receiver.handle()]),
+                100,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            )
+        };
+        assert_eq!(wake, WAIT_OBJECT_0);
+        assert!(receiver.take()?);
+        assert!(!receiver.take()?);
+        Ok(())
+    }
+
+    #[test]
+    fn cold_launch_recovers_missing_bars_without_interrupting_login_or_updates() {
+        let mut cfg = MacDeskConfig::default();
+        assert!(!recover_settings_on_start(&cfg, false, false));
+        cfg.dock.enabled = false;
+        assert!(!recover_settings_on_start(&cfg, false, false));
+        cfg.menubar.enabled = false;
+        assert!(recover_settings_on_start(&cfg, false, false));
+        assert!(!recover_settings_on_start(&cfg, false, true));
+        assert!(!recover_settings_on_start(&cfg, true, false));
+        cfg.launch_at_login = true;
+        assert!(!recover_settings_on_start(&cfg, false, false));
+    }
 
     #[test]
     fn relaunch_retries_until_the_previous_instance_releases_its_handle() {

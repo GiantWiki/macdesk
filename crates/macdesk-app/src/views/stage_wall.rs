@@ -10,10 +10,10 @@ use macdesk_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec}
 use macdesk_gfx::theme::{Color, Theme};
 use macdesk_win32::dwm_thumb::{DwmThumbManager, ThumbSlot};
 use macdesk_win32::windows::{
-    clear_stage_confined_slots, focus_window, mount_real_window_in_stage,
-    remove_stage_confined_slot, restore_real_window_snapshot, scan_tray_hidden_stage_windows,
-    set_stage_confined_slots, snapshot_real_window, sync_stage_below_real_windows,
-    tray_chat_group_for_exe_path, RealWindowSnapshot,
+    RealWindowSnapshot, clear_stage_confined_slots, focus_window, is_live_app_window,
+    mount_real_window_in_stage, remove_stage_confined_slot, restore_real_window_snapshot,
+    scan_tray_hidden_stage_windows, set_stage_confined_slots, snapshot_real_window,
+    sync_stage_below_real_windows, tray_chat_group_for_exe_path,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -327,8 +327,7 @@ pub struct StageWallView {
     strip_suppressed_hwnds: HashSet<isize>,
     /// Running background tray-hidden IM / chat windows (WeChat / Weixin / QQ / TIM / DingTalk / Feishu)
     tray_hidden_windows: Vec<WindowInfo>,
-    tray_hidden_hwnds: HashSet<isize>,
-    /// Fallback synthetic negative HWND -> exe_path for tray chat apps that destroyed their HWND on close-to-tray
+    /// Both hidden HWNDs and tray-only placeholders need client-owned activation.
     tray_wake_paths: HashMap<isize, String>,
     pending_wake_group: Option<&'static str>,
     last_tray_scan_sig: u64,
@@ -399,7 +398,6 @@ impl StageWallView {
             uipi_fallback_hwnds: HashSet::new(),
             strip_suppressed_hwnds: HashSet::new(),
             tray_hidden_windows: Vec::new(),
-            tray_hidden_hwnds: HashSet::new(),
             tray_wake_paths: HashMap::new(),
             pending_wake_group: None,
             last_tray_scan_sig: 0,
@@ -455,7 +453,6 @@ impl StageWallView {
             self.uipi_fallback_hwnds.clear();
             self.strip_suppressed_hwnds.clear();
             self.tray_hidden_windows.clear();
-            self.tray_hidden_hwnds.clear();
             self.tray_wake_paths.clear();
             self.pending_wake_group = None;
             self.last_tray_scan_sig = 0;
@@ -517,11 +514,10 @@ impl StageWallView {
     /// and fulfills any pending tray-wake handoff when the newly woken real window appears!
     fn refresh_tray_chat_windows(&mut self, snap: &AppSnapshot, force: bool) {
         if let Some(wake_grp) = self.pending_wake_group {
-            if let Some(woken) = snap
-                .windows
-                .iter()
-                .find(|w| tray_chat_group_for_exe_path(&w.exe_path) == Some(wake_grp))
-            {
+            if let Some(woken) = snap.windows.iter().find(|w| {
+                tray_chat_group_for_exe_path(&w.exe_path) == Some(wake_grp)
+                    && is_live_app_window(w.hwnd, w.pid)
+            }) {
                 let h = woken.hwnd;
                 self.pending_wake_group = None;
                 self.selected_hwnd = h;
@@ -550,8 +546,6 @@ impl StageWallView {
 
         // Keep any currently mounted tray-hidden window visible (it's already in snap.windows once shown)
         self.tray_hidden_windows = scan_tray_hidden_stage_windows(&snap.windows);
-        self.tray_hidden_hwnds = self.tray_hidden_windows.iter().map(|w| w.hwnd).collect();
-        self.tray_wake_paths.clear();
     }
 
     /// Merges visible desktop windows + tray-hidden chat windows + tray-wake fallback entries
@@ -560,11 +554,15 @@ impl StageWallView {
         let mut out: Vec<WindowInfo> = Vec::with_capacity(snap.windows.len() + 4);
         let mut seen_hwnds: HashSet<isize> = HashSet::with_capacity(snap.windows.len() + 4);
         let mut present_groups: HashSet<&'static str> = HashSet::new();
+        self.tray_wake_paths.clear();
 
         for w in &snap.windows {
             if seen_hwnds.insert(w.hwnd) {
                 if let Some(g) = tray_chat_group_for_exe_path(&w.exe_path) {
                     present_groups.insert(g);
+                    if !is_live_app_window(w.hwnd, w.pid) {
+                        self.tray_wake_paths.insert(w.hwnd, w.exe_path.clone());
+                    }
                 }
                 out.push(w.clone());
             }
@@ -578,13 +576,13 @@ impl StageWallView {
             if seen_hwnds.insert(w.hwnd) {
                 if let Some(g) = grp {
                     present_groups.insert(g);
+                    self.tray_wake_paths.insert(w.hwnd, w.exe_path.clone());
                 }
                 out.push(w.clone());
             }
         }
 
         // Fallback via live system tray items if an IM app (e.g. QQ NT / Weixin 4.0) destroyed its HWND on close-to-tray
-        self.tray_wake_paths.clear();
         let mut synth_idx = 1isize;
         for item in &snap.tray_items {
             if item.is_system || item.exe_path.is_empty() {
@@ -627,10 +625,7 @@ impl StageWallView {
         out
     }
 
-    fn trigger_tray_wake_if_synthetic(&mut self, hwnd: isize, actions: &mut Vec<AppAction>) -> bool {
-        if hwnd >= 0 {
-            return false;
-        }
+    fn trigger_tray_wake(&mut self, hwnd: isize, actions: &mut Vec<AppAction>) -> bool {
         if let Some(exe_path) = self.tray_wake_paths.get(&hwnd).cloned() {
             self.pending_wake_group = tray_chat_group_for_exe_path(&exe_path);
             actions.push(AppAction::LaunchPath(exe_path));
@@ -680,7 +675,6 @@ impl StageWallView {
         self.session_order.clear();
         self.strip_suppressed_hwnds.clear();
         self.tray_hidden_windows.clear();
-        self.tray_hidden_hwnds.clear();
         self.tray_wake_paths.clear();
         self.pending_wake_group = None;
         self.last_tray_scan_sig = 0;
@@ -842,8 +836,16 @@ impl StageWallView {
                 let Some(snap) = snapshot_real_window(hwnd) else {
                     continue;
                 };
+                if snap.was_hidden {
+                    continue;
+                }
                 self.original_snapshots.insert(hwnd, snap);
                 any_changed = true;
+            }
+            if !is_live_app_window(hwnd, self.original_snapshots[&hwnd].pid) {
+                self.restore_single_real_window(hwnd);
+                any_changed = true;
+                continue;
             }
             let rect_changed = self.mounted_rects.get(&hwnd) != Some(&target);
             let want_activate = activate_target == Some(hwnd);
@@ -959,7 +961,7 @@ impl StageWallView {
                             self.search_focused = false;
                             self.layout_mode = CockpitLayoutMode::Focus;
                             self.focus_rail_offset = 0;
-                            if !self.trigger_tray_wake_if_synthetic(h, actions) {
+                            if !self.trigger_tray_wake(h, actions) {
                                 self.focused_hero_hwnd = h;
                                 self.selected_hwnd = h;
                                 self.pending_activate_hwnd = Some(h);
@@ -1122,7 +1124,7 @@ impl StageWallView {
                     if let Some(hwnd) = target {
                         self.layout_mode = CockpitLayoutMode::Focus;
                         self.focus_rail_offset = 0;
-                        if !self.trigger_tray_wake_if_synthetic(hwnd, actions) {
+                        if !self.trigger_tray_wake(hwnd, actions) {
                             self.focused_hero_hwnd = hwnd;
                             self.selected_hwnd = hwnd;
                             self.pending_activate_hwnd = Some(hwnd);
@@ -1289,7 +1291,7 @@ impl StageWallView {
                                 self.layout_mode = CockpitLayoutMode::Focus;
                                 self.strip_suppressed_hwnds.clear();
                                 self.focus_rail_offset = 0;
-                                if !self.trigger_tray_wake_if_synthetic(h, actions) {
+                                if !self.trigger_tray_wake(h, actions) {
                                     self.focused_hero_hwnd = h;
                                     self.selected_hwnd = h;
                                     self.pending_activate_hwnd = Some(h);
@@ -1309,7 +1311,7 @@ impl StageWallView {
                             }
                             CockpitHit::CardToggleReal(h) => {
                                 if self.native_paths.contains_key(&h) { continue; }
-                                if self.trigger_tray_wake_if_synthetic(h, actions) {
+                                if self.trigger_tray_wake(h, actions) {
                                     continue;
                                 }
                                 self.selected_hwnd = h;
@@ -1362,7 +1364,7 @@ impl StageWallView {
                                     } else { AppAction::LaunchPath(path) });
                                     continue;
                                 }
-                                if self.trigger_tray_wake_if_synthetic(h, actions) {
+                                if self.trigger_tray_wake(h, actions) {
                                     continue;
                                 }
                                 self.selected_hwnd = h;
@@ -1490,7 +1492,7 @@ impl StageWallView {
         {
             self.focused_hero_hwnd = ordered
                 .iter()
-                .find(|win| win.hwnd > 0 && !self.tray_hidden_hwnds.contains(&win.hwnd))
+                .find(|win| win.hwnd > 0 && !self.tray_wake_paths.contains_key(&win.hwnd))
                 .or_else(|| ordered.first())
                 .map(|win| win.hwnd)
                 .unwrap_or(0);
@@ -1583,11 +1585,7 @@ impl StageWallView {
             CockpitLayoutMode::Spatial => {
                 if self.all_real_spatial {
                     for win in &visible {
-                        if win.hwnd > 0
-                            && !self.uipi_fallback_hwnds.contains(&win.hwnd)
-                            && (!self.tray_hidden_hwnds.contains(&win.hwnd)
-                                || self.manual_real_hwnds.contains(&win.hwnd))
-                        {
+                        if win.hwnd > 0 && !self.uipi_fallback_hwnds.contains(&win.hwnd) {
                             desired_real_ids.insert(win.hwnd);
                         }
                     }
@@ -1614,9 +1612,6 @@ impl StageWallView {
                     if win.hwnd > 0
                         && !self.uipi_fallback_hwnds.contains(&win.hwnd)
                         && !self.strip_suppressed_hwnds.contains(&win.hwnd)
-                        && (!self.tray_hidden_hwnds.contains(&win.hwnd)
-                            || self.manual_real_hwnds.contains(&win.hwnd)
-                            || self.mounted_rects.contains_key(&win.hwnd))
                     {
                         desired_real_ids.insert(win.hwnd);
                     }
@@ -1626,7 +1621,10 @@ impl StageWallView {
         self.native_paths = visible.iter().filter(|window| {
             macdesk_core::compatibility::native_compatibility_app(&cfg.compatibility, &window.exe_path)
         }).map(|window| (window.hwnd, window.exe_path.clone())).collect();
-        desired_real_ids.retain(|hwnd| !self.native_paths.contains_key(hwnd));
+        // Even in Focus mode, wait for the client to show its own input-ready window.
+        desired_real_ids.retain(|hwnd| {
+            !self.native_paths.contains_key(hwnd) && !self.tray_wake_paths.contains_key(hwnd)
+        });
         let all_real_active = !desired_real_ids.is_empty()
             && (self.all_real_spatial
                 || self.layout_mode == CockpitLayoutMode::Strip
@@ -1641,7 +1639,7 @@ impl StageWallView {
         let mut ime_caret: Option<(f32, f32, f32)> = None;
         let selected_hwnd = self.selected_hwnd;
         let pinned_set: HashSet<isize> = self.pinned_order.iter().copied().collect();
-        let tray_hidden_set = self.tray_hidden_hwnds.clone();
+        let tray_hidden_set: HashSet<_> = self.tray_wake_paths.keys().copied().collect();
         let hover_pos = self.hover_pos;
         let cropped = self.cropped_hwnds.clone();
         let scroll_off = self.scroll_offset;
@@ -2544,6 +2542,35 @@ impl StageWallView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_chat_card_waits_for_client_activation_even_with_a_real_hwnd() -> anyhow::Result<()> {
+        let mut view = StageWallView::new(1280, 720)?;
+        let hwnd = view.win.hwnd_isize();
+        let chat = WindowInfo {
+            hwnd,
+            pid: std::process::id(),
+            exe_path: "Weixin.exe".into(),
+            ..Default::default()
+        };
+        let mut snap = AppSnapshot::default();
+        view.tray_hidden_windows.push(chat.clone());
+        let mut actions = Vec::new();
+        assert_eq!(view.combined_windows(&snap).len(), 1);
+        assert!(view.trigger_tray_wake(hwnd, &mut actions));
+        assert!(matches!(&actions[..], [AppAction::LaunchPath(path)] if path == "Weixin.exe"));
+        assert_eq!(view.pending_wake_group, Some("wechat"));
+
+        // The foreground scan can still refer to the hidden HWND for a frame.
+        snap.windows.push(chat);
+        assert_eq!(view.combined_windows(&snap).len(), 1);
+        assert!(view.tray_wake_paths.contains_key(&hwnd));
+        view.win.show();
+        assert_eq!(view.combined_windows(&snap).len(), 1);
+        assert!(!view.trigger_tray_wake(hwnd, &mut actions));
+        assert_eq!(actions.len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn cockpit_layouts_stay_strictly_inside_workspace_with_zero_overlap() {

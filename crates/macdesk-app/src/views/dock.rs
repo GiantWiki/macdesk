@@ -11,7 +11,7 @@ use macdesk_gfx::canvas::{GlassCanvas, RectF};
 use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
 use macdesk_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
 use macdesk_gfx::theme::{Color, Theme};
-use macdesk_win32::windows::{is_any_mouse_button_down, is_window_foreground, window_belongs_to_process};
+use macdesk_win32::windows::{is_any_mouse_button_down, is_live_app_window, is_window_foreground};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
@@ -579,9 +579,15 @@ impl DockView {
             self.bounce_times.insert(entry.uid.clone(), Instant::now());
             self.dirty = true;
         }
-        let windows: Vec<_> = entry.windows.iter()
-            .filter(|window| window_belongs_to_process(window.hwnd, window.pid)).collect();
-        let foreground = windows.iter()
+        // A client may have hidden its window between the snapshot and this click.
+        // Keep minimized windows, but route hidden ones through normal app activation.
+        let windows: Vec<_> = entry
+            .windows
+            .iter()
+            .filter(|window| is_live_app_window(window.hwnd, window.pid))
+            .collect();
+        let foreground = windows
+            .iter()
             .find(|window| is_window_foreground(window.hwnd))
             .map(|window| window.hwnd);
         let last_active = windows.iter()
@@ -1887,6 +1893,34 @@ mod tests {
         cfg.dock.meters.displays = DockMeterDisplays::Secondary;
         dock.render(&gpu, &cfg, &cfg.dock, &snap, &Theme::LIGHT);
         assert!(dock.meters_rect.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_chat_window_in_stale_dock_snapshot_uses_app_activation() -> anyhow::Result<()> {
+        let cfg = MacDeskConfig::default();
+        let mut dock = DockView::new(1280, 720, &cfg)?;
+        // A live HWND with the original PID can already be hidden before the next scan.
+        let window = WindowInfo {
+            hwnd: dock.win.hwnd_isize(),
+            pid: std::process::id(),
+            exe_path: "Weixin.exe".into(),
+            ..Default::default()
+        };
+        let entry = DockAppEntry {
+            uid: "chat".into(),
+            name: "微信".into(),
+            exe_path: "微信.lnk".into(),
+            icon_key: String::new(),
+            pinned: true,
+            running: true,
+            active: false,
+            windows: vec![window],
+            kind: DockEntryKind::App,
+        };
+        let mut actions = Vec::new();
+        dock.activate_entry(&entry, 45.0, false, false, &mut actions);
+        assert!(matches!(&actions[..], [AppAction::LaunchPath(path)] if path == "微信.lnk"));
         Ok(())
     }
 
