@@ -1,11 +1,14 @@
 pub mod dock;
 mod dock_meters;
+mod hotkeys;
 pub mod island;
+mod launchpad;
 mod media_controls;
 pub mod menubar;
 pub mod overlays;
 pub mod popovers;
 pub mod settings;
 pub mod stage_wall;
+pub(crate) mod todo;
 pub mod widget_gallery;
 pub mod widgets;

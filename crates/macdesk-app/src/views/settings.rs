@@ -1,4 +1,5 @@
 use super::dock_meters;
+use super::hotkeys::{HotkeyEdit, HotkeySlot};
 use crate::actions::AppAction;
 use macdesk_core::config::{
     format_hotkey_combo, DockMeterDisplays, DockMeterPosition, DockMeterStyle, KeysConfig,
@@ -23,7 +24,8 @@ enum SettingHit {
     ToggleMaximize,
     Toggle(&'static str),
     Choice(&'static str, String),
-    RecordHotkey(&'static str),
+    RecordHotkey(HotkeySlot),
+    EditHotkey(HotkeyEdit),
     ResetHotkeys,
     Action(AppAction),
 }
@@ -59,7 +61,8 @@ pub struct SettingsView {
     drag_offset: (f32, f32),
     last_drag_paint: std::time::Instant,
     dragging_slider: Option<&'static str>,
-    recording_hotkey: Option<&'static str>,
+    recording_hotkey: Option<HotkeySlot>,
+    hotkey_notice: Option<String>,
     hover_pos: Option<(f32, f32)>,
     last_hover_sig: Option<(usize, bool)>,
     pub dirty: bool,
@@ -107,6 +110,7 @@ impl SettingsView {
             last_drag_paint: std::time::Instant::now() - std::time::Duration::from_secs(1),
             dragging_slider: None,
             recording_hotkey: None,
+            hotkey_notice: None,
             hover_pos: None,
             last_hover_sig: None,
             dirty: false,
@@ -117,6 +121,7 @@ impl SettingsView {
 
     /// Opens or restores Settings and ALWAYS raises it cleanly to the foreground Z-order!
     pub fn open_tab(&mut self, tab: usize) {
+        self.stop_recording();
         self.active_tab = tab.min(Self::TAB_COUNT - 1);
         self.open = true;
         self.minimized = false;
@@ -132,8 +137,10 @@ impl SettingsView {
     }
 
     fn stop_recording(&mut self) {
-        if self.recording_hotkey.is_some() {
-            self.recording_hotkey = None;
+        if self.hotkey_notice.take().is_some() {
+            self.dirty = true;
+        }
+        if self.recording_hotkey.take().is_some() {
             set_hotkey_recording(false);
             self.dirty = true;
         }
@@ -208,21 +215,25 @@ impl SettingsView {
                 }
                 WindowEvent::DisplayChanged => self.fit_monitor(false),
                 WindowEvent::KeyDown { vk } => {
-                    if let Some(slot_key) = self.recording_hotkey {
+                    if let Some(slot) = self.recording_hotkey {
                         if vk == 0x1B {
                             // Esc cancels shortcut recording without closing Settings
                             self.stop_recording();
                         } else if vk == 0x08 || vk == 0x2E {
                             // Backspace / Delete disables this shortcut cleanly
-                            Self::set_hotkey_enabled(cfg, slot_key, false);
+                            slot.binding_mut(&mut cfg.keys).enabled = false;
                             self.stop_recording();
                             actions.push(AppAction::SaveConfig);
                         } else {
                             let (ctrl, alt, shift) = current_modifier_state();
                             if let Some(combo) = format_hotkey_combo(ctrl, alt, shift, vk) {
-                                Self::set_hotkey_combo(cfg, slot_key, combo);
-                                self.stop_recording();
-                                actions.push(AppAction::SaveConfig);
+                                match HotkeyEdit::Record(slot, combo).apply(&mut cfg.keys, actions) {
+                                    Ok(()) => self.stop_recording(),
+                                    Err(notice) => {
+                                        self.hotkey_notice = Some(notice);
+                                        self.dirty = true;
+                                    }
+                                }
                             }
                         }
                     } else if vk == 0x1B {
@@ -385,10 +396,16 @@ impl SettingsView {
                                 if self.recording_hotkey == Some(slot) {
                                     self.stop_recording();
                                 } else {
+                                    self.hotkey_notice = None;
                                     self.recording_hotkey = Some(slot);
                                     set_hotkey_recording(true);
                                     self.dirty = true;
                                 }
+                            }
+                            SettingHit::EditHotkey(edit) => {
+                                self.stop_recording();
+                                self.hotkey_notice = edit.apply(&mut cfg.keys, actions).err();
+                                self.dirty = true;
                             }
                             SettingHit::ResetHotkeys => {
                                 self.stop_recording();
@@ -511,19 +528,6 @@ impl SettingsView {
             "nightShift.enabled" => actions.push(AppAction::ToggleNightShift),
             "hotCorners.enabled" => cfg.hot_corners.enabled = !cfg.hot_corners.enabled,
             "keys.interceptWinA" => cfg.keys.intercept_win_a = !cfg.keys.intercept_win_a,
-            "keys.globalEnabled" => cfg.keys.global_enabled = !cfg.keys.global_enabled,
-            "keys.launchpad.enabled" => cfg.keys.launchpad.enabled = !cfg.keys.launchpad.enabled,
-            "keys.switcher.enabled" => cfg.keys.switcher.enabled = !cfg.keys.switcher.enabled,
-            "keys.stageWall.enabled" => cfg.keys.stage_wall.enabled = !cfg.keys.stage_wall.enabled,
-            "keys.colorPicker.enabled" => {
-                cfg.keys.color_picker.enabled = !cfg.keys.color_picker.enabled;
-            }
-            "keys.toggleTaskbar.enabled" => {
-                cfg.keys.toggle_taskbar.enabled = !cfg.keys.toggle_taskbar.enabled;
-            }
-            "keys.windowSnap.enabled" => {
-                cfg.keys.window_snap_enabled = !cfg.keys.window_snap_enabled;
-            }
             "osd.replaceNative" => cfg.osd.replace_native = !cfg.osd.replace_native,
             "solidSettings" => cfg.solid_settings = !cfg.solid_settings,
             "updates.autoCheck" => cfg.updates.auto_check = !cfg.updates.auto_check,
@@ -629,43 +633,6 @@ impl SettingsView {
         }
     }
 
-    fn set_hotkey_combo(cfg: &mut MacDeskConfig, slot: &str, combo: String) {
-        match slot {
-            "launchpad" => {
-                cfg.keys.launchpad.combo = combo;
-                cfg.keys.launchpad.enabled = true;
-            }
-            "switcher" => {
-                cfg.keys.switcher.combo = combo;
-                cfg.keys.switcher.enabled = true;
-            }
-            "stageWall" => {
-                cfg.keys.stage_wall.combo = combo;
-                cfg.keys.stage_wall.enabled = true;
-            }
-            "colorPicker" => {
-                cfg.keys.color_picker.combo = combo;
-                cfg.keys.color_picker.enabled = true;
-            }
-            "toggleTaskbar" => {
-                cfg.keys.toggle_taskbar.combo = combo;
-                cfg.keys.toggle_taskbar.enabled = true;
-            }
-            _ => {}
-        }
-    }
-
-    fn set_hotkey_enabled(cfg: &mut MacDeskConfig, slot: &str, enabled: bool) {
-        match slot {
-            "launchpad" => cfg.keys.launchpad.enabled = enabled,
-            "switcher" => cfg.keys.switcher.enabled = enabled,
-            "stageWall" => cfg.keys.stage_wall.enabled = enabled,
-            "colorPicker" => cfg.keys.color_picker.enabled = enabled,
-            "toggleTaskbar" => cfg.keys.toggle_taskbar.enabled = enabled,
-            _ => {}
-        }
-    }
-
     pub fn render(
         &mut self,
         gpu: &GpuDevice,
@@ -711,6 +678,7 @@ impl SettingsView {
         let wall_scroll = self.wall_scroll;
         let log_scroll = self.log_scroll;
         let recording_hotkey = self.recording_hotkey;
+        let hotkey_notice = self.hotkey_notice.as_deref();
         let mut wall_max_scroll = 0.0f32;
         let mut log_max_scroll = 0.0f32;
         let mut hits = Vec::new();
@@ -1759,7 +1727,7 @@ impl SettingsView {
                     // Interactive Global Hotkeys Header + Master Switch + Reset Defaults
                     let hdr = RectF::new(content.x, fb.row_y + 2.0, content.w, 28.0);
                     c.draw_text(
-                        "全局快捷键（点击左侧键位录制新组合键，Esc 取消，Backspace 关闭）",
+                        if cfg.keys.global_enabled { "全局快捷键" } else { "全局快捷键已暂停，仍可编辑快捷键" },
                         RectF::new(hdr.x + 2.0, hdr.y, hdr.w - 150.0, hdr.h),
                         11.0,
                         TextWeight::SemiBold,
@@ -1778,24 +1746,35 @@ impl SettingsView {
                     fb.hits.push((reset_btn, SettingHit::ResetHotkeys));
                     let master_sw = RectF::new(hdr.right() - 46.0, hdr.y + 3.0, 42.0, 22.0);
                     draw_mac_switch(c, master_sw, cfg.keys.global_enabled, theme);
-                    fb.hits.push((master_sw.inset(-4.0, -4.0), SettingHit::Toggle("keys.globalEnabled")));
+                    fb.hits.push((master_sw.inset(-4.0, -4.0), SettingHit::EditHotkey(HotkeyEdit::ToggleAll)));
 
-                    let custom_rows: [(&'static str, &'static str, &str, &str, bool); 5] = [
-                        ("launchpad", "keys.launchpad.enabled", &cfg.keys.launchpad.combo, "呼出悬浮启动台 (Launchpad)", cfg.keys.launchpad.enabled),
-                        ("switcher", "keys.switcher.enabled", &cfg.keys.switcher.combo, "打开居中应用切换器 (App Switcher)", cfg.keys.switcher.enabled),
-                        ("stageWall", "keys.stageWall.enabled", &cfg.keys.stage_wall.combo, "打开台前控制台 (Stage Wall)", cfg.keys.stage_wall.enabled),
-                        ("colorPicker", "keys.colorPicker.enabled", &cfg.keys.color_picker.combo, "启动 9x9 放大镜屏幕取色器", cfg.keys.color_picker.enabled),
-                        ("toggleTaskbar", "keys.toggleTaskbar.enabled", &cfg.keys.toggle_taskbar.combo, "临时切换 Windows 原生任务栏", cfg.keys.toggle_taskbar.enabled),
-                    ];
-                    let mut sy = hdr.bottom() + 6.0;
-                    for (slot, tog_key, combo, desc, enabled) in custom_rows {
+                    let error_text = if theme.dark {
+                        Color::rgb_u8(255, 164, 155, 1.0)
+                    } else {
+                        Color::rgb_u8(174, 36, 36, 1.0)
+                    };
+                    let hint = RectF::new(content.x + 2.0, hdr.bottom(), content.w - 4.0, 24.0);
+                    c.draw_text(
+                        hotkey_notice.unwrap_or("点击键位录制，Esc 取消，Backspace 或 Delete 关闭。冲突时请重录或关闭其中一项"),
+                        hint,
+                        11.5,
+                        TextWeight::Medium,
+                        if hotkey_notice.is_some() { error_text } else { theme.text_muted },
+                        TextAlign::Left,
+                    );
+
+                    let mut sy = hint.bottom() + 6.0;
+                    for (slot, desc) in HotkeySlot::ROWS {
+                        let (_, binding) = slot.binding(&cfg.keys);
+                        let combo = &binding.combo;
+                        let conflict = slot.current_conflict(&cfg.keys);
                         let r = RectF::new(content.x, sy, content.w, 33.0);
                         let is_rec = recording_hotkey == Some(slot);
-                        let active = cfg.keys.global_enabled && enabled;
+                        let active = cfg.keys.global_enabled && binding.enabled;
                         draw_settings_card(c, r, 10.0, theme, if active { 1.0 } else { 0.58 });
 
                         // Clickable Keycap Pill -> Live Hotkey Recorder!
-                        let key_r = RectF::new(r.x + 8.0, r.y + 4.0, 152.0, 25.0);
+                        let key_r = RectF::new(r.x + 8.0, r.y + 4.0, 184.0, 25.0);
                         let key_hov = hover_pos.is_some_and(|(x, y)| key_r.contains(x, y));
                         let key_bg = if is_rec {
                             theme.accent
@@ -1833,17 +1812,17 @@ impl SettingsView {
                         fb.hits.push((key_r, SettingHit::RecordHotkey(slot)));
 
                         c.draw_text(
-                            desc,
+                            conflict.as_deref().unwrap_or(desc),
                             RectF::new(key_r.right() + 12.0, r.y, r.w - key_r.w - 76.0, r.h),
                             11.5,
                             TextWeight::Normal,
-                            if active { theme.text } else { theme.text_muted },
+                            if conflict.is_some() { error_text } else if active { theme.text } else { theme.text_muted },
                             TextAlign::Left,
                         );
 
                         let sw_r = RectF::new(r.right() - 48.0, r.cy() - 10.0, 38.0, 20.0);
-                        draw_mac_switch(c, sw_r, active, theme);
-                        fb.hits.push((sw_r.inset(-4.0, -4.0), SettingHit::Toggle(tog_key)));
+                        draw_mac_switch(c, sw_r, binding.enabled, theme);
+                        fb.hits.push((sw_r.inset(-4.0, -4.0), SettingHit::EditHotkey(HotkeyEdit::Toggle(slot))));
                         sy += 37.0;
                     }
 
@@ -1851,10 +1830,10 @@ impl SettingsView {
                     let snap_r = RectF::new(content.x, sy, content.w, 33.0);
                     let snap_active = cfg.keys.global_enabled && cfg.keys.window_snap_enabled;
                     draw_settings_card(c, snap_r, 10.0, theme, if snap_active { 1.0 } else { 0.58 });
-                    let snap_badge = RectF::new(snap_r.x + 8.0, snap_r.y + 4.0, 152.0, 25.0);
+                    let snap_badge = RectF::new(snap_r.x + 8.0, snap_r.y + 4.0, 184.0, 25.0);
                     c.fill_rounded_rect(snap_badge, 8.0, theme.surface_card);
                     c.draw_text(
-                        "Ctrl + Alt + 方向 / C / ↵",
+                        "Ctrl + Alt + 方向 / C / ↵ / T",
                         snap_badge,
                         10.2,
                         TextWeight::SemiBold,
@@ -1862,7 +1841,7 @@ impl SettingsView {
                         TextAlign::Center,
                     );
                     c.draw_text(
-                        "窗口半屏贴合 / 居中 / 最大化 / 置顶 (Ctrl+Alt+T)",
+                        "窗口管理（贴合 / 居中 / 最大化 / 置顶）",
                         RectF::new(snap_badge.right() + 12.0, snap_r.y, snap_r.w - snap_badge.w - 76.0, snap_r.h),
                         11.3,
                         TextWeight::Normal,
@@ -1870,8 +1849,8 @@ impl SettingsView {
                         TextAlign::Left,
                     );
                     let snap_sw = RectF::new(snap_r.right() - 48.0, snap_r.cy() - 10.0, 38.0, 20.0);
-                    draw_mac_switch(c, snap_sw, snap_active, theme);
-                    fb.hits.push((snap_sw.inset(-4.0, -4.0), SettingHit::Toggle("keys.windowSnap.enabled")));
+                    draw_mac_switch(c, snap_sw, cfg.keys.window_snap_enabled, theme);
+                    fb.hits.push((snap_sw.inset(-4.0, -4.0), SettingHit::EditHotkey(HotkeyEdit::ToggleSnap)));
                 }
                 8 => {
                     // ---- Tab 8: GitHub 开源地址 + 自动更新中心 + 实时引擎遥测 ----

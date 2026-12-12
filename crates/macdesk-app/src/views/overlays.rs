@@ -1,5 +1,7 @@
+use super::launchpad::{self, COLS, ROWS, Selection};
+use super::todo::{self, VISIBLE_ROWS, serialize_todo_lines};
+use super::widgets::countdown_date;
 use crate::actions::AppAction;
-use crate::views::widgets::{parse_todo_lines, serialize_todo_lines, TodoLine};
 use macdesk_core::config::{AiRelayConfig, MacDeskConfig, WidgetItemConfig};
 use macdesk_core::state::{AppCatalogItem, AppSnapshot};
 use macdesk_gfx::canvas::{GlassCanvas, RectF};
@@ -7,7 +9,6 @@ use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
 use macdesk_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
 use macdesk_gfx::theme::{Color, Theme};
 use macdesk_gfx::widgets_ui::draw_pill_button;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -70,7 +71,8 @@ enum OverlayHitKind {
     EditorFontSize(f32),
     EditorFontBold,
     TodoToggleImportantInput,
-    TodoAddNow,
+    TodoApply,
+    TodoEdit(usize),
     TodoToggleDone(usize),
     TodoToggleImportant(usize),
     TodoMove(usize, isize),
@@ -111,10 +113,7 @@ pub struct OverlayHost {
     ed_font_family: String,
     ed_font_size: f32,
     ed_font_bold: bool,
-    todo_items: Vec<TodoLine>,
-    todo_input: String,
-    todo_input_important: bool,
-    todo_scroll: usize,
+    todo: todo::Editor,
     relay_name: String,
     relay_url: String,
     relay_key: String,
@@ -122,8 +121,7 @@ pub struct OverlayHost {
     relay_show_key: bool,
     ime_preedit: String,
     select_all: bool,
-    page: usize,
-    total_pages: usize,
+    selection: Selection,
     status_toast: Option<(String, Instant)>,
     hits: Vec<Hit>,
     right_hits: Vec<(RectF, String, String)>, // (rect, path, app_name)
@@ -138,10 +136,6 @@ pub struct OverlayHost {
 }
 
 impl OverlayHost {
-    const LP_COLS: usize = 6;
-    const LP_ROWS: usize = 4;
-    const LP_PER_PAGE: usize = Self::LP_COLS * Self::LP_ROWS;
-
     pub fn new(screen_w: i32, screen_h: i32) -> anyhow::Result<Self> {
         let win = ComposedWindow::new(
             "MacDesk Overlay",
@@ -174,10 +168,7 @@ impl OverlayHost {
             ed_font_family: "Microsoft YaHei UI".into(),
             ed_font_size: 14.0,
             ed_font_bold: false,
-            todo_items: Vec::new(),
-            todo_input: String::new(),
-            todo_input_important: false,
-            todo_scroll: 0,
+            todo: todo::Editor::default(),
             relay_name: String::new(),
             relay_url: String::new(),
             relay_key: String::new(),
@@ -185,8 +176,7 @@ impl OverlayHost {
             relay_show_key: false,
             ime_preedit: String::new(),
             select_all: false,
-            page: 0,
-            total_pages: 1,
+            selection: Selection::default(),
             status_toast: None,
             hits: Vec::new(),
             right_hits: Vec::new(),
@@ -260,35 +250,6 @@ impl OverlayHost {
         }
     }
 
-    fn paste_into_relay_editor(&mut self) {
-        let Some(clip) = macdesk_win32::windows::get_clipboard_text() else {
-            return;
-        };
-        let clean: String = clip.chars().filter(|c| !c.is_control()).collect();
-        let trimmed = clean.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        match self.relay_focus {
-            0 => {
-                let take_n = 32usize.saturating_sub(self.relay_name.chars().count());
-                self.relay_name.push_str(&trimmed.chars().take(take_n).collect::<String>());
-            }
-            1 => {
-                if self.relay_url == "https://" && (trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
-                    self.relay_url.clear();
-                }
-                let take_n = 160usize.saturating_sub(self.relay_url.chars().count());
-                self.relay_url.push_str(&trimmed.chars().take(take_n).collect::<String>());
-            }
-            _ => {
-                let take_n = 256usize.saturating_sub(self.relay_key.chars().count());
-                self.relay_key.push_str(&trimmed.chars().take(take_n).collect::<String>());
-            }
-        }
-        self.dirty = true;
-    }
-
     pub fn open_widget_editor(&mut self, item: &WidgetItemConfig) {
         self.ed_font_family = item.font_family.clone();
         self.ed_font_size = item.font_size.clamp(11.0, 22.0);
@@ -296,10 +257,7 @@ impl OverlayHost {
         self.ed_title = item.title.clone();
         self.ed_body = item.subtitle.clone();
         if item.kind == "todo" {
-            self.todo_items = parse_todo_lines(&item.subtitle, item.checked_mask);
-            self.todo_input.clear();
-            self.todo_input_important = false;
-            self.todo_scroll = 0;
+            self.todo = todo::Editor::new(&item.subtitle, item.checked_mask);
         }
         // Focus quick-add / body directly for notes & todo lists so users can type immediately;
         // focus city/title for weather & countdown!
@@ -310,40 +268,29 @@ impl OverlayHost {
         });
     }
 
-    fn commit_todo_quick_add(&mut self) -> bool {
-        let t = self.todo_input.trim().to_string();
-        if t.is_empty() || self.todo_items.len() >= 24 {
-            return false;
-        }
-        self.todo_items.push(TodoLine {
-            text: t,
-            important: self.todo_input_important,
-            done: false,
-        });
-        self.todo_input.clear();
-        self.todo_input_important = false;
-        let max_vis = 6usize;
-        if self.todo_items.len() > max_vis {
-            self.todo_scroll = self.todo_items.len() - max_vis;
-        }
-        self.dirty = true;
-        true
-    }
-
     fn save_widget_editor(&mut self, actions: &mut Vec<AppAction>) {
         if let ActiveOverlay::WidgetEditor { widget_id, kind } = self.active.clone() {
+            if (kind == "todo" && !self.todo.commit())
+                || (kind == "countdown" && countdown_date(&self.ed_body).is_none())
+            {
+                if !self.ed_focus_body {
+                    self.reset_ime_input_state();
+                    self.ed_focus_body = true;
+                }
+                self.dirty = true;
+                return;
+            }
             if matches!(kind.as_str(), "note" | "todo") {
                 actions.push(AppAction::WidgetSetTypography { id: widget_id.clone(),
                     family: self.ed_font_family.clone(), size: self.ed_font_size, bold: self.ed_font_bold });
             }
             if kind == "todo" {
-                let _ = self.commit_todo_quick_add();
                 let title = if self.ed_title.trim().is_empty() {
                     "今日待办".into()
                 } else {
                     self.ed_title.trim().to_string()
                 };
-                let (subtitle, checked_mask) = serialize_todo_lines(&self.todo_items);
+                let (subtitle, checked_mask) = serialize_todo_lines(&self.todo.items);
                 actions.push(AppAction::WidgetUpdateTodo {
                     id: widget_id,
                     title,
@@ -354,7 +301,11 @@ impl OverlayHost {
                 return;
             }
             let mut title = self.ed_title.trim().to_string();
-            let subtitle = self.ed_body.trim_end().to_string();
+            let subtitle = if kind == "countdown" {
+                self.ed_body.trim().to_owned()
+            } else {
+                self.ed_body.trim_end().to_owned()
+            };
             if kind == "weather" && title.is_empty() {
                 title = "自动定位".into();
             }
@@ -367,40 +318,29 @@ impl OverlayHost {
         }
     }
 
-    fn paste_into_widget_editor(&mut self) {
-        let Some(clip) = macdesk_win32::windows::get_clipboard_text() else {
+    fn paste_text(&mut self, clip: &str) {
+        if clip.trim().is_empty() {
             return;
-        };
-        let is_weather = matches!(&self.active, ActiveOverlay::WidgetEditor { kind, .. } if kind == "weather");
-        let is_todo = matches!(&self.active, ActiveOverlay::WidgetEditor { kind, .. } if kind == "todo");
-        if !self.ed_focus_body || is_weather {
-            let clean: String = clip
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(36usize.saturating_sub(self.ed_title.chars().count()))
-                .collect();
-            self.ed_title.push_str(&clean);
-        } else if is_todo {
-            let clean: String = clip
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(64usize.saturating_sub(self.todo_input.chars().count()))
-                .collect();
-            self.todo_input.push_str(&clean);
-        } else {
-            let is_countdown = matches!(&self.active, ActiveOverlay::WidgetEditor { kind, .. } if kind == "countdown");
-            let max_chars: usize = if is_countdown { 16 } else { 320 };
-            let remain = max_chars.saturating_sub(self.ed_body.chars().count());
-            let clean: String = clip
-                .replace("\r\n", "\n")
-                .replace('\r', "\n")
-                .chars()
-                .filter(|c| (!c.is_control()) || (!is_countdown && *c == '\n'))
-                .take(remain)
-                .collect();
-            self.ed_body.push_str(&clean);
         }
-        self.dirty = true;
+        match &self.active {
+            ActiveOverlay::Launchpad => self.push_text_into_active_input(clip.trim()),
+            ActiveOverlay::WidgetEditor { kind, .. } if self.ed_focus_body && kind == "note" => {
+                self.push_text_into_active_input(&clip.replace("\r\n", "\n").replace('\r', "\n"));
+            }
+            ActiveOverlay::RelayEditor { .. } => {
+                let clean: String = clip.chars().filter(|c| !c.is_control()).collect();
+                let trimmed = clean.trim();
+                if self.relay_focus == 1
+                    && self.relay_url == "https://"
+                    && (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+                {
+                    self.select_all = true;
+                }
+                self.push_text_into_active_input(trimmed);
+            }
+            ActiveOverlay::WidgetEditor { .. } => self.push_text_into_active_input(clip),
+            _ => {}
+        }
     }
 
     fn reset_ime_input_state(&mut self) {
@@ -415,11 +355,11 @@ impl OverlayHost {
                 self.cat_input_buf.clear();
             } else {
                 self.search_query.clear();
-                self.page = 0;
+                self.selection.reset();
             }
         } else if let ActiveOverlay::WidgetEditor { kind, .. } = &self.active {
             if self.ed_focus_body && kind == "todo" {
-                self.todo_input.clear();
+                self.todo.input.clear();
             } else if self.ed_focus_body && kind != "weather" {
                 self.ed_body.clear();
             } else {
@@ -443,7 +383,7 @@ impl OverlayHost {
             }
         } else if let ActiveOverlay::WidgetEditor { kind, .. } = &self.active {
             if self.ed_focus_body && kind == "todo" {
-                Some(self.todo_input.clone())
+                Some(self.todo.input.clone())
             } else if self.ed_focus_body && kind != "weather" {
                 Some(self.ed_body.clone())
             } else {
@@ -461,71 +401,44 @@ impl OverlayHost {
     }
 
     fn push_text_into_active_input(&mut self, text: &str) {
-        if text.is_empty() {
+        let (field, limit, multiline) = match &self.active {
+            ActiveOverlay::Launchpad if self.cat_input_mode != CatInputMode::None => {
+                (&mut self.cat_input_buf, 12usize, false)
+            }
+            ActiveOverlay::Launchpad => (&mut self.search_query, 32, false),
+            ActiveOverlay::WidgetEditor { kind, .. } => match kind.as_str() {
+                "todo" if self.ed_focus_body => (&mut self.todo.input, 64, false),
+                "countdown" if self.ed_focus_body => (&mut self.ed_body, 16, false),
+                "note" if self.ed_focus_body => (&mut self.ed_body, 320, true),
+                _ => (&mut self.ed_title, 36, false),
+            },
+            ActiveOverlay::RelayEditor { .. } => match self.relay_focus {
+                0 => (&mut self.relay_name, 32, false),
+                1 => (&mut self.relay_url, 160, false),
+                _ => (&mut self.relay_key, 256, false),
+            },
+            _ => return,
+        };
+        // An empty commit or unusable clipboard must leave the selection intact.
+        let used = if self.select_all { 0 } else { field.chars().count() };
+        let mut accepted = text
+            .chars()
+            .filter(|c| !c.is_control() || (multiline && *c == '\n'))
+            .take(limit.saturating_sub(used))
+            .peekable();
+        if accepted.peek().is_none() {
             return;
         }
         if self.select_all {
-            self.clear_active_input_field();
+            field.clear();
             self.select_all = false;
         }
-        if matches!(self.active, ActiveOverlay::Launchpad) {
-            for ch in text.chars().filter(|c| !c.is_control()) {
-                if self.cat_input_mode != CatInputMode::None {
-                    if self.cat_input_buf.chars().count() < 12 {
-                        self.cat_input_buf.push(ch);
-                        self.dirty = true;
-                    }
-                } else if self.search_query.chars().count() < 32 {
-                    self.app_ctx_menu = None;
-                    self.search_query.push(ch);
-                    self.page = 0;
-                    self.dirty = true;
-                }
-            }
-        } else if let ActiveOverlay::WidgetEditor { kind, .. } = &self.active {
-            let is_todo = kind == "todo";
-            let is_weather = kind == "weather";
-            let is_countdown = kind == "countdown";
-            let allow_nl = self.ed_focus_body && !is_todo && !is_weather && !is_countdown;
-            for ch in text.chars() {
-                if ch.is_control() && !(allow_nl && ch == '\n') {
-                    continue;
-                }
-                if self.ed_focus_body && is_todo {
-                    if self.todo_input.chars().count() < 64 {
-                        self.todo_input.push(ch);
-                        self.dirty = true;
-                    }
-                } else if self.ed_focus_body && !is_weather {
-                    let max_c = if is_countdown { 16 } else { 320 };
-                    if self.ed_body.chars().count() < max_c {
-                        self.ed_body.push(ch);
-                        self.dirty = true;
-                    }
-                } else if self.ed_title.chars().count() < 32 {
-                    self.ed_title.push(ch);
-                    self.dirty = true;
-                }
-            }
-        } else if matches!(self.active, ActiveOverlay::RelayEditor { .. }) {
-            for ch in text.chars().filter(|c| !c.is_control()) {
-                match self.relay_focus {
-                    0 if self.relay_name.chars().count() < 32 => {
-                        self.relay_name.push(ch);
-                        self.dirty = true;
-                    }
-                    1 if self.relay_url.chars().count() < 160 => {
-                        self.relay_url.push(ch);
-                        self.dirty = true;
-                    }
-                    2 if self.relay_key.chars().count() < 256 => {
-                        self.relay_key.push(ch);
-                        self.dirty = true;
-                    }
-                    _ => {}
-                }
-            }
+        field.extend(accepted);
+        if matches!(self.active, ActiveOverlay::Launchpad) && self.cat_input_mode == CatInputMode::None {
+            self.app_ctx_menu = None;
+            self.selection.reset();
         }
+        self.dirty = true;
     }
 
     pub fn open(&mut self, next: ActiveOverlay) {
@@ -534,7 +447,7 @@ impl OverlayHost {
         self.cat_input_mode = CatInputMode::None;
         self.cat_input_buf.clear();
         self.app_ctx_menu = None;
-        self.page = 0;
+        self.selection.reset();
         self.status_toast = None;
         self.hover_pos = None;
         self.last_hover_idx = None;
@@ -615,32 +528,22 @@ impl OverlayHost {
     }
 
     fn filter_catalog<'a>(&self, cfg: &MacDeskConfig, snap: &'a AppSnapshot) -> Vec<&'a AppCatalogItem> {
-        let active_cat = self
-            .active_category_id
-            .as_deref()
-            .and_then(|cid| cfg.launchpad.categories.iter().find(|c| c.id == cid));
-        let q = self.search_query.trim().to_ascii_lowercase();
-        snap.catalog
-            .iter()
-            .filter(|app| !cfg.launchpad.hidden_apps.iter().any(|path| path.eq_ignore_ascii_case(&app.path)))
-            .filter(|a| {
-                if let Some(cat) = active_cat {
-                    if !cat.app_paths.iter().any(|p| p.eq_ignore_ascii_case(&a.path)) {
-                        return false;
-                    }
-                }
-                if q.is_empty() {
-                    return true;
-                }
-                if a.name.to_ascii_lowercase().contains(&q) {
-                    return true;
-                }
-                Path::new(&a.path)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|stem| stem.to_ascii_lowercase().contains(&q))
-            })
-            .collect()
+        launchpad::search(
+            &snap.catalog,
+            &cfg.launchpad,
+            self.active_category_id.as_deref(),
+            &self.search_query,
+        )
+    }
+
+    fn navigate_launchpad(&mut self, vk: u16, cfg: &MacDeskConfig, snap: &AppSnapshot) {
+        if self.cat_input_mode != CatInputMode::None || !self.ime_preedit.is_empty() {
+            return;
+        }
+        let len = self.filter_catalog(cfg, snap).len();
+        self.selection.navigate(vk, len);
+        self.app_ctx_menu = None;
+        self.dirty = true;
     }
 
     fn commit_category_input(&mut self, actions: &mut Vec<AppAction>) {
@@ -675,7 +578,17 @@ impl OverlayHost {
     }
 
     pub fn handle_events(&mut self, cfg: &MacDeskConfig, snap: &AppSnapshot, actions: &mut Vec<AppAction>) {
-        for ev in self.win.drain_events() {
+        self.process_events(self.win.drain_events(), cfg, snap, actions);
+    }
+
+    fn process_events(
+        &mut self,
+        events: Vec<WindowEvent>,
+        cfg: &MacDeskConfig,
+        snap: &AppSnapshot,
+        actions: &mut Vec<AppAction>,
+    ) {
+        for ev in events {
             match ev {
                 WindowEvent::Deactivated => {
                     if self.app_ctx_menu.take().is_some() {
@@ -693,11 +606,17 @@ impl OverlayHost {
                             self.dirty = true;
                         } else if !self.search_query.is_empty() {
                             self.search_query.clear();
-                            self.page = 0;
+                            self.selection.reset();
                             self.dirty = true;
                         } else {
                             self.close();
                         }
+                    } else if matches!(&self.active, ActiveOverlay::WidgetEditor { kind, .. } if kind == "todo")
+                        && self.todo.editing.is_some()
+                    {
+                        self.reset_ime_input_state();
+                        self.todo.cancel();
+                        self.dirty = true;
                     } else {
                         self.close();
                     }
@@ -713,12 +632,12 @@ impl OverlayHost {
                             self.dirty = true;
                         } else {
                             self.search_query.pop();
-                            self.page = 0;
+                            self.selection.reset();
                             self.dirty = true;
                         }
                     } else if let ActiveOverlay::WidgetEditor { kind, .. } = &self.active {
                         if self.ed_focus_body && kind == "todo" {
-                            self.todo_input.pop();
+                            self.todo.input.pop();
                         } else if self.ed_focus_body && kind != "weather" {
                             self.ed_body.pop();
                         } else {
@@ -774,34 +693,29 @@ impl OverlayHost {
                     }
                 }
                 WindowEvent::KeyDown { vk: 0x56 } => {
-                    if matches!(self.active, ActiveOverlay::WidgetEditor { .. }) {
-                        let (ctrl, _, _) = macdesk_win32::keyhook::current_modifier_state();
-                        if ctrl {
-                            if self.select_all {
-                                self.clear_active_input_field();
-                                self.select_all = false;
-                            }
-                            self.paste_into_widget_editor();
-                        }
-                    } else if matches!(self.active, ActiveOverlay::RelayEditor { .. }) {
-                        let (ctrl, _, _) = macdesk_win32::keyhook::current_modifier_state();
-                        if ctrl {
-                            if self.select_all {
-                                self.clear_active_input_field();
-                                self.select_all = false;
-                            }
-                            self.paste_into_relay_editor();
-                        }
+                    if matches!(
+                        self.active,
+                        ActiveOverlay::Launchpad | ActiveOverlay::WidgetEditor { .. } | ActiveOverlay::RelayEditor { .. }
+                    ) && macdesk_win32::keyhook::current_modifier_state().0
+                        && let Some(clip) = macdesk_win32::windows::get_clipboard_text()
+                    {
+                        self.paste_text(&clip);
                     }
                 }
                 WindowEvent::KeyDown { vk: 0x0D } => {
+                    if !self.ime_preedit.is_empty() {
+                        continue;
+                    }
                     if matches!(self.active, ActiveOverlay::Launchpad) {
+                        if self.app_ctx_menu.is_some() {
+                            continue;
+                        }
                         if self.cat_input_mode != CatInputMode::None {
                             self.commit_category_input(actions);
                         } else {
                             let filtered = self.filter_catalog(cfg, snap);
-                            if let Some(first) = filtered.first() {
-                                actions.push(AppAction::LaunchPath(first.path.clone()));
+                            if let Some(selected) = self.selection.selected(&filtered) {
+                                actions.push(AppAction::LaunchPath(selected.path.clone()));
                                 self.close();
                             }
                         }
@@ -811,12 +725,18 @@ impl OverlayHost {
                             self.save_widget_editor(actions);
                         } else if kind == "todo" {
                             if !self.ed_focus_body {
+                                self.select_all = false;
                                 self.ed_focus_body = true;
                                 self.dirty = true;
-                            } else if !self.commit_todo_quick_add() {
+                            } else if self.todo.editing.is_none() && self.todo.input.trim().is_empty() {
                                 self.save_widget_editor(actions);
+                            } else {
+                                self.todo.commit();
+                                self.select_all = false;
+                                self.dirty = true;
                             }
                         } else if !self.ed_focus_body {
+                            self.select_all = false;
                             self.ed_focus_body = true;
                             self.dirty = true;
                         } else if kind == "countdown" {
@@ -834,6 +754,7 @@ impl OverlayHost {
                         if ctrl || self.relay_focus >= 2 {
                             self.save_relay_editor(actions);
                         } else {
+                            self.select_all = false;
                             self.relay_focus += 1;
                             self.dirty = true;
                         }
@@ -844,54 +765,29 @@ impl OverlayHost {
                         self.close();
                     }
                 }
-                WindowEvent::KeyDown { vk: 0x25 } => {
-                    if matches!(self.active, ActiveOverlay::Launchpad)
-                        && self.cat_input_mode == CatInputMode::None
-                        && self.page > 0
+                WindowEvent::KeyDown { vk: vk @ 0x21..=0x28 } => {
+                    if matches!(self.active, ActiveOverlay::Launchpad) {
+                        self.navigate_launchpad(vk, cfg, snap);
+                    } else if let ActiveOverlay::Switcher { selected_idx } = &mut self.active
+                        && !snap.windows.is_empty()
+                        && matches!(vk, 0x25 | 0x27)
                     {
-                        self.page -= 1;
-                        self.app_ctx_menu = None;
+                        let len = snap.windows.len();
+                        let step = if vk == 0x25 { len - 1 } else { 1 };
+                        *selected_idx = (*selected_idx + step) % len;
                         self.dirty = true;
-                    } else if let ActiveOverlay::Switcher { selected_idx } = &mut self.active {
-                        if !snap.windows.is_empty() {
-                            *selected_idx = (*selected_idx + snap.windows.len() - 1) % snap.windows.len();
-                            self.dirty = true;
-                        }
-                    }
-                }
-                WindowEvent::KeyDown { vk: 0x27 } => {
-                    if matches!(self.active, ActiveOverlay::Launchpad)
-                        && self.cat_input_mode == CatInputMode::None
-                    {
-                        if self.page + 1 < self.total_pages {
-                            self.page += 1;
-                            self.app_ctx_menu = None;
-                            self.dirty = true;
-                        }
-                    } else if let ActiveOverlay::Switcher { selected_idx } = &mut self.active {
-                        if !snap.windows.is_empty() {
-                            *selected_idx = (*selected_idx + 1) % snap.windows.len();
-                            self.dirty = true;
-                        }
                     }
                 }
                 WindowEvent::Wheel { delta, .. } => {
-                    if matches!(self.active, ActiveOverlay::Launchpad) && self.total_pages > 1 {
-                        self.app_ctx_menu = None;
-                        if delta < 0 && self.page + 1 < self.total_pages {
-                            self.page += 1;
-                            self.dirty = true;
-                        } else if delta > 0 && self.page > 0 {
-                            self.page -= 1;
-                            self.dirty = true;
-                        }
+                    if matches!(self.active, ActiveOverlay::Launchpad) && delta != 0 {
+                        self.navigate_launchpad(if delta < 0 { 0x22 } else { 0x21 }, cfg, snap);
                     } else if matches!(&self.active, ActiveOverlay::WidgetEditor { kind, .. } if kind == "todo") {
-                        let max_scroll = self.todo_items.len().saturating_sub(6);
-                        if delta < 0 && self.todo_scroll < max_scroll {
-                            self.todo_scroll += 1;
+                        let max_scroll = self.todo.items.len().saturating_sub(VISIBLE_ROWS);
+                        if delta < 0 && self.todo.scroll < max_scroll {
+                            self.todo.scroll += 1;
                             self.dirty = true;
-                        } else if delta > 0 && self.todo_scroll > 0 {
-                            self.todo_scroll -= 1;
+                        } else if delta > 0 && self.todo.scroll > 0 {
+                            self.todo.scroll -= 1;
                             self.dirty = true;
                         }
                     }
@@ -904,17 +800,17 @@ impl OverlayHost {
                     }
                 }
                 WindowEvent::ImePreedit(pre) => {
-                    if !pre.is_empty() && self.select_all {
-                        self.clear_active_input_field();
-                        self.select_all = false;
-                    }
+                    // Keep selected text until the IME commits. Cancelling composition restores it.
                     if self.ime_preedit != pre {
                         self.ime_preedit = pre;
                         self.dirty = true;
                     }
                 }
                 WindowEvent::ImeCommit(committed) => {
-                    self.ime_preedit.clear();
+                    if !self.ime_preedit.is_empty() {
+                        self.ime_preedit.clear();
+                        self.dirty = true;
+                    }
                     self.push_text_into_active_input(&committed);
                 }
                 WindowEvent::PointerMove { x, y } => {
@@ -989,33 +885,20 @@ impl OverlayHost {
                             }
                             OverlayHitKind::ClearSearch => {
                                 self.search_query.clear();
-                                self.page = 0;
+                                self.selection.reset();
                                 self.dirty = true;
                             }
-                            OverlayHitKind::PrevPage => {
-                                if self.page > 0 {
-                                    self.page -= 1;
-                                    self.app_ctx_menu = None;
-                                    self.dirty = true;
-                                }
-                            }
-                            OverlayHitKind::NextPage => {
-                                if self.page + 1 < self.total_pages {
-                                    self.page += 1;
-                                    self.app_ctx_menu = None;
-                                    self.dirty = true;
-                                }
-                            }
+                            OverlayHitKind::PrevPage => self.navigate_launchpad(0x21, cfg, snap),
+                            OverlayHitKind::NextPage => self.navigate_launchpad(0x22, cfg, snap),
                             OverlayHitKind::JumpPage(p) => {
-                                if p < self.total_pages && p != self.page {
-                                    self.page = p;
-                                    self.app_ctx_menu = None;
-                                    self.dirty = true;
-                                }
+                                let len = self.filter_catalog(cfg, snap).len();
+                                self.selection.select_page(p, len);
+                                self.app_ctx_menu = None;
+                                self.dirty = true;
                             }
                             OverlayHitKind::SelectCategory(cid) => {
                                 self.active_category_id = cid;
-                                self.page = 0;
+                                self.selection.reset();
                                 self.app_ctx_menu = None;
                                 self.cat_input_mode = CatInputMode::None;
                                 self.cat_input_buf.clear();
@@ -1045,7 +928,7 @@ impl OverlayHost {
                             OverlayHitKind::DeleteCategory { id, name } => {
                                 if self.active_category_id.as_deref() == Some(id.as_str()) {
                                     self.active_category_id = None;
-                                    self.page = 0;
+                                    self.selection.reset();
                                 }
                                 self.app_ctx_menu = None;
                                 actions.push(AppAction::LaunchpadDeleteCategory(id));
@@ -1106,6 +989,7 @@ impl OverlayHost {
                                 self.save_widget_editor(actions);
                             }
                             OverlayHitKind::EditorSetDatePreset(date_str) => {
+                                self.reset_ime_input_state();
                                 self.ed_body = date_str;
                                 self.ed_focus_body = true;
                                 self.dirty = true;
@@ -1122,51 +1006,44 @@ impl OverlayHost {
                             OverlayHitKind::EditorFontSize(delta) => { self.ed_font_size = (self.ed_font_size + delta).clamp(11.0, 22.0); self.dirty = true; }
                             OverlayHitKind::EditorFontBold => { self.ed_font_bold = !self.ed_font_bold; self.dirty = true; }
                             OverlayHitKind::TodoToggleImportantInput => {
-                                self.todo_input_important = !self.todo_input_important;
+                                self.todo.important = !self.todo.important;
                                 self.ed_focus_body = true;
                                 self.dirty = true;
                             }
-                            OverlayHitKind::TodoAddNow => {
-                                let _ = self.commit_todo_quick_add();
+                            OverlayHitKind::TodoApply => {
+                                self.todo.commit();
+                                self.select_all = false;
                                 self.ed_focus_body = true;
                                 self.dirty = true;
+                            }
+                            OverlayHitKind::TodoEdit(idx) => {
+                                if self.todo.edit(idx) {
+                                    self.reset_ime_input_state();
+                                    self.ed_focus_body = true;
+                                    self.select_all = true;
+                                    self.dirty = true;
+                                }
                             }
                             OverlayHitKind::TodoToggleDone(idx) => {
-                                if let Some(it) = self.todo_items.get_mut(idx) {
+                                if idx < todo::CAPACITY && let Some(it) = self.todo.items.get_mut(idx) {
                                     it.done = !it.done;
                                     self.dirty = true;
                                 }
                             }
                             OverlayHitKind::TodoToggleImportant(idx) => {
-                                if let Some(it) = self.todo_items.get_mut(idx) {
-                                    it.important = !it.important;
-                                    self.dirty = true;
-                                }
+                                self.todo.toggle_important(idx);
+                                self.dirty = true;
                             }
                             OverlayHitKind::TodoMove(idx, delta) => {
-                                if idx < self.todo_items.len() {
-                                    let target = (idx as isize + delta)
-                                        .clamp(0, self.todo_items.len().saturating_sub(1) as isize)
-                                        as usize;
-                                    if target != idx {
-                                        let item = self.todo_items.remove(idx);
-                                        self.todo_items.insert(target, item);
-                                        self.dirty = true;
-                                    }
-                                }
+                                self.todo.move_by(idx, delta);
+                                self.dirty = true;
                             }
                             OverlayHitKind::TodoDelete(idx) => {
-                                if idx < self.todo_items.len() {
-                                    self.todo_items.remove(idx);
-                                    let max_scroll = self.todo_items.len().saturating_sub(6);
-                                    self.todo_scroll = self.todo_scroll.min(max_scroll);
-                                    self.dirty = true;
-                                }
+                                self.todo.delete(idx);
+                                self.dirty = true;
                             }
                             OverlayHitKind::TodoClearDone => {
-                                self.todo_items.retain(|t| !t.done);
-                                let max_scroll = self.todo_items.len().saturating_sub(6);
-                                self.todo_scroll = self.todo_scroll.min(max_scroll);
+                                self.todo.clear_done();
                                 self.dirty = true;
                             }
                             OverlayHitKind::RelayFocusField(f) => {
@@ -1180,6 +1057,7 @@ impl OverlayHost {
                                 self.dirty = true;
                             }
                             OverlayHitKind::RelayApplyPreset(name, url) => {
+                                self.reset_ime_input_state();
                                 self.relay_name = name.into();
                                 self.relay_url = url.into();
                                 self.relay_focus = 2;
@@ -1327,7 +1205,7 @@ impl OverlayHost {
                 let (ew, eh) = match kind.as_str() {
                     "weather" => (456, 316),
                     "countdown" => (456, 296),
-                    "todo" => (492, 518),
+                    "todo" => (492, 528),
                     _ => (456, 424),
                 };
                 let pw = (ew as f32 * scale).round() as i32;
@@ -1359,30 +1237,26 @@ impl OverlayHost {
         if let Some(cid) = &self.active_category_id {
             if !cfg.launchpad.categories.iter().any(|c| &c.id == cid) {
                 self.active_category_id = None;
-                self.page = 0;
+                self.selection.reset();
             }
         }
 
         // Precompute filtered & paginated Launchpad apps + request missing icons lazily
-        let mut lp_page_items: Vec<AppCatalogItem> = Vec::new();
+        let mut lp_page_items = Vec::new();
+        let mut total_pages = 1;
         if matches!(self.active, ActiveOverlay::Launchpad) {
             let filtered = self.filter_catalog(cfg, snap);
-            let total_pages = filtered.len().div_ceil(Self::LP_PER_PAGE).max(1);
-            self.total_pages = total_pages;
-            if self.page >= total_pages {
-                self.page = total_pages - 1;
-            }
-            let start = self.page * Self::LP_PER_PAGE;
-            let end = (start + Self::LP_PER_PAGE).min(filtered.len());
+            total_pages = launchpad::page_count(filtered.len());
+            let visible = self.selection.visible(filtered.len());
             let mut missing = Vec::new();
-            for app in &filtered[start..end] {
+            for &app in &filtered[visible] {
                 if !app.icon_key.is_empty()
                     && gpu.get_cached_bitmap(&app.icon_key).is_none()
                     && self.requested_icons.insert(app.icon_key.clone())
                 {
                     missing.push(app.icon_key.clone());
                 }
-                lp_page_items.push((*app).clone());
+                lp_page_items.push(app);
             }
             if !missing.is_empty() {
                 actions.push(AppAction::RequestCatalogIcons(missing));
@@ -1397,18 +1271,20 @@ impl OverlayHost {
         let mut app_ctx_menu = self.app_ctx_menu.clone();
         let categories = cfg.launchpad.categories.clone();
         let hover_pos = self.hover_pos;
-        let cur_page = self.page;
-        let total_pages = self.total_pages;
+        let cur_page = self.selection.page();
+        let selected_cell = self.selection.cell();
         let ed_title = self.ed_title.clone();
         let ed_body = self.ed_body.clone();
         let ed_focus_body = self.ed_focus_body;
         let ed_font_family = self.ed_font_family.clone();
         let ed_font_size = self.ed_font_size;
         let ed_font_bold = self.ed_font_bold;
-        let todo_items = self.todo_items.clone();
-        let todo_input = self.todo_input.clone();
-        let todo_input_important = self.todo_input_important;
-        let todo_scroll = self.todo_scroll;
+        let todo_items = &self.todo.items;
+        let todo_input = self.todo.input.as_str();
+        let todo_input_important = self.todo.important;
+        let todo_scroll = self.todo.scroll;
+        let editing = self.todo.editing;
+        let todo_error = self.todo.error();
         let relay_name = self.relay_name.clone();
         let relay_url = self.relay_url.clone();
         let relay_key = self.relay_key.clone();
@@ -1476,7 +1352,7 @@ impl OverlayHost {
                 if let Some(pos) = c.draw_editable_text(
                     &search_display,
                     if lp_search_focused { &ime_preedit } else { "" },
-                    "搜索应用（直接键入，Enter 启动）",
+                    "搜索应用（方向键选择，Enter 打开）",
                     sb_txt_r,
                     12.2,
                     if search_display.is_empty() { TextWeight::Normal } else { TextWeight::Medium },
@@ -1746,11 +1622,11 @@ impl OverlayHost {
                 let grid_y = tabs_y + tab_h + 10.0;
                 let grid_w = panel.w - 44.0;
                 let grid_h = (panel.bottom() - 40.0 - grid_y).max(160.0);
-                let cell_w = grid_w / Self::LP_COLS as f32;
-                let cell_h = (grid_h / Self::LP_ROWS as f32).min(92.0);
+                let cell_w = grid_w / COLS as f32;
+                let cell_h = (grid_h / ROWS as f32).min(92.0);
 
                 if lp_page_items.is_empty() {
-                    if let Some(cid) = &active_cat_id {
+                    if let Some(cid) = &active_cat_id && search_display.trim().is_empty() {
                         let cat_name = categories
                             .iter()
                             .find(|cat| &cat.id == cid)
@@ -1803,8 +1679,8 @@ impl OverlayHost {
                     }
                 } else {
                     for (idx, app) in lp_page_items.iter().enumerate() {
-                        let r = idx / Self::LP_COLS;
-                        let col = idx % Self::LP_COLS;
+                        let r = idx / COLS;
+                        let col = idx % COLS;
                         let cell = RectF::new(
                             grid_x + col as f32 * cell_w + 3.0,
                             grid_y + r as f32 * cell_h + 2.0,
@@ -1832,6 +1708,10 @@ impl OverlayHost {
                                 },
                                 0.9,
                             );
+                        }
+                        if idx == selected_cell && lp_search_focused {
+                            c.fill_rounded_rect(cell, 14.0, theme.accent.with_alpha(0.12));
+                            c.stroke_rounded_rect(cell, 14.0, theme.accent.with_alpha(0.85), 1.6);
                         }
                         let base_icon = (cell_h - 38.0).clamp(40.0, 46.0);
                         let icon_sz = if hov { base_icon + 3.0 } else { base_icon };
@@ -1893,7 +1773,8 @@ impl OverlayHost {
 
                 // Bottom macOS-Style Clickable Page Dots + Arrows
                 let pag_y = panel.bottom() - 32.0;
-                let dot_count = total_pages.min(10);
+                let dots = launchpad::page_dots(cur_page, total_pages);
+                let dot_count = dots.len();
                 let dot_gap = 13.0f32;
                 let dots_w = if dot_count > 1 {
                     (dot_count as f32 - 1.0) * dot_gap + 16.0
@@ -1932,8 +1813,8 @@ impl OverlayHost {
                     hits.push(Hit { rect: prev_r, kind: OverlayHitKind::PrevPage });
                     hits.push(Hit { rect: next_r, kind: OverlayHitKind::NextPage });
 
-                    for p in 0..dot_count {
-                        let dcx = dots_x0 + 8.0 + p as f32 * dot_gap;
+                    for (index, p) in dots.enumerate() {
+                        let dcx = dots_x0 + 8.0 + index as f32 * dot_gap;
                         let dcy = pag_y + 11.0;
                         let active_dot = p == cur_page;
                         if active_dot {
@@ -1952,9 +1833,16 @@ impl OverlayHost {
                     }
                 }
 
-                // Bottom-right status toast or clean hint
+                if total_pages > 1 {
+                    c.draw_text(
+                        &format!("第 {} / {} 页", cur_page + 1, total_pages),
+                        RectF::new(panel.x + 22.0, pag_y, 130.0, 22.0),
+                        10.5, TextWeight::Medium, muted, TextAlign::Left,
+                    );
+                }
+                let hint_x = (dots_x0 + dots_w + 38.0).max(panel.right() - 252.0);
+                let tr = RectF::new(hint_x, pag_y, panel.right() - hint_x - 16.0, 22.0);
                 if let Some(msg) = &toast {
-                    let tr = RectF::new(panel.right() - 252.0, pag_y, 234.0, 22.0);
                     c.fill_rounded_rect(tr, 11.0, theme.success.with_alpha(0.90));
                     c.draw_text_ex(
                         msg,
@@ -1968,13 +1856,13 @@ impl OverlayHost {
                     );
                 } else {
                     let hint = if categories.is_empty() {
-                        "右键应用归类或固定 | 滚轮翻页"
+                        "右键归类或固定 | 滚轮翻页"
                     } else {
-                        "右键应用归类/固定 | 右键标签重命名"
+                        "右键归类或固定 | 右键标签改名"
                     };
                     c.draw_text(
                         hint,
-                        RectF::new(panel.right() - 246.0, pag_y, 228.0, 22.0),
+                        tr,
                         10.0,
                         TextWeight::Normal,
                         muted.with_alpha(0.58),
@@ -2437,12 +2325,13 @@ impl OverlayHost {
                         });
                     }
                 } else if kind == "countdown" {
+                    let valid_date = countdown_date(&ed_body).is_some();
                     c.draw_text(
-                        "目标日期（格式 YYYY-MM-DD）",
+                        if valid_date { "目标日期（格式 YYYY-MM-DD）" } else { "请输入有效日期，格式为 YYYY-MM-DD" },
                         RectF::new(inner_x, f1_box.bottom() + 14.0, inner_w, 18.0),
                         11.2,
                         TextWeight::SemiBold,
-                        muted,
+                        if valid_date { muted } else { theme.danger },
                         TextAlign::Left,
                     );
                     let f2_box = RectF::new(inner_x, f1_box.bottom() + 36.0, inner_w, 34.0);
@@ -2450,13 +2339,13 @@ impl OverlayHost {
                     c.stroke_rounded_rect(
                         f2_box,
                         10.0,
-                        if ed_focus_body { theme.accent } else { theme.glass_divider },
+                        if !valid_date { theme.danger } else if ed_focus_body { theme.accent } else { theme.glass_divider },
                         if ed_focus_body { 1.5 } else { 0.9 },
                     );
                     if let Some(pos) = c.draw_editable_text(
                         &ed_body,
                         if ed_focus_body { &ime_preedit } else { "" },
-                        "2027-01-01",
+                        "YYYY-MM-DD",
                         f2_box.inset(12.0, 0.0),
                         12.8,
                         TextWeight::Medium,
@@ -2497,11 +2386,15 @@ impl OverlayHost {
                     // Dedicated Interactive macOS Reminders Checklist Manager!
                     let qy = f1_box.bottom() + 12.0;
                     c.draw_text(
-                        "快速新增待办（输入后按 Enter 立即加入清单，支持重要标记与单条增删排序）",
+                        todo_error.unwrap_or(if editing.is_some() {
+                            "修改待办（Enter 应用，Esc 取消本次修改）"
+                        } else {
+                            "Enter 添加待办，点击文字修改，点击圆圈标记完成"
+                        }),
                         RectF::new(inner_x, qy, inner_w, 16.0),
                         10.6,
                         TextWeight::SemiBold,
-                        muted,
+                        if todo_error.is_some() { theme.danger } else { muted },
                         TextAlign::Left,
                     );
                     let add_y = qy + 20.0;
@@ -2517,9 +2410,9 @@ impl OverlayHost {
                         if ed_focus_body { 1.5 } else { 0.9 },
                     );
                     if let Some(pos) = c.draw_editable_text(
-                        &todo_input,
+                        todo_input,
                         if ed_focus_body { &ime_preedit } else { "" },
-                        "输入新的待办事项...",
+                        if editing.is_some() { "输入待办内容" } else { "输入新的待办事项…" },
                         inp_box.inset(12.0, 0.0),
                         12.4,
                         TextWeight::Medium,
@@ -2566,13 +2459,12 @@ impl OverlayHost {
 
                     let add_r = RectF::new(imp_r.right() + 6.0, add_y + 2.0, add_btn_w, 30.0);
                     let hov_add = hover_pos.is_some_and(|(hx, hy)| add_r.contains(hx, hy));
-                    draw_pill_button(c, add_r, "+ 添加", true, hov_add, theme);
+                    draw_pill_button(c, add_r, if editing.is_some() { "应用" } else { "+ 添加" }, true, hov_add, theme);
                     hits.push(Hit {
                         rect: add_r,
-                        kind: OverlayHitKind::TodoAddNow,
+                        kind: OverlayHitKind::TodoApply,
                     });
 
-                    // Interactive Checklist Items Viewport (6 visible rows, wheel scrollable up to 24 items!)
                     let list_y = add_y + 44.0;
                     let list_h = 208.0;
                     let list_bg = RectF::new(inner_x, list_y, inner_w, list_h);
@@ -2590,16 +2482,19 @@ impl OverlayHost {
                             TextAlign::Center,
                         );
                     } else {
-                        let max_vis = 6usize;
+                        let max_vis = VISIBLE_ROWS;
                         let start = todo_scroll.min(todo_items.len().saturating_sub(max_vis));
                         let row_h = 32.0f32;
                         for (vis_i, it) in todo_items.iter().enumerate().skip(start).take(max_vis) {
                             let idx = vis_i;
+                            let is_editing = editing == Some(idx);
+                            let important = if is_editing { todo_input_important } else { it.important };
                             let ry = list_y + 7.0 + (vis_i - start) as f32 * (row_h + 1.5);
                             let row = RectF::new(inner_x + 8.0, ry, inner_w - 16.0, row_h);
                             let row_hov = hover_pos.is_some_and(|(hx, hy)| row.contains(hx, hy));
-                            if row_hov {
-                                c.fill_rounded_rect(row, 8.0, theme.surface_card_hover);
+                            if is_editing || row_hov {
+                                let fill = if is_editing { theme.accent.with_alpha(0.12) } else { theme.surface_card_hover };
+                                c.fill_rounded_rect(row, 8.0, fill);
                             }
 
                             // Checkbox toggle
@@ -2614,24 +2509,30 @@ impl OverlayHost {
                                 c.stroke_rounded_rect(
                                     RectF::new(chk_r.cx() - 7.5, chk_r.cy() - 7.5, 15.0, 15.0),
                                     7.5,
-                                    if it.important { theme.warn } else { muted.with_alpha(0.6) },
+                                    if important { theme.warn } else { muted.with_alpha(0.6) },
                                     1.2,
                                 );
                             } else {
                                 c.draw_text("✓", chk_r, 9.5, TextWeight::Bold, Color::rgba(1.0, 1.0, 1.0, 0.98), TextAlign::Center);
                             }
-                            hits.push(Hit {
-                                rect: RectF::new(row.x, row.y, row.w - 108.0, row.h),
-                                kind: OverlayHitKind::TodoToggleDone(idx),
-                            });
+                            if idx < todo::CAPACITY {
+                                hits.push(Hit {
+                                    rect: RectF::new(row.x, row.y, 26.0, row.h),
+                                    kind: OverlayHitKind::TodoToggleDone(idx),
+                                });
+                            }
 
                             let txt_x = row.x + 28.0;
                             let txt_w = row.w - 138.0;
+                            hits.push(Hit {
+                                rect: RectF::new(txt_x, row.y, txt_w, row.h),
+                                kind: OverlayHitKind::TodoEdit(idx),
+                            });
                             c.draw_text_ex(
                                 &it.text,
                                 RectF::new(txt_x, row.y, txt_w, row.h),
                                 12.0,
-                                if it.important && !it.done { TextWeight::SemiBold } else { TextWeight::Medium },
+                                if important && !it.done { TextWeight::SemiBold } else { TextWeight::Medium },
                                 if it.done { theme.text_tertiary } else { fg },
                                 TextAlign::Left,
                                 false,
@@ -2647,9 +2548,9 @@ impl OverlayHost {
                             c.fill_rounded_rect(
                                 b_imp,
                                 6.0,
-                                if it.important { theme.warn.with_alpha(0.24) } else { theme.input_bg },
+                                if important { theme.warn.with_alpha(0.24) } else { theme.input_bg },
                             );
-                            c.draw_text("!", b_imp, 10.8, TextWeight::Bold, if it.important { theme.warn } else { muted }, TextAlign::Center);
+                            c.draw_text("!", b_imp, 10.8, TextWeight::Bold, if important { theme.warn } else { muted }, TextAlign::Center);
                             hits.push(Hit { rect: b_imp, kind: OverlayHitKind::TodoToggleImportant(idx) });
 
                             c.fill_rounded_rect(b_up, 6.0, theme.input_bg);
@@ -2667,11 +2568,14 @@ impl OverlayHost {
                         }
                     }
 
-                    let stat_txt = if todo_items.len() > 6 {
-                        format!("共 {} 项 | 已完成 {} 项 | 滚轮查看更多", todo_items.len(), done_cnt)
+                    let hint = if todo_items.len() > todo::CAPACITY {
+                        "超出 32 项的内容仅保留文字和重要标记"
+                    } else if todo_items.len() > VISIBLE_ROWS {
+                        "滚轮查看更多"
                     } else {
-                        format!("共 {} 项 | 已完成 {} 项 | Ctrl+Enter 快速保存", todo_items.len(), done_cnt)
+                        "Ctrl+Enter 快速保存"
                     };
+                    let stat_txt = format!("共 {}/{} 项 | 已完成 {done_cnt} 项 | {hint}", todo_items.len(), todo::CAPACITY);
                     c.draw_text(
                         &stat_txt,
                         RectF::new(inner_x, list_bg.bottom() + 6.0, inner_w, 16.0),
@@ -2980,5 +2884,84 @@ impl OverlayHost {
         self.right_hits = right_hits;
         self.cat_right_hits = cat_right_hits;
         self.dirty = false;
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    fn selected_todo() -> OverlayHost {
+        let mut host = OverlayHost::new(1280, 720).unwrap();
+        host.open_widget_editor(&WidgetItemConfig {
+            kind: "todo".into(),
+            subtitle: "! 原来的待办".into(),
+            checked_mask: 1,
+            ..Default::default()
+        });
+        assert!(host.todo.edit(0));
+        host.select_all = true;
+        host
+    }
+
+    fn send(host: &mut OverlayHost, events: Vec<WindowEvent>) {
+        let mut actions = Vec::new();
+        host.process_events(events, &MacDeskConfig::default(), &AppSnapshot::default(), &mut actions);
+        assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn ime_cancellation_preserves_text_and_commit_replaces_it_once() {
+        let mut host = selected_todo();
+        send(&mut host, vec![WindowEvent::ImePreedit("xin".into())]);
+        assert_eq!(host.ime_preedit, "xin");
+        assert_eq!(host.todo.input, "原来的待办");
+        send(&mut host, vec![WindowEvent::ImePreedit(String::new())]);
+        assert!(host.ime_preedit.is_empty() && host.select_all);
+        assert_eq!(host.todo.input, "原来的待办");
+        send(
+            &mut host,
+            vec![
+                WindowEvent::ImePreedit("xin".into()),
+                WindowEvent::KeyDown { vk: 0x0D },
+                WindowEvent::ImeCommit("新".into()),
+                WindowEvent::ImePreedit(String::new()),
+                WindowEvent::ImeCommit("待办".into()),
+            ],
+        );
+        assert!(host.ime_preedit.is_empty() && !host.select_all);
+        assert!(host.todo.commit());
+        assert_eq!(serialize_todo_lines(&host.todo.items), ("! 新待办".into(), 1));
+    }
+
+    #[test]
+    fn unusable_paste_keeps_selection_until_valid_text_arrives() {
+        let mut host = selected_todo();
+        for text in ["", "  ", "\r\n", "\0\t"] {
+            host.paste_text(text);
+            assert!(host.select_all);
+            assert_eq!(host.todo.input, "原来的待办");
+        }
+        host.paste_text(&format!("替换\r\n{}", "🌿".repeat(70)));
+        assert!(!host.select_all);
+        assert_eq!(host.todo.input, format!("替换{}", "🌿".repeat(62)));
+        host.push_text_into_active_input("满");
+        assert_eq!(host.todo.input.chars().count(), 64);
+    }
+
+    #[test]
+    fn paste_keeps_note_line_breaks_and_replaces_default_url_prefix() {
+        let mut host = OverlayHost::new(1280, 720).unwrap();
+        host.open_widget_editor(&WidgetItemConfig {
+            kind: "note".into(),
+            ..Default::default()
+        });
+        host.paste_text("甲\r\n乙\r丙");
+        assert_eq!(host.ed_body, "甲\n乙\n丙");
+        host.open_relay_editor(None);
+        host.relay_focus = 1;
+        host.relay_url = "https://".into();
+        host.paste_text("  https://example.com/  ");
+        assert_eq!(host.relay_url, "https://example.com/");
     }
 }

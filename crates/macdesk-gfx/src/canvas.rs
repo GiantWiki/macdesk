@@ -1567,6 +1567,8 @@ impl<'a> GlassCanvas<'a> {
         } else {
             rect.y
         };
+        // A composition replaces selected text visually until the user commits or cancels it.
+        let committed = if selected_all { "" } else { committed };
         let committed_u16_len = committed.encode_utf16().count() as u32;
         let combined = format!("{committed}{preedit}");
         let wide: Vec<u16> = combined.encode_utf16().collect();

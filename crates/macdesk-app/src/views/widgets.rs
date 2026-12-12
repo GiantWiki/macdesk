@@ -1,4 +1,5 @@
 use crate::actions::AppAction;
+use super::todo::{self, TodoLine, parse_todo_lines};
 use super::media_controls::{draw_media_tile, draw_transport};
 use chrono::{Datelike, Local, NaiveDate};
 use macdesk_core::config::{MacDeskConfig, WidgetItemConfig};
@@ -22,73 +23,15 @@ const LARGE_H: f32 = 320.0; // exact SMALL_H * 2 + 12
 const GRID_GAP: f32 = 12.0;
 const MAX_WIDGET_SLOTS: usize = 16;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TodoLine {
-    pub text: String,
-    pub important: bool,
-    pub done: bool,
-}
-
-pub fn parse_todo_lines(subtitle: &str, checked_mask: u32) -> Vec<TodoLine> {
-    subtitle
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .enumerate()
-        .map(|(i, raw)| {
-            let (important, text) = if let Some(rest) = raw.strip_prefix("! ") {
-                (true, rest.trim())
-            } else if let Some(rest) = raw.strip_prefix("！ ") {
-                (true, rest.trim())
-            } else if let Some(rest) = raw.strip_prefix('!') {
-                (true, rest.trim())
-            } else {
-                (false, raw)
-            };
-            TodoLine {
-                text: text.to_string(),
-                important,
-                done: (checked_mask & (1u32 << (i % 31))) != 0,
-            }
-        })
-        .filter(|t| !t.text.is_empty())
-        .collect()
-}
-
-pub fn serialize_todo_lines(items: &[TodoLine]) -> (String, u32) {
-    let mut lines = Vec::with_capacity(items.len());
-    let mut mask = 0u32;
-    for (i, it) in items.iter().take(24).enumerate() {
-        let t = it.text.trim();
-        if t.is_empty() {
-            continue;
-        }
-        if it.important {
-            lines.push(format!("! {t}"));
-        } else {
-            lines.push(t.to_string());
-        }
-        if it.done && i < 31 {
-            mask |= 1u32 << i;
-        }
+pub(super) fn countdown_date(input: &str) -> Option<NaiveDate> {
+    let input = input.trim();
+    if input.len() != 10 || !input.bytes().enumerate().all(|(i, byte)| match i {
+        4 | 7 => byte == b'-',
+        _ => byte.is_ascii_digit(),
+    }) {
+        return None;
     }
-    (lines.join("\n"), mask)
-}
-
-pub fn todo_delete_at(subtitle: &str, checked_mask: u32, index: usize) -> (String, u32) {
-    let mut items = parse_todo_lines(subtitle, checked_mask);
-    if index < items.len() {
-        items.remove(index);
-    }
-    serialize_todo_lines(&items)
-}
-
-pub fn todo_clear_done(subtitle: &str, checked_mask: u32) -> (String, u32) {
-    let items: Vec<TodoLine> = parse_todo_lines(subtitle, checked_mask)
-        .into_iter()
-        .filter(|t| !t.done)
-        .collect();
-    serialize_todo_lines(&items)
+    NaiveDate::parse_from_str(input, "%Y-%m-%d").ok().filter(|date| date.year() > 0)
 }
 
 #[derive(Clone)]
@@ -1610,13 +1553,16 @@ pub fn render_widget_card(
             }
         }
         "countdown" => {
-            let target_str = if item.subtitle.is_empty() { "2027-01-01" } else { &item.subtitle };
-            let title = if item.title.is_empty() { "2027 元旦" } else { &item.title };
-            let days = NaiveDate::parse_from_str(target_str, "%Y-%m-%d")
-                .map(|d| (d - now.date_naive()).num_days())
-                .unwrap_or(30);
+            let target_str = item.subtitle.trim();
+            let title = if item.title.is_empty() { "倒数日" } else { &item.title };
+            let days = countdown_date(target_str).map(|date| (date - now.date_naive()).num_days());
             let acc = accent_color_opt(&item.accent, theme).unwrap_or(theme.warn);
-            let dir_lbl = if days >= 0 { "倒数日 | 还有" } else { "倒数日 | 已过" };
+            let (dir_lbl, value) = match days {
+                Some(0) => ("倒数日", "今天".to_owned()),
+                Some(n) if n > 0 => ("倒数日 还有", format!("{n} 天")),
+                Some(n) => ("倒数日 已过", format!("{} 天", n.abs())),
+                None => ("日期无效", "双击修改".to_owned()),
+            };
             c.draw_text_ex(
                 dir_lbl,
                 RectF::new(card.x + 14.0, card.y + 12.0, card.w - 28.0, 18.0),
@@ -1634,9 +1580,9 @@ pub fn render_widget_card(
             };
             let num_h = if is_large { 76.0 } else if is_wide { 62.0 } else { 52.0 };
             c.draw_text_ex(
-                &format!("{} 天", days.abs()),
+                &value,
                 RectF::new(card.x + 14.0, num_y, card.w - 28.0, num_h),
-                if is_large { 50.0 } else if is_wide { 40.0 } else { 32.0 },
+                if days.is_none() { 18.0 } else if is_large { 50.0 } else if is_wide { 40.0 } else { 32.0 },
                 TextWeight::Bold,
                 theme.text,
                 TextAlign::Center,
@@ -1748,11 +1694,7 @@ pub fn render_widget_card(
                 let mut ordered: Vec<(usize, &TodoLine)> = parsed.iter().enumerate().collect();
                 ordered.sort_by_key(|(idx, t)| (t.done, !t.important, *idx));
 
-                let row_step = if is_large {
-                    (avail_h / max_rows as f32).clamp(24.0, 27.0)
-                } else {
-                    (avail_h / max_rows as f32).clamp(24.0, 27.0)
-                };
+                let row_step = (avail_h / max_rows as f32).clamp(24.0, 27.0);
 
                 for (vis_i, (orig_idx, line)) in ordered.iter().take(max_rows).enumerate() {
                     let row = RectF::new(
@@ -1851,13 +1793,12 @@ pub fn render_widget_card(
 
                     if !is_preview {
                         let toggle_r = RectF::new(row.x, row.y, 24.0, row.h);
-                        hits.push((
-                            toggle_r,
-                            WidgetHit::Action(AppAction::WidgetToggleTodo {
-                                id: item.id.clone(),
-                                bit: *orig_idx as u32,
-                            }),
-                        ));
+                        let action = if *orig_idx < todo::CAPACITY {
+                            AppAction::WidgetToggleTodo { id: item.id.clone(), bit: *orig_idx as u32 }
+                        } else {
+                            AppAction::OpenWidgetEditor(item.id.clone())
+                        };
+                        hits.push((toggle_r, WidgetHit::Action(action)));
                         if row_hov {
                             let del_r = RectF::new(row.right() - 20.0, chk_cy - 8.5, 17.0, 17.0);
                             let del_hov = hover_pos.is_some_and(|(hx, hy)| del_r.contains(hx, hy));
@@ -2506,6 +2447,17 @@ mod tests {
     }
 
     #[test]
+    fn countdown_requires_a_real_calendar_date_in_the_displayed_format() {
+        assert_eq!(countdown_date(" 2028-02-29 "), NaiveDate::from_ymd_opt(2028, 2, 29));
+        for invalid in [
+            "", "0000-01-01", "2027-02-29", "2028-02-30", "2028/01/01", "2028-1-1",
+            "2028-01-01xyz", "2028-13-01", "+10000-01-01", "2028- 1-01",
+        ] {
+            assert_eq!(countdown_date(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
     fn only_wide_and_large_clock_cards_render_seconds() {
         assert!(!size_shows_clock_seconds("small"));
         assert!(size_shows_clock_seconds("wide"));
@@ -2528,6 +2480,7 @@ mod tests {
 
     #[test]
     fn todo_delete_and_clear_done_preserve_checkmarks_and_priority() {
+        use super::todo::{todo_clear_done, todo_delete_at};
         let sub = "! 核心功能上线\n回复用户评论\n喝水休息";
         // items 0 and 2 checked (bits 0 and 2 -> mask 0b101 = 5)
         let parsed = parse_todo_lines(sub, 0b101);

@@ -15,10 +15,9 @@ use crate::views::overlays::{ActiveOverlay, OverlayHost};
 use crate::views::popovers::{ActivePopover, PopoverHost};
 use crate::views::settings::SettingsView;
 use crate::views::stage_wall::StageWallView;
+use crate::views::todo::{todo_clear_done, todo_delete_at};
 use crate::views::widget_gallery::WidgetGalleryView;
-use crate::views::widgets::{
-    next_widget_accent, next_widget_size, todo_clear_done, todo_delete_at, WidgetsView,
-};
+use crate::views::widgets::{next_widget_accent, next_widget_size, WidgetsView};
 use crate::updater_flow::{CheckSchedule, UpdateEvent, UpdateFlow};
 use crate::updater_ui::{run_update_effects, update_install_blocker};
 use crate::worker::{BackgroundRuntime, WorkerCommand, WorkerEvent};
@@ -529,13 +528,25 @@ fn run() -> anyhow::Result<()> {
     snap.hibernate_available = macdesk_win32::windows::hibernate_available();
     let mut actions: Vec<AppAction> = Vec::with_capacity(16);
     // QA hooks for isolated `--smoke-test` instances only: render a panel without driving the mouse.
-    if is_test_run {
-        match std::env::var("MACDESK_QA_PANEL").unwrap_or_default().as_str() {
+    let qa_panel = is_test_run.then(|| std::env::var("MACDESK_QA_PANEL").unwrap_or_default());
+    if let Some(panel) = qa_panel.as_deref() {
+        match panel {
             "controlcenter" => actions.push(AppAction::ToggleControlCenter(0.0)),
             "powermenu" => {
                 // Hibernation is off on most desktops; force the tile so the 5-tile layout is checked.
                 snap.hibernate_available = true;
                 actions.push(AppAction::TogglePowerMenu { centered: true });
+            }
+            "launchpad" => {
+                // Use only the test profile's catalog. Enter must never start a real application.
+                append_launchpad_apps(&mut snap.catalog, &cfg_store.data.launchpad.custom_apps);
+                overlays.open(ActiveOverlay::Launchpad);
+            }
+            "shortcuts" => settings.open_tab(7),
+            kind @ ("todo" | "countdown") => {
+                if let Some(item) = cfg_store.data.widgets.items.iter().find(|w| w.kind == kind) {
+                    overlays.open_widget_editor(item);
+                }
             }
             "updates" => settings.open_tab(8),
             "compat" => {
@@ -1228,6 +1239,7 @@ fn run() -> anyhow::Result<()> {
                         settings.dirty = true;
                     }
                 }
+                WorkerEvent::CatalogUpdated(_) if qa_panel.as_deref() == Some("launchpad") => {}
                 WorkerEvent::CatalogUpdated(items) => {
                     snap.catalog = items;
                     append_launchpad_apps(&mut snap.catalog, &cfg_store.data.launchpad.custom_apps);
@@ -2413,19 +2425,11 @@ fn run() -> anyhow::Result<()> {
                     subtitle,
                 } => {
                     let mut fetch_city: Option<String> = None;
-                    if let Some(item) = cfg_store.data.widgets.items.iter_mut().find(|w| w.id == id) {
+                    // Todo text and checkmarks are always saved together by WidgetUpdateTodo.
+                    if let Some(item) = cfg_store.data.widgets.items.iter_mut().find(|w| w.id == id && w.kind != "todo") {
                         item.title = title.clone();
-                        item.subtitle = subtitle.clone();
-                        if item.kind == "todo" {
-                            let cnt = item
-                                .subtitle
-                                .lines()
-                                .filter(|s| !s.trim().is_empty())
-                                .count()
-                                .min(30);
-                            let mask = if cnt == 0 { 0 } else { (1u32 << cnt) - 1 };
-                            item.checked_mask &= mask;
-                        } else if item.kind == "weather" {
+                        item.subtitle = subtitle;
+                        if item.kind == "weather" {
                             cfg_store.data.widgets.weather_city = title.clone();
                             fetch_city = Some(title);
                         }
@@ -2544,14 +2548,16 @@ fn run() -> anyhow::Result<()> {
                     queue_save_cfg(&bg, &cfg_store);
                 }
                 AppAction::WidgetToggleTodo { id, bit } => {
-                    if let Some(item) = cfg_store.data.widgets.items.iter_mut().find(|w| w.id == id) {
-                        item.checked_mask ^= 1u32 << (bit % 31);
+                    if let Some(flag) = 1u32.checked_shl(bit)
+                        && let Some(item) = cfg_store.data.widgets.items.iter_mut().find(|w| w.id == id && w.kind == "todo")
+                    {
+                        item.checked_mask ^= flag;
                         queue_save_cfg(&bg, &cfg_store);
                         widgets.mark_kind_dirty("todo");
                     }
                 }
                 AppAction::WidgetTodoDeleteItem { id, index } => {
-                    if let Some(item) = cfg_store.data.widgets.items.iter_mut().find(|w| w.id == id) {
+                    if let Some(item) = cfg_store.data.widgets.items.iter_mut().find(|w| w.id == id && w.kind == "todo") {
                         let (sub, mask) = todo_delete_at(&item.subtitle, item.checked_mask, index);
                         item.subtitle = sub;
                         item.checked_mask = mask;
@@ -2560,7 +2566,7 @@ fn run() -> anyhow::Result<()> {
                     }
                 }
                 AppAction::WidgetTodoClearDone(id) => {
-                    if let Some(item) = cfg_store.data.widgets.items.iter_mut().find(|w| w.id == id) {
+                    if let Some(item) = cfg_store.data.widgets.items.iter_mut().find(|w| w.id == id && w.kind == "todo") {
                         let (sub, mask) = todo_clear_done(&item.subtitle, item.checked_mask);
                         item.subtitle = sub;
                         item.checked_mask = mask;
@@ -2574,7 +2580,7 @@ fn run() -> anyhow::Result<()> {
                     subtitle,
                     checked_mask,
                 } => {
-                    if let Some(item) = cfg_store.data.widgets.items.iter_mut().find(|w| w.id == id) {
+                    if let Some(item) = cfg_store.data.widgets.items.iter_mut().find(|w| w.id == id && w.kind == "todo") {
                         item.title = title;
                         item.subtitle = subtitle;
                         item.checked_mask = checked_mask;
@@ -2626,6 +2632,9 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::OpenRecycleBin => open_recycle_bin(),
                 AppAction::EmptyRecycleBin => bg.send(WorkerCommand::EmptyRecycleBin),
+                AppAction::LaunchPath(p) if qa_panel.as_deref() == Some("launchpad") => {
+                    logger.info("qa", format!("Launchpad selection: {p}"));
+                }
                 AppAction::LaunchPath(p) => {
                     let args = cfg_store.data.pins.iter()
                         .find(|pin| pin.path.eq_ignore_ascii_case(&p))

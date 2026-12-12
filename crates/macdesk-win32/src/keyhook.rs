@@ -47,6 +47,24 @@ pub enum HotkeyEvent {
     ShowDesktop,
 }
 
+/// Shared with the preferences editor so its conflicts match the actions dispatched here.
+#[inline]
+pub fn window_snap_event(key: ParsedHotkey) -> Option<HotkeyEvent> {
+    if !key.ctrl || !key.alt || key.shift {
+        return None;
+    }
+    match key.vk {
+        x if x == VK_LEFT.0 => Some(HotkeyEvent::SnapLeft),
+        x if x == VK_RIGHT.0 => Some(HotkeyEvent::SnapRight),
+        x if x == VK_UP.0 => Some(HotkeyEvent::SnapTop),
+        x if x == VK_DOWN.0 => Some(HotkeyEvent::SnapBottom),
+        x if x == b'C' as u16 => Some(HotkeyEvent::SnapCenter),
+        x if x == VK_RETURN.0 => Some(HotkeyEvent::SnapMaximize),
+        x if x == b'T' as u16 => Some(HotkeyEvent::PinActiveTop),
+        _ => None,
+    }
+}
+
 enum MaskCmd {
     MaskOnly,
     MaskAndWinUp(u16),
@@ -495,17 +513,8 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                     ev = Some(HotkeyEvent::StartColorPicker);
                 } else if CompiledHotkeys::matches(hk.toggle_taskbar, ctrl, alt, shift, vk) {
                     ev = Some(HotkeyEvent::ToggleTaskbar);
-                } else if hk.window_snap_enabled && ctrl && alt && !shift {
-                    ev = match vk {
-                        x if x == VK_LEFT.0 => Some(HotkeyEvent::SnapLeft),
-                        x if x == VK_RIGHT.0 => Some(HotkeyEvent::SnapRight),
-                        x if x == VK_UP.0 => Some(HotkeyEvent::SnapTop),
-                        x if x == VK_DOWN.0 => Some(HotkeyEvent::SnapBottom),
-                        x if x == b'C' as u16 => Some(HotkeyEvent::SnapCenter),
-                        x if x == VK_RETURN.0 => Some(HotkeyEvent::SnapMaximize),
-                        x if x == b'T' as u16 => Some(HotkeyEvent::PinActiveTop),
-                        _ => None,
-                    };
+                } else if hk.window_snap_enabled {
+                    ev = window_snap_event(ParsedHotkey { ctrl, alt, shift, vk });
                 }
 
                 if let Some(event) = ev {

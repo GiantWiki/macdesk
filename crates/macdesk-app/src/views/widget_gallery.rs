@@ -1,5 +1,6 @@
 use crate::actions::AppAction;
 use crate::views::widgets::render_widget_card;
+use chrono::{Datelike, Local};
 use macdesk_core::config::{MacDeskConfig, WidgetItemConfig};
 use macdesk_core::state::AppSnapshot;
 use macdesk_gfx::canvas::{GlassCanvas, RectF};
@@ -17,6 +18,17 @@ struct GalleryEntry {
     default_title: &'static str,
     default_subtitle: &'static str,
     badge_color: Color,
+}
+
+impl GalleryEntry {
+    fn initial_content(&self, year: i32) -> (String, String) {
+        if self.kind == "countdown" {
+            let next = year + 1;
+            (format!("{next} 元旦"), format!("{next}-01-01"))
+        } else {
+            (self.default_title.into(), self.default_subtitle.into())
+        }
+    }
 }
 
 const GALLERY: &[GalleryEntry] = &[
@@ -70,8 +82,8 @@ const GALLERY: &[GalleryEntry] = &[
         name: "倒数日",
         desc: "重要目标日期倒计时卡片",
         default_size: "small",
-        default_title: "2027 元旦",
-        default_subtitle: "2027-01-01",
+        default_title: "",
+        default_subtitle: "",
         badge_color: Color::rgb_u8(255, 149, 0, 1.0),
     },
     GalleryEntry {
@@ -310,11 +322,12 @@ impl WidgetGalleryView {
                             }
                             GalHit::AddNow => {
                                 let g = &GALLERY[self.selected];
+                                let (title, subtitle) = g.initial_content(Local::now().year());
                                 actions.push(AppAction::WidgetAdd {
                                     kind: g.kind.into(),
                                     size: self.chosen_size.clone(),
-                                    title: g.default_title.into(),
-                                    subtitle: g.default_subtitle.into(),
+                                    title,
+                                    subtitle,
                                 });
                                 // Keep gallery open so users can add multiple widgets smoothly!
                                 self.last_added = Some((g.kind, Instant::now()));
@@ -453,12 +466,13 @@ impl WidgetGalleryView {
                 _ => (160.0, 150.0),
             };
             let pv_rect = RectF::new(stage.cx() - pw * 0.5, stage.cy() - ph * 0.5, pw, ph);
+            let (title, subtitle) = g.initial_content(Local::now().year());
             let demo_item = WidgetItemConfig {
                 id: "preview".into(),
                 kind: g.kind.into(),
                 size: chosen_size.clone(),
-                title: g.default_title.into(),
-                subtitle: g.default_subtitle.into(),
+                title,
+                subtitle,
                 checked_mask: 1,
                 x: None,
                 y: None,
@@ -514,5 +528,19 @@ impl WidgetGalleryView {
 
         self.hits = hits;
         self.dirty = false;
+    }
+}
+
+#[cfg(test)]
+mod content_tests {
+    use super::*;
+
+    #[test]
+    fn countdown_preview_and_creation_use_next_new_year() {
+        let entry = GALLERY.iter().find(|g| g.kind == "countdown").unwrap();
+        for year in [2026, 2027, 2030] {
+            let next = year + 1;
+            assert_eq!(entry.initial_content(year), (format!("{next} 元旦"), format!("{next}-01-01")));
+        }
     }
 }
