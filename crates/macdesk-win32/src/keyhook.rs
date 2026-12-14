@@ -15,8 +15,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, PostMessageW, PostThreadMessageW,
-    SetWindowPos, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HWND_TOPMOST,
-    KBDLLHOOKSTRUCT, MSG, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WH_KEYBOARD_LL,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+    KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL,
     WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
@@ -50,7 +50,7 @@ pub enum HotkeyEvent {
 /// Shared with the preferences editor so its conflicts match the actions dispatched here.
 #[inline]
 pub fn window_snap_event(key: ParsedHotkey) -> Option<HotkeyEvent> {
-    if !key.ctrl || !key.alt || key.shift {
+    if key.win || !key.ctrl || !key.alt || key.shift {
         return None;
     }
     match key.vk {
@@ -78,8 +78,8 @@ struct HookState {
     swallowed_key: u16,
     swallowed_hotkey_vk: u16,
     /// Latched while `D` is physically held, so the Win+D edge fires once instead of on every
-    /// keyboard auto-repeat (~30 ms). Repeats used to re-pin the widgets and extend the Z-order
-    /// burst indefinitely, which kept the UI awake at 60 Hz and re-pinned topmost endlessly.
+    /// keyboard auto-repeat (~30 ms). Repeats used to extend the Z-order burst indefinitely,
+    /// which kept the UI awake at 60 Hz after the gesture had already settled.
     d_down: bool,
 }
 
@@ -119,8 +119,17 @@ impl CompiledHotkeys {
     }
 
     #[inline]
-    fn matches(slot: Option<ParsedHotkey>, ctrl: bool, alt: bool, shift: bool, vk: u16) -> bool {
-        slot.is_some_and(|h| h.vk == vk && h.ctrl == ctrl && h.alt == alt && h.shift == shift)
+    fn matches(
+        slot: Option<ParsedHotkey>,
+        win: bool,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        vk: u16,
+    ) -> bool {
+        slot.is_some_and(|h| {
+            h.vk == vk && h.win == win && h.ctrl == ctrl && h.alt == alt && h.shift == shift
+        })
     }
 }
 
@@ -140,14 +149,6 @@ static WAKE_HWND: AtomicIsize = AtomicIsize::new(0);
 static WAKE_MSG: AtomicU32 = AtomicU32::new(0);
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 
-/// Issue #19: widget HWNDs to pin into the topmost band synchronously when Win+D is pressed.
-/// The keyboard hook runs at the instant of the keypress — before the shell raises its wallpaper
-/// host — so this avoids the cover→blink the main-loop path could not react to in time.
-///
-/// The hook thread only ever `try_lock`s this: a low-level keyboard hook that blocks stalls input
-/// system-wide and gets silently removed by Windows past `LowLevelHooksTimeout`. Losing a pin to a
-/// lock collision is harmless — the main loop's burst pins again within one frame.
-static SHOW_DESKTOP_PIN: OnceLock<Mutex<Vec<isize>>> = OnceLock::new();
 /// Deadline of the tight re-anchor window, as milliseconds since `BURST_EPOCH`.
 ///
 /// Set by the keyboard hook at the exact Win+D instant, read by the main loop so the probe starts
@@ -161,42 +162,15 @@ fn burst_now_ms() -> i64 {
     BURST_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as i64
 }
 
-pub fn set_show_desktop_pin_hwnds(hwnds: Vec<isize>) {
-    *SHOW_DESKTOP_PIN
-        .get_or_init(|| Mutex::new(Vec::new()))
-        .lock() = hwnds;
-}
-
 /// Main-loop side: true while the shell's show-desktop Z-order transition is still settling.
 pub fn show_desktop_burst_active() -> bool {
     SHOW_DESKTOP_BURST_DEADLINE.load(Ordering::Relaxed) > burst_now_ms()
 }
 
-pub(crate) fn pin_widgets_before_show_desktop() {
-    // Arm the tight probe window from inside the hook thread — no channel round-trip.
+pub(crate) fn arm_show_desktop_burst() {
+    // Arm the tight probe window from inside the hook thread — no channel round-trip. Widgets
+    // stay in the desktop layer throughout, so the hook never promotes them above applications.
     SHOW_DESKTOP_BURST_DEADLINE.store(burst_now_ms() + 1200, Ordering::Relaxed);
-    let Some(lock) = SHOW_DESKTOP_PIN.get() else {
-        return;
-    };
-    // Best effort: never block the hook on the main thread's 2 s list refresh.
-    let Some(guard) = lock.try_lock() else {
-        return;
-    };
-    // `SWP_ASYNCWINDOWPOS` is essential: these HWNDs are owned by the UI thread, and a synchronous
-    // SetWindowPos would marshal into it and block the hook for as long as that thread is busy.
-    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-    unsafe {
-        for &h in guard.iter() {
-            let hwnd = HWND(h as *mut _);
-            // The list is refreshed every 2 s, so a widget may have been destroyed since then —
-            // an unchecked handle could already belong to another app after HWND recycling.
-            let mut owner = 0;
-            windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, Some(&mut owner));
-            if owner == std::process::id() {
-                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
-            }
-        }
-    }
 }
 
 pub fn set_hotkey_wake_target(hwnd: isize, msg: u32) {
@@ -266,7 +240,14 @@ pub fn stop_keyboard_hook_thread() {
 
 /// Returns live `(ctrl, alt, shift)` modifier key state for the Settings shortcut recorder.
 pub fn current_modifier_state() -> (bool, bool, bool) {
+    let (_, ctrl, alt, shift) = current_modifier_state_with_win();
+    (ctrl, alt, shift)
+}
+
+/// Returns live `(win, ctrl, alt, shift)` modifier state for shortcut recording.
+pub fn current_modifier_state_with_win() -> (bool, bool, bool, bool) {
     (
+        key_down(VK_LWIN.0 as i32) || key_down(VK_RWIN.0 as i32),
         key_down(VK_CONTROL.0 as i32),
         key_down(VK_MENU.0 as i32),
         key_down(VK_SHIFT.0 as i32),
@@ -356,6 +337,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 }
                 return CallNextHookEx(None, code, wparam, lparam);
             }
+            let win = key_down(VK_LWIN.0 as i32) || key_down(VK_RWIN.0 as i32);
             let alt = key_down(VK_MENU.0 as i32);
             let ctrl = key_down(VK_CONTROL.0 as i32);
             let shift = key_down(VK_SHIFT.0 as i32);
@@ -452,17 +434,64 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 }
                 if st.win_down && is_down {
                     st.other_key = true;
-                    // Win+D: pin desktop widgets topmost at the instant of the keypress, before
-                    // the shell raises its wallpaper host over them (issue #19 blink fix).
+                    // A user-configured Win+... shortcut takes precedence over the matching
+                    // Windows shell command. Swallow this key's down/up pair while leaving the
+                    // Win key itself alone so other unconfigured Win combinations remain native.
+                    if !RECORDING_HOTKEY.load(Ordering::Relaxed)
+                        && !FULLSCREEN_BYPASS.load(Ordering::Relaxed)
+                        && GLOBAL_HOTKEYS_ENABLED.load(Ordering::Relaxed)
+                    {
+                        let hk = *COMPILED_HOTKEYS
+                            .get_or_init(|| Mutex::new(CompiledHotkeys::default()))
+                            .lock();
+                        let ev = if CompiledHotkeys::matches(
+                            hk.launchpad, win, ctrl, alt, shift, vk,
+                        ) {
+                            Some(HotkeyEvent::ToggleLaunchpad)
+                        } else if CompiledHotkeys::matches(
+                            hk.switcher, win, ctrl, alt, shift, vk,
+                        ) {
+                            Some(HotkeyEvent::ToggleSwitcher)
+                        } else if CompiledHotkeys::matches(
+                            hk.stage_wall, win, ctrl, alt, shift, vk,
+                        ) {
+                            Some(HotkeyEvent::ToggleStageWall)
+                        } else if CompiledHotkeys::matches(
+                            hk.color_picker, win, ctrl, alt, shift, vk,
+                        ) {
+                            Some(HotkeyEvent::StartColorPicker)
+                        } else if CompiledHotkeys::matches(
+                            hk.toggle_taskbar, win, ctrl, alt, shift, vk,
+                        ) {
+                            Some(HotkeyEvent::ToggleTaskbar)
+                        } else if hk.window_snap_enabled {
+                            window_snap_event(ParsedHotkey {
+                                win,
+                                ctrl,
+                                alt,
+                                shift,
+                                vk,
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(event) = ev {
+                            st.swallowed_hotkey_vk = vk;
+                            drop(st);
+                            emit(event);
+                            return LRESULT(1);
+                        }
+                    }
+                    // Win+D: arm the short desktop-layer re-anchor burst before the shell raises
+                    // its wallpaper host. Widgets themselves never enter the topmost band.
                     // Edge-triggered: holding the combo repeats `D` keydown every ~30 ms, and each
-                    // repeat used to re-pin every widget *and* push the burst deadline out again, so
-                    // the widgets stayed pinned for as long as the key was held plus 1.2 s.
+                    // repeat must not push the burst deadline out again.
                     let d_edge = vk == b'D' as u16 && !st.d_down;
                     if vk == b'D' as u16 {
                         st.d_down = true;
                     }
                     if d_edge && !shift && !ctrl && !alt {
-                        pin_widgets_before_show_desktop();
+                        arm_show_desktop_burst();
                     }
                     if st.swallowed_key != 0 && vk == st.swallowed_key {
                         return LRESULT(1);
@@ -471,6 +500,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                         && !ctrl
                         && !alt
                         && vk == b'A' as u16
+                        && !RECORDING_HOTKEY.load(Ordering::Relaxed)
                         && !FULLSCREEN_BYPASS.load(Ordering::Relaxed)
                         && INTERCEPT_WIN_A.load(Ordering::Relaxed)
                     {
@@ -482,9 +512,9 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                     }
                     // Issue #19: Win+D raises the shell wallpaper host above the widgets. Observe it
                     // (never swallow — the OS must still show the desktop) so the app can re-anchor
-                    // widgets immediately instead of waiting for the slow periodic probe.
-                    // Only the first keydown of the gesture: emits on auto-repeat would keep
-                    // re-arming the main loop's 1.2 s topmost burst.
+                    // the desktop layer immediately instead of waiting for the slow periodic probe.
+                    // Only the first keydown of the gesture. Repeats would keep re-arming the
+                    // main loop's 1.2 s desktop-layer re-anchor burst.
                     if d_edge && !shift && !ctrl && !alt {
                         emit(HotkeyEvent::ShowDesktop);
                     }
@@ -503,18 +533,24 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                     .get_or_init(|| Mutex::new(CompiledHotkeys::default()))
                     .lock();
                 let mut ev: Option<HotkeyEvent> = None;
-                if CompiledHotkeys::matches(hk.launchpad, ctrl, alt, shift, vk) {
+                if CompiledHotkeys::matches(hk.launchpad, false, ctrl, alt, shift, vk) {
                     ev = Some(HotkeyEvent::ToggleLaunchpad);
-                } else if CompiledHotkeys::matches(hk.switcher, ctrl, alt, shift, vk) {
+                } else if CompiledHotkeys::matches(hk.switcher, false, ctrl, alt, shift, vk) {
                     ev = Some(HotkeyEvent::ToggleSwitcher);
-                } else if CompiledHotkeys::matches(hk.stage_wall, ctrl, alt, shift, vk) {
+                } else if CompiledHotkeys::matches(hk.stage_wall, false, ctrl, alt, shift, vk) {
                     ev = Some(HotkeyEvent::ToggleStageWall);
-                } else if CompiledHotkeys::matches(hk.color_picker, ctrl, alt, shift, vk) {
+                } else if CompiledHotkeys::matches(hk.color_picker, false, ctrl, alt, shift, vk) {
                     ev = Some(HotkeyEvent::StartColorPicker);
-                } else if CompiledHotkeys::matches(hk.toggle_taskbar, ctrl, alt, shift, vk) {
+                } else if CompiledHotkeys::matches(hk.toggle_taskbar, false, ctrl, alt, shift, vk) {
                     ev = Some(HotkeyEvent::ToggleTaskbar);
                 } else if hk.window_snap_enabled {
-                    ev = window_snap_event(ParsedHotkey { ctrl, alt, shift, vk });
+                    ev = window_snap_event(ParsedHotkey {
+                        win: false,
+                        ctrl,
+                        alt,
+                        shift,
+                        vk,
+                    });
                 }
 
                 if let Some(event) = ev {

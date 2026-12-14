@@ -19,6 +19,9 @@ pub mod traybridge;
 pub mod updater;
 pub mod util;
 pub mod wallpapers;
+pub mod wallhaven;
 pub mod weather;
 pub mod windows;
 pub mod winhttp;
+
+pub mod screenshot;

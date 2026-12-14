@@ -49,7 +49,10 @@ fn dispatch<A: TrayAccess>(access: &mut A, item: &TrayAppItem, right: bool) -> b
     if reveal == OverflowReveal::Unavailable {
         return false;
     }
-    for attempt in 0..6 {
+    // Explorer 26H2 can acknowledge the chevron click before the XAML overflow
+    // window is visible, especially after a hidden taskbar has just been restored.
+    // Give the shell enough settling time before declaring the reveal unavailable.
+    for attempt in 0..24 {
         if attempt > 0 {
             access.settle();
         }
@@ -95,6 +98,10 @@ const OVERFLOW_CLASSES: [&str; 2] = [
 fn primary_taskbar() -> Option<HWND> {
     let class = to_wide("Shell_TrayWnd");
     unsafe { FindWindowExW(None, None, PCWSTR(class.as_ptr()), PCWSTR::null()).ok() }
+}
+
+fn primary_taskbar_visible() -> bool {
+    primary_taskbar().is_some_and(|hwnd| unsafe { IsWindowVisible(hwnd).as_bool() })
 }
 
 fn visible_overflow() -> Option<HWND> {
@@ -579,16 +586,25 @@ fn reveal_on_uia_thread(logger: Arc<Logger>) -> bool {
             deadline,
             logger: Some(logger),
         };
-        if access.reveal_overflow(true) == OverflowReveal::Unavailable {
-            return false;
-        }
-        for attempt in 0..6 {
-            if attempt > 0 {
-                access.settle();
-            }
+        // Restoring a taskbar that MacDesk hid is asynchronous on Explorer 26H2. The
+        // Shell_TrayWnd can exist while still being invisible, and a chevron request made in
+        // that window only gets acknowledged without creating the XAML flyout. Wait for the
+        // restored taskbar before issuing the one and only expand request. Once requested, keep
+        // polling without toggling again because a second click can close a flyout that is still
+        // materializing.
+        let mut requested = false;
+        while Instant::now() < deadline {
             if visible_overflow().is_some() {
                 return true;
             }
+            if !requested && primary_taskbar_visible() {
+                match access.reveal_overflow(true) {
+                    OverflowReveal::AlreadyVisible => return true,
+                    OverflowReveal::Requested => requested = true,
+                    OverflowReveal::Unavailable => {}
+                }
+            }
+            access.settle();
         }
         false
     }
@@ -700,7 +716,10 @@ mod tests {
             1
         );
         assert_eq!(fake.events.last(), Some(&"dismiss"));
-        assert!(fake.events.len() <= 9);
+        // The 26H2 shell can materialize the overflow flyout late. The
+        // bounded retry loop may therefore perform up to 24 lookups before
+        // dismissing it, while still never guessing an unrelated icon.
+        assert!(fake.events.len() <= 27);
         assert!(!is_chevron("Button", "SystemTrayIcon", "PixPin"));
         assert!(is_chevron("SystemTray.ChevronIconView", "", ""));
     }

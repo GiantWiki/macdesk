@@ -72,7 +72,7 @@ pub struct DynamicIslandView {
 impl DynamicIslandView {
     const WIN_W: i32 = 460;
     const WIN_H_COMPACT: i32 = 42;
-    const WIN_H_EXPANDED: i32 = 224;
+    const WIN_H_EXPANDED: i32 = 270;
 
     pub fn new(screen_w: i32) -> anyhow::Result<Self> {
         let mut win = ComposedWindow::new(
@@ -465,7 +465,7 @@ impl DynamicIslandView {
         self.tick_lyrics(cfg, snap, widget_shows_lyrics);
 
         let (target_w, target_h) = if self.expanded {
-            (436.0, 206.0)
+            (436.0, 252.0)
         } else if let Some(ref osd) = self.osd_banner {
             if osd.is_warning {
                 (312.0, 38.0)
@@ -984,6 +984,7 @@ impl DynamicIslandView {
                         ("启动台", false, AppAction::ToggleLaunchpad),
                         ("台前调度", false, AppAction::ToggleStageWall),
                         ("屏幕取色", false, AppAction::StartColorPicker),
+                        ("区域截图", false, AppAction::StartScreenshot),
                         ("屏幕常亮", st.keep_awake, AppAction::ToggleKeepAwake),
                         ("护眼夜览", st.night_shift, AppAction::ToggleNightShift),
                         ("勿扰模式", st.dnd, AppAction::ToggleDnd),

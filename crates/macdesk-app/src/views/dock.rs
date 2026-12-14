@@ -455,8 +455,8 @@ impl DockView {
 
         // Compute auto-hide / smart-dodge target with strict anti-accidental-trigger protection!
         // When a maximized / big-screen window overlaps the bottom (e.g. Douyin / Browser / IDE),
-        // ONLY summon the Dock if the user intentionally rests against the bottom-center 1.5px edge
-        // (within the Dock's horizontal span, no mouse button pressed) for 260ms!
+        // ONLY summon the Dock if the user intentionally rests against the bottom-center edge
+        // (within the Dock's horizontal span, no mouse button pressed) for the configured dwell.
         let wants_hidden = if self.secondary {
             self.secondary_wants_hidden
         } else {
@@ -476,7 +476,10 @@ impl DockView {
                 _ => {
                     // "balanced" (default): responsive summon while avoiding accidental triggers over big-screen bars
                     if strict_dodge {
-                        (3.5, 160u64, 48.0)
+                        // Keep the anti-accidental-trigger edge guard, while making the first
+                        // reveal feel immediate when the pointer is intentionally at the Dock.
+                        // The next-deadline scheduler wakes independently of further mouse moves.
+                        (3.5, 80u64, 48.0)
                     } else {
                         (6.0, 80u64, 120.0)
                     }

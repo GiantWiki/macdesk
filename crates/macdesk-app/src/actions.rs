@@ -1,6 +1,12 @@
 use macdesk_core::state::{DockAppEntry, TrayAppItem};
 use macdesk_win32::windows::SnapLayout;
 
+pub const BEAUTIFY_PRESET_ID: &str = "macos_minimal";
+
+pub fn is_known_beautify_preset(id: &str) -> bool {
+    id == BEAUTIFY_PRESET_ID
+}
+
 /// Every user interaction across MenuBar, Dock, Island, Widgets, Popovers, Overlays, and Settings
 /// emits a clean typed `AppAction` handled centrally by the app controller.
 #[derive(Debug, Clone)]
@@ -27,6 +33,7 @@ pub enum AppAction {
     ToggleSwitcher,
     ToggleStageWall,
     StartColorPicker,
+    StartScreenshot,
     ShowDockPreview {
         source_uid: String,
         anchor_x: f32,
@@ -48,11 +55,19 @@ pub enum AppAction {
 
     // First-launch onboarding & quick presets
     ApplyStylePreset(String),
+    /// Apply a user-facing desktop arrangement without making users understand
+    /// individual taskbar, icon, Dock, and menu-bar switches.
+    ApplyBeautifyPreset(String),
     SetIconStyle(String),
     CompleteOnboarding,
 
     // Wallpaper & Launchpad Studio
     ApplyWallpaper(String),
+    DownloadWallpaper {
+        id: String,
+        url: String,
+        target: String,
+    },
     PickLocalWallpaper,
     RestoreOriginalWallpaper,
     OpenWallpapersFolder,
@@ -180,6 +195,12 @@ pub enum AppAction {
     ToggleDebugLogging,
 
     // Config & lifecycle
+    /// Open the directory that contains config.json and its last-known-good backup.
+    OpenConfigFolder,
+    /// Copy the current configuration as formatted JSON for backup or inspection.
+    CopyConfigJson,
+    /// Restore the last-known-good config.json.bak through the normal save/sync path.
+    RestoreConfigBackup,
     OsSettingChanged,
     DisplayMetricsChanged,
     ExplorerRestarted,
@@ -193,4 +214,16 @@ pub enum AppAction {
     RestoreWindowsDefaults,
     RefreshAll,
     Quit,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_known_beautify_preset, BEAUTIFY_PRESET_ID};
+
+    #[test]
+    fn beautify_preset_ids_cover_the_settings_homepage_actions() {
+        assert_eq!(BEAUTIFY_PRESET_ID, "macos_minimal");
+        assert!(is_known_beautify_preset(BEAUTIFY_PRESET_ID));
+        assert!(!is_known_beautify_preset("unknown"));
+    }
 }

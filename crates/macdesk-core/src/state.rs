@@ -234,6 +234,14 @@ pub struct WallpaperItem {
     pub accent_top: [u8; 3],
     pub accent_mid: [u8; 3],
     pub accent_bot: [u8; 3],
+    /// Optional remote metadata. The settings UI intentionally keeps these out of the card label,
+    /// while the app retains the original page and author source for traceability.
+    pub remote: bool,
+    pub download_url: String,
+    pub thumbnail_url: String,
+    pub source_author: String,
+    pub source_url: String,
+    pub resolution: String,
 }
 
 #[derive(Debug, Clone)]

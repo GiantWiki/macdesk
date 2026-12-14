@@ -594,6 +594,9 @@ impl OverlayHost {
                     if self.app_ctx_menu.take().is_some() {
                         self.dirty = true;
                     }
+                    if matches!(self.active, ActiveOverlay::ColorPicker) {
+                        self.close();
+                    }
                 }
                 WindowEvent::KeyDown { vk: 0x1B } => {
                     if matches!(self.active, ActiveOverlay::Launchpad) {
@@ -1077,6 +1080,12 @@ impl OverlayHost {
                     }
                 }
                 WindowEvent::PointerDown {
+                    button: MouseButton::Right,
+                    ..
+                } if matches!(self.active, ActiveOverlay::ColorPicker) => {
+                    self.close();
+                }
+                WindowEvent::PointerDown {
                     x,
                     y,
                     button: MouseButton::Right,
@@ -1169,14 +1178,10 @@ impl OverlayHost {
                 ((self.screen_w - pw) / 2, (self.screen_h - ph) / 2, sw, sh)
             }
             ActiveOverlay::ColorPicker => {
-                let (gx, gy) = macdesk_win32::windows::get_cursor_pos();
-                let lw = 176;
-                let lh = 204;
-                let pw = (lw as f32 * scale).round() as i32;
-                let ph = (lh as f32 * scale).round() as i32;
-                let px = if gx + pw + 24 > self.screen_w { gx - pw - 18 } else { gx + 20 };
-                let py = if gy + ph + 24 > self.screen_h { gy - ph - 18 } else { gy + 20 };
-                (px, py, lw, lh)
+                // Keep the picker surface over the complete virtual desktop so a
+                // click at any screen position reaches this window. The glass card
+                // itself is positioned beside the cursor in the paint branch.
+                (0, 0, log_screen_w as i32, log_screen_h as i32)
             }
             ActiveOverlay::Osd { .. } => {
                 let ow = 212;
@@ -2030,12 +2035,18 @@ impl OverlayHost {
                 let center = grid[40];
                 let hex = format!("#{:02X}{:02X}{:02X}", center.0, center.1, center.2);
 
-                let panel = RectF::new(4.0, 4.0, w as f32 - 8.0, h as f32 - 8.0);
+                let panel_w = 176.0;
+                let panel_h = 204.0;
+                let cursor_x = gx as f32 / scale;
+                let cursor_y = gy as f32 / scale;
+                let panel_x = (cursor_x + 20.0).min((w as f32 - panel_w - 8.0).max(8.0));
+                let panel_y = (cursor_y + 20.0).min((h as f32 - panel_h - 8.0).max(8.0));
+                let panel = RectF::new(panel_x, panel_y, panel_w, panel_h);
                 c.draw_liquid_glass(panel, 18.0, theme, true);
 
                 let cell_sz = 16.0;
-                let ox = (w as f32 - cell_sz * 9.0) * 0.5;
-                let oy = 14.0;
+                let ox = panel.x + (panel.w - cell_sz * 9.0) * 0.5;
+                let oy = panel.y + 14.0;
                 for row in 0..9 {
                     for col in 0..9 {
                         let (r, g, b) = grid[row * 9 + col];
@@ -2051,10 +2062,10 @@ impl OverlayHost {
                         }
                     }
                 }
-                c.fill_circle(24.0, h as f32 - 24.0, 8.0, Color::rgb_u8(center.0, center.1, center.2, 1.0));
+                c.fill_circle(panel.x + 20.0, panel.bottom() - 24.0, 8.0, Color::rgb_u8(center.0, center.1, center.2, 1.0));
                 c.draw_text(
                     &format!("{hex}  点击复制"),
-                    RectF::new(38.0, h as f32 - 36.0, w as f32 - 46.0, 24.0),
+                    RectF::new(panel.x + 34.0, panel.bottom() - 36.0, panel.w - 42.0, 24.0),
                     12.0,
                     TextWeight::Bold,
                     theme.text,

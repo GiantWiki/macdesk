@@ -34,6 +34,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 struct ProceduralPreset {
     id: &'static str,
     name: &'static str,
+    width: usize,
+    height: usize,
     top: [u8; 3],
     mid: [u8; 3],
     bot: [u8; 3],
@@ -44,6 +46,8 @@ const STUDIO_PRESETS: &[ProceduralPreset] = &[
     ProceduralPreset {
         id: "studio-tahoe-glass",
         name: "液态玻璃 Tahoe",
+        width: 1920,
+        height: 1080,
         top: [14, 34, 78],
         mid: [36, 98, 178],
         bot: [18, 28, 56],
@@ -52,6 +56,8 @@ const STUDIO_PRESETS: &[ProceduralPreset] = &[
     ProceduralPreset {
         id: "studio-midnight-aurora",
         name: "极夜极光 Aurora",
+        width: 1920,
+        height: 1080,
         top: [10, 14, 34],
         mid: [42, 34, 96],
         bot: [12, 48, 68],
@@ -60,10 +66,52 @@ const STUDIO_PRESETS: &[ProceduralPreset] = &[
     ProceduralPreset {
         id: "studio-golden-sunset",
         name: "暖金落日 Sunset",
+        width: 1920,
+        height: 1080,
         top: [32, 24, 62],
         mid: [182, 76, 86],
         bot: [236, 158, 92],
         glow: [255, 212, 134],
+    },
+    ProceduralPreset {
+        id: "studio-ocean-glass-4k",
+        name: "海雾青岚 Ocean · 4K",
+        width: 3840,
+        height: 2160,
+        top: [8, 38, 76],
+        mid: [24, 132, 164],
+        bot: [8, 34, 60],
+        glow: [116, 244, 232],
+    },
+    ProceduralPreset {
+        id: "studio-violet-dawn-2k",
+        name: "暮光紫金 Violet · 2K",
+        width: 2560,
+        height: 1440,
+        top: [36, 20, 82],
+        mid: [126, 54, 156],
+        bot: [242, 104, 116],
+        glow: [255, 210, 168],
+    },
+    ProceduralPreset {
+        id: "studio-deep-space-4k",
+        name: "深空流光 Cosmos · 4K",
+        width: 3840,
+        height: 2160,
+        top: [4, 8, 28],
+        mid: [30, 28, 92],
+        bot: [8, 18, 48],
+        glow: [100, 126, 255],
+    },
+    ProceduralPreset {
+        id: "studio-forest-mist-2k",
+        name: "森林晨雾 Forest · 2K",
+        width: 2560,
+        height: 1440,
+        top: [12, 52, 54],
+        mid: [52, 124, 104],
+        bot: [18, 48, 58],
+        glow: [176, 232, 174],
     },
 ];
 
@@ -84,6 +132,10 @@ fn friendly_wallpaper_name(stem: &str) -> String {
         "studio-tahoe-glass" => "液态玻璃 Tahoe".into(),
         "studio-midnight-aurora" => "极夜极光 Aurora".into(),
         "studio-golden-sunset" => "暖金落日 Sunset".into(),
+        "studio-ocean-glass-4k" => "海雾青岚 Ocean · 4K".into(),
+        "studio-violet-dawn-2k" => "暮光紫金 Violet · 2K".into(),
+        "studio-deep-space-4k" => "深空流光 Cosmos · 4K".into(),
+        "studio-forest-mist-2k" => "森林晨雾 Forest · 2K".into(),
         other => other.replace(['-', '_'], " "),
     }
 }
@@ -99,7 +151,7 @@ fn guess_palette(stem: &str) -> ([u8; 3], [u8; 3], [u8; 3]) {
 }
 
 /// Discovers all macOS preset wallpapers in `%APPDATA%\macdesk\wallpapers` and `%APPDATA%\MacDesk-RS\wallpapers`,
-/// plus 3 crisp pure-Rust Studio gradient presets (lazily rendered to 1920x1080 BMP on apply!).
+/// plus crisp pure-Rust Studio gradient presets, including 2K and 4K variants rendered on apply.
 pub fn discover_wallpapers() -> Vec<WallpaperItem> {
     let mut out = Vec::new();
     let mut seen_stems = HashSet::new();
@@ -164,6 +216,12 @@ pub fn discover_wallpapers() -> Vec<WallpaperItem> {
                 accent_top: t,
                 accent_mid: m,
                 accent_bot: b,
+                remote: false,
+                download_url: String::new(),
+                thumbnail_url: String::new(),
+                source_author: String::new(),
+                source_url: String::new(),
+                resolution: String::new(),
             });
         }
     }
@@ -181,6 +239,12 @@ pub fn discover_wallpapers() -> Vec<WallpaperItem> {
                 accent_top: preset.top,
                 accent_mid: preset.mid,
                 accent_bot: preset.bot,
+                remote: false,
+                download_url: String::new(),
+                thumbnail_url: String::new(),
+                source_author: String::new(),
+                source_url: String::new(),
+                resolution: format!("{}×{}", preset.width, preset.height),
             });
         }
     }
@@ -235,12 +299,12 @@ pub fn current_wallpaper() -> String {
     get_current_wallpaper_path()
 }
 
-/// Generates a smooth, banded-free 1920x1080 macOS-style multi-orb liquid-glass gradient BMP in pure Rust (<35ms).
+/// Generates a smooth, banded-free macOS-style multi-orb liquid-glass gradient BMP in pure Rust.
 fn generate_studio_bmp(path: &Path, preset: &ProceduralPreset) -> std::io::Result<()> {
-    const W: usize = 1920;
-    const H: usize = 1080;
-    let row_bytes = W * 3;
-    let pixel_bytes = row_bytes * H;
+    let w = preset.width;
+    let h = preset.height;
+    let row_bytes = w * 3;
+    let pixel_bytes = row_bytes * h;
     let file_size = 54 + pixel_bytes;
 
     let mut buf = vec![0u8; file_size];
@@ -251,8 +315,8 @@ fn generate_studio_bmp(path: &Path, preset: &ProceduralPreset) -> std::io::Resul
     buf[10..14].copy_from_slice(&54u32.to_le_bytes());
     // DIB BITMAPINFOHEADER (40 bytes)
     buf[14..18].copy_from_slice(&40u32.to_le_bytes());
-    buf[18..22].copy_from_slice(&(W as i32).to_le_bytes());
-    buf[22..26].copy_from_slice(&(-(H as i32)).to_le_bytes()); // top-down
+    buf[18..22].copy_from_slice(&(w as i32).to_le_bytes());
+    buf[22..26].copy_from_slice(&(-(h as i32)).to_le_bytes()); // top-down
     buf[26..28].copy_from_slice(&1u16.to_le_bytes());
     buf[28..30].copy_from_slice(&24u16.to_le_bytes());
     buf[34..38].copy_from_slice(&(pixel_bytes as u32).to_le_bytes());
@@ -265,18 +329,18 @@ fn generate_studio_bmp(path: &Path, preset: &ProceduralPreset) -> std::io::Resul
         ]
     };
 
-    let inv_w = 1.0 / (W as f32);
-    let inv_h = 1.0 / (H as f32);
+    let inv_w = 1.0 / (w as f32);
+    let inv_h = 1.0 / (h as f32);
     let mut off = 54usize;
 
-    for y in 0..H {
+    for y in 0..h {
         let ny = y as f32 * inv_h;
         let base = if ny < 0.52 {
             lerp3(preset.top, preset.mid, ny / 0.52)
         } else {
             lerp3(preset.mid, preset.bot, (ny - 0.52) / 0.48)
         };
-        for x in 0..W {
+        for x in 0..w {
             let nx = x as f32 * inv_w;
             // Two soft diagonal silk light ribbons + luminous orb
             let dx1 = (nx - 0.68) * 1.45;
@@ -714,6 +778,37 @@ pub fn build_frosted_wallpaper_bgra(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn studio_wallpaper_catalog_contains_2k_and_4k_presets() {
+        let four_k = STUDIO_PRESETS
+            .iter()
+            .filter(|preset| preset.width == 3840 && preset.height == 2160)
+            .count();
+        let two_k = STUDIO_PRESETS
+            .iter()
+            .filter(|preset| preset.width == 2560 && preset.height == 1440)
+            .count();
+        assert!(four_k >= 2);
+        assert!(two_k >= 2);
+        assert!(STUDIO_PRESETS
+            .iter()
+            .any(|preset| preset.id == "studio-ocean-glass-4k"));
+    }
+
+    #[test]
+    fn four_k_studio_preset_writes_requested_dimensions() {
+        let preset = STUDIO_PRESETS
+            .iter()
+            .find(|preset| preset.id == "studio-ocean-glass-4k")
+            .expect("4K studio preset");
+        let path = std::env::temp_dir().join("macdesk-studio-ocean-4k-test.bmp");
+        generate_studio_bmp(&path, preset).expect("generate 4K wallpaper");
+        let bytes = fs::read(&path).expect("read generated 4K wallpaper");
+        assert_eq!(i32::from_le_bytes(bytes[18..22].try_into().unwrap()), 3840);
+        assert_eq!(i32::from_le_bytes(bytes[22..26].try_into().unwrap()), -2160);
+        let _ = fs::remove_file(path);
+    }
 
     #[test]
     fn blur_smooths_sharp_step_and_preserves_alpha() {

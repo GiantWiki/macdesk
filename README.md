@@ -3,7 +3,7 @@
   <h1>MacDesk</h1>
   <p><strong>纯 Rust + DirectComposition 原生渲染的 Windows 10 / 11 液态玻璃桌面外壳与效率套件</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/Version-v1.7.8-007aff?style=flat-square" alt="Version v1.7.8" />
+    <img src="https://img.shields.io/badge/Version-v1.7.9-007aff?style=flat-square" alt="Version v1.7.9" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?style=flat-square&logo=windows" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/Engine-Pure%20Rust%20%2B%20D3D11%20%2F%20DComp-e45a28?style=flat-square&logo=rust" alt="Pure Rust + DirectComposition" />
     <img src="https://img.shields.io/badge/UI-No%20WebView-34c759?style=flat-square" alt="原生界面，无 WebView" />
@@ -33,11 +33,13 @@ MacDesk v1.3.0 完成了从 Electron 到 **纯 Rust + Windows 原生绘图管线
 
 以下为 v1.3.0 发布时期的历史对比，未代表当前版本重新实测的结果。当前社区反馈的核对、修复及待验证项见[社区反馈记录](docs/community-feedback-2026-12-10.md)。
 
-[v1.7.8](docs/releases/v1.7.8.md) 改进了便携版更新。下载完成后和解压前都会核对官方 SHA-256 摘要，替换文件失败时会尝试恢复旧文件。程序坞改进了新窗口补扫和连续点击时的窗口唤起，具体改动和验证方法见[维护记录](docs/review-lessons-2026-12-12.md)。
+[v1.7.9](docs/releases/v1.7.9.md) 汇总了便携版更新、桌面小组件层级、Windows 11 26H2 原生托盘、屏幕取色和区域截图修复。具体改动和验证方法见[维护记录](docs/review-lessons-2026-12-12.md)。
 
 在「偏好设置 → 更新与关于」中可开关自动检查。开启后，启动约 5 秒时查询 GitHub Releases，检查成功后每 6 小时再查一次，失败会自动重试。选择「稍后」会在后台下载，30 分钟后再次提醒。重启后会先核对版本和官方摘要，再按剩余时间提醒。安装仍需手动确认。
 
 「偏好设置 → AI 显示与排序」可设置额度来源的显隐、顺序、顶栏主来源和显示格式，额度面板内也有「自定义」入口。备忘录、待办、天气和倒数日支持双击编辑；备忘录和待办可分别选择字体、字号及加粗，保存后保留。
+
+偏好设置支持 `Ctrl + K` 全局搜索，输入法预编辑文本也会即时匹配。运行日志页提供配置安全入口，可打开配置目录、恢复上一版 `config.json.bak`，或复制隐藏密钥后的安全 JSON。
 
 | 指标 | Electron v1.2.0 | Pure Rust v1.3.0 |
 | :--- | :--- | :--- |
@@ -89,7 +91,7 @@ MacDesk 内置纯 MIT 原生外设电量引擎（无需安装厂商驱动、零�
 
 ### 直接下载便携版（推荐）
 
-前往 [Releases 最新版本](https://github.com/ibi6/macdesk/releases/latest) 下载 **`MacDesk-1.7.8-x64-Portable.zip`**（仅支持 Windows 10 / 11 64 位，解压即用，无需安装任何运行库）：
+前往 [Releases 最新版本](https://github.com/ibi6/macdesk/releases/latest) 下载 **`MacDesk-1.7.9-x64-Portable.zip`**（仅支持 Windows 10 / 11 64 位，解压即用，无需安装任何运行库）：
 
 1. 解压压缩包，双击运行 **`macdesk.exe`** 即可启动。
 2. 正常退出时自动完整恢复 Windows 原生任务栏与色温；若遇到异常退出，`macdesk-guard.exe` 会在毫秒内自动复原，也可随时双击同目录的 **`恢复Windows任务栏.bat`** 手动还原。
@@ -98,17 +100,19 @@ MacDesk 内置纯 MIT 原生外设电量引擎（无需安装厂商驱动、零�
 
 ---
 
-## 使用技巧（本地开发版）
+## 使用技巧
 
-以下改进可从当前源码构建体验，已发布的 v1.7.8 便携包尚未包含这些改动。
+以下改进已进入 v1.7.9 便携版，可从当前源码构建体验。
 
 - **找回偏好设置**　关闭顶栏和程序坞后，右键单击任意桌面小组件，选择「MacDesk 偏好设置…」。如果桌面上也没有小组件，MacDesk 运行时再双击一次 `macdesk.exe` 就能打开设置。也可直接运行 `macdesk.exe --settings`。这些操作会保留原有的显示设置。
 
 - **启动台**　用空格分隔多个关键词，名称或文件名完全匹配的应用排在前面。用方向键选择应用，`Page Up` 和 `Page Down` 翻页，`Home` 和 `End` 跳到首尾。按 `Enter` 打开高亮的应用。有搜索内容时，按 `Esc` 清空搜索，再按一次关闭。
 - **待办清单**　双击小组件，点事项文字修改。按 `Enter` 应用，按 `Esc` 取消本次修改。点圆圈切换完成状态，点箭头排序。按 `Ctrl + Enter` 或点「完成保存」写入清单。每张清单支持 32 项，满额时编辑器会保留草稿，删除一项或清理已完成项后即可继续添加。旧清单中超出 32 项的部分只保留文字和重要标记。
 - **倒数日**　按 `YYYY-MM-DD` 填写日期。无效日期无法保存，旧卡片若显示「日期无效」，双击即可修改。新卡片默认指向下一年元旦，目标日当天显示「今天」。
-- **快捷键**　录制或重新启用时，如果组合键已被 MacDesk 的其他功能占用，设置页会提示冲突并保留原设置。可以直接重录，或关闭占用项。全局快捷键暂停期间也可以编辑。检查范围包括窗口管理快捷键，未覆盖其他软件的按键占用。
+- **快捷键**　录制或重新启用时，如果组合键已被 MacDesk 的其他功能占用，设置页会提示冲突并保留原设置。可以直接重录，或关闭占用项。支持录制 `Win + 任意按键`，已录制的组合会优先于对应的 Windows 原生动作。全局快捷键暂停期间也可以编辑。检查范围包括窗口管理快捷键，未覆盖其他软件的按键占用。
+- **高清壁纸**　壁纸页内置多组纯 Rust 生成的工作室壁纸，包含 2K 与 4K 版本。首次应用时按需生成到壁纸目录，不需要联网下载。
 - **中文输入**　选中文字后开始拼音输入，取消选词会保留原文，确认后才替换。粘贴空白内容也会保留原文。
+- **偏好设置搜索与配置安全**　在设置窗口按 `Ctrl + K`，用关键词定位页面；结果支持方向键和 `Enter` 跳转。运行日志页的「配置安全」会自动保留上一版配置，复制按钮只导出隐藏密钥后的 JSON，完整配置可在「配置目录」中自行备份。
 
 ## 快捷键
 

@@ -62,7 +62,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW,
     DeregisterShellHookWindow, DestroyWindow, DispatchMessageW, EnumChildWindows, EnumWindows, FindWindowExW,
     FindWindowW, GetAncestor, GetClassNameW, GetForegroundWindow, GetLastActivePopup,
-    GA_PARENT,
     GetTopWindow,
     GetLayeredWindowAttributes, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow,
@@ -2120,26 +2119,6 @@ fn is_desktop_host_window(hwnd: HWND) -> bool {
     len > 0 && (class_name_eq(&buf[..len], "Progman") || class_name_eq(&buf[..len], "WorkerW"))
 }
 
-/// HWND of the topmost VISIBLE desktop host, `0` when there is none.
-fn topmost_desktop_host_hwnd() -> isize {
-    unsafe {
-        let Ok(mut cur) = GetTopWindow(None) else {
-            return 0;
-        };
-        while !cur.0.is_null() {
-            if IsWindowVisible(cur).as_bool() && is_desktop_host_window(cur) {
-                return cur.0 as isize;
-            }
-            // End of the Z-order (and any API failure) simply ends the scan — never discards a hit.
-            match GetWindow(cur, GW_HWNDNEXT) {
-                Ok(next) => cur = next,
-                Err(_) => break,
-            }
-        }
-        0
-    }
-}
-
 /// HWND of the TOP-most visible desktop host — the anchor that defines the desktop layer.
 ///
 /// The anchor must be the *highest* host, not the lowest: placement lands a window directly above
@@ -2258,110 +2237,10 @@ pub fn widget_below_desktop_host(hwnd_id: isize) -> bool {
     }
 }
 
-/// One Z-order pass that answers both "is the wallpaper host raised" and "is any normal
-/// application window on screen".
-///
-/// Walking from the TOP down: the first *meaningful* window decides it. If it is the desktop host,
-/// the shell has lifted the wallpaper above everything and no app window is on screen. If it is a
-/// visible, non-topmost, non-shell-chrome window, a real application is covering the desktop.
-///
-/// Doing both in one walk matters: the two signals are used on every reconcile tick (16 ms during a
-/// Win+D burst) and a separate pass each would double the ~0.04 ms scan for no benefit.
-fn desktop_state() -> (bool, bool) {
-    unsafe {
-        let host = topmost_desktop_host_hwnd();
-        let host = if host == 0 {
-            HWND(std::ptr::null_mut())
-        } else {
-            HWND(host as *mut _)
-        };
-        let Ok(mut cur) = GetTopWindow(None) else {
-            return (false, false);
-        };
-        while !cur.0.is_null() {
-            if cur == host {
-                return (true, false);
-            }
-            if IsWindowVisible(cur).as_bool() && !is_topmost_window(cur) && !is_shell_chrome(cur) {
-                return (false, true);
-            }
-            match GetWindow(cur, GW_HWNDNEXT) {
-                Ok(next) => cur = next,
-                Err(_) => return (false, false),
-            }
-        }
-        (false, false)
-    }
-}
-
 /// `WS_EX_TOPMOST` probe — topmost windows float above the desktop host and never indicate that a
 /// normal application is on screen.
 fn is_topmost_window(hwnd: HWND) -> bool {
     unsafe { (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0 }
-}
-
-/// Shell chrome that stays on screen while the desktop is shown (taskbar, Start menu, task view)
-/// plus MacDesk's own surfaces — none of them mean "an application is covering the desktop".
-fn is_shell_chrome(hwnd: HWND) -> bool {
-    let mut buf = [0u16; 64];
-    let len = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
-    if len == 0 {
-        return false;
-    }
-    let cls = &buf[..len];
-    class_name_eq(cls, "Shell_TrayWnd")
-        || class_name_eq(cls, "Shell_SecondaryTrayWnd")
-        || class_name_eq(cls, "Shell_InputSwitchTopLevelWindow")
-        || class_name_eq(cls, "Windows.UI.Core.CoreWindow")
-        || class_name_eq(cls, "MultitaskingViewFrame")
-        || is_macdesk_window(hwnd)
-}
-
-/// True when the desktop itself currently owns the foreground.
-///
-/// Win+D makes `Progman`/`WorkerW` (or its `SHELLDLL_DefView` child) the foreground window. This is
-/// only a tie-breaker inside [`desktop_is_showing`], used when no application window is on screen —
-/// Windows also leaves the desktop focused after restoring an app, which is why foreground alone
-/// must never decide that the desktop is being shown.
-fn desktop_is_foreground() -> bool {
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg.0.is_null() {
-            return false;
-        }
-        if is_desktop_host_window(fg) {
-            return true;
-        }
-        let parent = GetAncestor(fg, GA_PARENT);
-        !parent.0.is_null() && parent != fg && is_desktop_host_window(parent)
-    }
-}
-
-/// True while the shell is showing the desktop (Win+D), i.e. widgets belong in the topmost band.
-///
-/// The rules, in order:
-/// 1. The wallpaper host is raised above everything → desktop is shown.
-/// 2. A normal application window is visible → desktop is NOT shown, *regardless of focus*.
-/// 3. Neither (an empty desktop) → let the foreground decide.
-///
-/// Rule 2 is the important one. Windows often leaves `Progman` as the foreground window after
-/// Win+D restores an app, while that app's window is already visible on screen. Trusting the
-/// foreground there classified "desktop shown" and pinned every widget TOPMOST over the app window
-/// (issue #19 follow-up screenshot: widgets floating over the WorkBuddy window). Clicking the
-/// wallpaper does the same thing. A visible app window is the hard veto: the desktop can only be
-/// "shown" when nothing is covering it.
-pub fn desktop_is_showing() -> bool {
-    let (host_raised, app_visible) = desktop_state();
-    if host_raised {
-        return true;
-    }
-    if app_visible {
-        return false;
-    }
-    // Only the wallpaper (and MacDesk's own surfaces) is on screen: the shell may keep the desktop
-    // focused without raising the host, e.g. right after dismissing it. Nothing can be covered, so
-    // keeping widgets topmost is harmless and avoids a one-frame blink.
-    desktop_is_foreground()
 }
 
 /// Put a widget in the topmost band (`topmost = true`) or back into the desktop layer.
@@ -2408,9 +2287,10 @@ pub fn set_widget_topmost(hwnd_id: isize, topmost: bool) -> bool {
             // The next reconcile tick retries once the shell has rebuilt its hosts.
             return false;
         }
-        let mut ok = false;
         if !is_top {
-            ok = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags).is_ok();
+            if SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags).is_err() {
+                return false;
+            }
         }
         // In-process `SetWindowPos(w, H)` puts `w` BELOW `H` (measured: the widget ended up directly
         // under the host and was painted over). Cross-process callers see the opposite, which is
@@ -2437,7 +2317,9 @@ pub fn set_widget_topmost(hwnd_id: isize, topmost: bool) -> bool {
                 above_anchor = prev;
             }
         }
-        SetWindowPos(hwnd, Some(above_anchor), 0, 0, 0, 0, flags).is_ok() || ok
+        SetWindowPos(hwnd, Some(above_anchor), 0, 0, 0, 0, flags).is_ok()
+            && !is_topmost_window(hwnd)
+            && widget_in_desktop_layer(hwnd_id)
     }
 }
 
@@ -3352,7 +3234,7 @@ pub fn set_keep_awake(enabled: bool) {
 }
 
 pub fn show_desktop() {
-    crate::keyhook::pin_widgets_before_show_desktop();
+    crate::keyhook::arm_show_desktop_burst();
     unsafe {
         keybd_event(VK_LWIN.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
         keybd_event(VK_D.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);

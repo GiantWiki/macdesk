@@ -41,6 +41,7 @@ use macdesk_win32::wallpapers::{
     apply_wallpaper, build_frosted_wallpaper_bgra_with_blur, current_wallpaper, discover_wallpapers,
     extract_wallpaper_thumb_bgra, pick_file_dialog, pick_folder_dialog,
 };
+use macdesk_win32::wallhaven::fetch_featured_wallpapers;
 use macdesk_win32::weather::{fetch_weather_for_city, normalize_weather_city_key};
 use macdesk_win32::windows::{
     foreground_window_geom_sig, get_desktop_icons_visible, get_primary_monitor_rects,
@@ -159,6 +160,7 @@ pub enum WorkerCommand {
     ToggleDesktopIcons,
     ClearDdcCache,
     ApplyWallpaper(String),
+    DownloadWallpaper { id: String, url: String, target: String },
     PickLocalWallpaper,
     PickCustomApp { launchpad: bool },
     PickMediaLyrics((String, String, String)),
@@ -265,6 +267,7 @@ pub enum WorkerEvent {
     VolumeOsd { volume: u8, muted: bool },
     BrightnessOsd { brightness: u8 },
     WallpaperApplied(String),
+    WallpaperDownloadFailed { id: String, reason: String },
     PickedAppToPin(String),
     PickedLaunchpadApp(String),
     MediaLyricsLoaded {
@@ -414,6 +417,7 @@ impl BackgroundRuntime {
                     let mut cached_catalog: Vec<AppCatalogItem> = Vec::new();
                     let mut wallpapers_loaded = false;
                     let mut cached_wallpapers: Vec<WallpaperItem> = Vec::new();
+                    let cached_remote_wallpapers = Arc::new(Mutex::new(Vec::<WallpaperItem>::new()));
 
                     // Pure blocking recv() — literally 0.000% idle CPU and 0 wakeups/sec!
                     while let Ok(first_cmd) = cmd_rx.recv() {
@@ -524,23 +528,134 @@ impl BackgroundRuntime {
                                     }
                                 }
                                 WorkerCommand::LoadWallpapers => {
+                                    log_c.debug("wallpaper", "开始加载本地与在线壁纸目录");
                                     if !wallpapers_loaded {
                                         cached_wallpapers = discover_wallpapers();
                                         wallpapers_loaded = true;
+
+                                        // Keep the gallery responsive and the command worker free
+                                        // while Wallhaven is unavailable or slow. Local wallpapers
+                                        // are delivered immediately, followed by the optional feed.
+                                        let local = cached_wallpapers.clone();
+                                        let remote_cache = cached_remote_wallpapers.clone();
+                                        let ev_tx_online = ev_tx.clone();
+                                        let notify_online = notify_bg.clone();
+                                        let seen_online = seen_c.clone();
+                                        let log_online = log_c.clone();
+                                        let _ = std::thread::Builder::new()
+                                            .name("macdesk-wallhaven-catalog".into())
+                                            .spawn(move || {
+                                                let online = match fetch_featured_wallpapers() {
+                                                    Ok(items) => items,
+                                                    Err(err) => {
+                                                        log_online.warn(
+                                                            "wallpaper",
+                                                            format!("在线壁纸目录暂时不可用: {err}"),
+                                                        );
+                                                        return;
+                                                    }
+                                                };
+                                                // Publish the catalog before downloading any media. A slow
+                                                // thumbnail host must not hide the remote cards or block the
+                                                // local gallery. Each thumbnail below invalidates the exact
+                                                // card as soon as its cache entry becomes available.
+                                                let mut list = local;
+                                                let mut remote = Vec::new();
+                                                for wall in &online {
+                                                    if let Some(existing) = list.iter_mut().find(|existing| {
+                                                        existing.path.eq_ignore_ascii_case(&wall.path)
+                                                    }) {
+                                                        *existing = wall.clone();
+                                                    } else {
+                                                        list.push(wall.clone());
+                                                    }
+                                                    remote.push(wall.clone());
+                                                }
+                                                *remote_cache.lock() = remote;
+                                                let _ = ev_tx_online.send(WorkerEvent::WallpapersUpdated {
+                                                    list,
+                                                    current: current_wallpaper(),
+                                                });
+                                                notify_online();
+
+                                                for wall in &online {
+                                                    let thumb_dir = Path::new(&wall.path)
+                                                        .parent()
+                                                        .unwrap_or_else(|| Path::new("."))
+                                                        .join(".cache");
+                                                    let thumb_path = thumb_dir
+                                                        .join(format!("{}.jpg", wall.id));
+                                                    if !thumb_path.exists()
+                                                        && macdesk_win32::wallhaven::is_allowed_thumbnail_url(
+                                                            &wall.thumbnail_url,
+                                                        )
+                                                    {
+                                                        let _ = macdesk_win32::winhttp::http_download_to_file_direct(
+                                                            &wall.thumbnail_url,
+                                                            &thumb_path,
+                                                            concat!("User-Agent: MacDesk/", env!("CARGO_PKG_VERSION"), "\r\n"),
+                                                            8_000,
+                                                        );
+                                                    }
+                                                    if let Some(bmp) = extract_wallpaper_thumb_bgra(
+                                                        &thumb_path.to_string_lossy(),
+                                                        260,
+                                                        146,
+                                                    ) {
+                                                        seen_online.lock().insert(wall.thumb_key.clone());
+                                                        let _ = ev_tx_online.send(WorkerEvent::IconReady(
+                                                            wall.thumb_key.clone(),
+                                                            Arc::new(bmp),
+                                                        ));
+                                                        notify_online();
+                                                    }
+                                                }
+                                            });
                                     }
                                     let cur = current_wallpaper();
+                                    let mut visible = cached_wallpapers.clone();
+                                    for wall in cached_remote_wallpapers.lock().iter().cloned() {
+                                        if let Some(existing) = visible.iter_mut().find(|existing| {
+                                            existing.path.eq_ignore_ascii_case(&wall.path)
+                                        }) {
+                                            *existing = wall;
+                                        } else {
+                                            visible.push(wall);
+                                        }
+                                    }
                                     let _ = ev_tx.send(WorkerEvent::WallpapersUpdated {
-                                        list: cached_wallpapers.clone(),
+                                        list: visible.clone(),
                                         current: cur,
                                     });
                                     notify();
                                     let mut to_thumb = Vec::new();
                                     {
                                         let mut seen = seen_c.lock();
-                                        for w in &cached_wallpapers {
+                                        for w in &visible {
                                             if seen.insert(w.thumb_key.clone()) {
-                                                to_thumb
-                                                    .push((w.thumb_key.clone(), w.path.clone()));
+                                                let thumb_path = if w.remote && !Path::new(&w.path).exists() {
+                                                    let thumb = Path::new(&w.path)
+                                                        .parent()
+                                                        .unwrap_or_else(|| Path::new("."))
+                                                        .join(".cache")
+                                                        .join(format!("{}.jpg", w.id));
+                                                    if !thumb.exists()
+                                                        && macdesk_win32::wallhaven::is_allowed_thumbnail_url(
+                                                            &w.thumbnail_url,
+                                                        )
+                                                    {
+                                                        let _ = macdesk_win32::winhttp::http_download_to_file_direct(
+                                                            &w.thumbnail_url,
+                                                            &thumb,
+                                                            concat!("User-Agent: MacDesk/", env!("CARGO_PKG_VERSION"), "\r\n"),
+                                                            15_000,
+                                                        );
+                                                    }
+                                                    thumb.to_string_lossy().to_string()
+                                                } else {
+                                                    w.path.clone()
+                                                };
+                                                to_thumb.push((w.thumb_key.clone(), thumb_path));
                                             }
                                         }
                                     }
@@ -774,6 +889,71 @@ impl BackgroundRuntime {
                                         }
                                         let _ = ev_tx.send(WorkerEvent::WallpaperApplied(path));
                                         notify();
+                                    }
+                                }
+                                WorkerCommand::DownloadWallpaper { id, url, target } => {
+                                    if !macdesk_win32::wallhaven::is_allowed_image_url(&url) {
+                                        let _ = ev_tx.send(WorkerEvent::WallpaperDownloadFailed {
+                                            id,
+                                            reason: "下载地址未通过 Wallhaven 域名校验".into(),
+                                        });
+                                        notify();
+                                        continue;
+                                    }
+                                    let download_result = if Path::new(&target).exists() {
+                                        Ok(0)
+                                    } else {
+                                        macdesk_win32::winhttp::http_download_to_file_direct(
+                                            &url,
+                                            Path::new(&target),
+                                            concat!("User-Agent: MacDesk/", env!("CARGO_PKG_VERSION"), "\r\n"),
+                                            30_000,
+                                        )
+                                    };
+                                    match download_result {
+                                        Ok(_) if apply_wallpaper(&target) => {
+                                            if let Some(bmp) =
+                                                extract_wallpaper_thumb_bgra(&target, 260, 146)
+                                            {
+                                                let key = format!("wall:{}", target.to_ascii_lowercase());
+                                                let _ = ev_tx.send(WorkerEvent::IconReady(
+                                                    key,
+                                                    Arc::new(bmp),
+                                                ));
+                                            }
+                                            let (mon, _) = get_primary_monitor_rects();
+                                            let mw = mon.width().max(1280);
+                                            let mh = mon.height().max(720);
+                                            let blur_pct = cfg_c.lock().glass_blur;
+                                            if let Some(bg) = build_frosted_wallpaper_bgra_with_blur(
+                                                &target, mw, mh, blur_pct,
+                                            ) {
+                                                let sig = wallpaper_backdrop_sig(
+                                                    &target, mw, mh, blur_pct,
+                                                );
+                                                *bsig_c.lock() = Some(sig);
+                                                let _ = ev_tx.send(WorkerEvent::BackdropReady {
+                                                    blur: blur_pct,
+                                                    bmp: Arc::new(bg),
+                                                });
+                                            }
+                                            let _ = ev_tx.send(WorkerEvent::WallpaperApplied(target));
+                                            notify();
+                                        }
+                                        Ok(_) => {
+                                            let _ = ev_tx.send(WorkerEvent::WallpaperDownloadFailed {
+                                                id,
+                                                reason: "壁纸文件已下载，但 Windows 应用失败".into(),
+                                            });
+                                            notify();
+                                        }
+                                        Err(err) => {
+                                            let _ = ev_tx.send(WorkerEvent::WallpaperDownloadFailed {
+                                                id,
+                                                reason: err.to_string(),
+                                            });
+                                            notify();
+                                        }
                                     }
                                 }
                                 WorkerCommand::PickLocalWallpaper => {

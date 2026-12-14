@@ -7,7 +7,7 @@ mod updater_ui;
 mod views;
 mod worker;
 
-use crate::actions::AppAction;
+use crate::actions::{is_known_beautify_preset, AppAction};
 use crate::views::dock::DockView;
 use crate::views::island::DynamicIslandView;
 use crate::views::menubar::MenuBarView;
@@ -225,6 +225,32 @@ fn queue_save_cfg(bg: &BackgroundRuntime, store: &ConfigStore) {
         dir: store.data_dir().to_path_buf(),
         cfg: Box::new(store.data.clone()),
     });
+}
+
+/// Produce a shareable diagnostic copy without putting relay or proxy secrets
+/// on the clipboard. The on-disk config remains untouched for local backup.
+fn redact_config_secrets(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                let sensitive = matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "apikey" | "proxysecret" | "token" | "password" | "secret"
+                );
+                if sensitive {
+                    *child = serde_json::Value::String("<已隐藏>".into());
+                } else {
+                    redact_config_secrets(child);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for child in items {
+                redact_config_secrets(child);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn run() -> anyhow::Result<()> {
@@ -635,16 +661,15 @@ fn run() -> anyhow::Result<()> {
     let mut temp_taskbar_for_tray = false;
     let mut native_tray_seen = false;
     let mut last_tray_probe = Instant::now() - Duration::from_secs(1);
-    // Issue #19: Win+D raises the shell's wallpaper host above the HWND_BOTTOM widgets and never
-    // notifies them (WS_EX_NOACTIVATE), so poll the Z-order and lift any buried widget back up.
-    // After a Win+D we enter a short burst window with a much tighter probe interval — the shell
-    // lifts the host over several frames, so one shot could run before the burial and miss it.
+    // Issue #19: Win+D raises the shell's wallpaper host above HWND_BOTTOM widgets and never
+    // notifies them (WS_EX_NOACTIVATE), so poll the Z-order and re-anchor the desktop layer.
+    // After Win+D we enter a short burst window with a tighter probe interval because the shell
+    // moves its host over several frames.
     let mut last_widget_anchor_probe = Instant::now() - Duration::from_secs(1);
     let mut widget_anchor_burst_until: Option<Instant> = None;
     // Hook writes a burst timestamp directly at the Win+D keypress (channel events can be
-    // coalesced/delayed); track the rising/falling edge so we unpin exactly once when it ends.
+    // coalesced/delayed); track the rising/falling edge so the tight probe ends cleanly.
     let mut was_in_anchor_burst = false;
-    let mut last_widget_pin_sync = Instant::now() - Duration::from_secs(2);
     let mut pre_compat_taskbar_visible = false;
     let mut session_locked = false;
     let mut prev_mouse_down = false;
@@ -1320,6 +1345,10 @@ fn run() -> anyhow::Result<()> {
                     }
                 }
                 WorkerEvent::WallpapersUpdated { list, current } => {
+                    logger.debug(
+                        "wallpaper",
+                        format!("壁纸目录更新: {} 项（当前={}）", list.len(), current),
+                    );
                     snap.wallpapers = list;
                     if !current.is_empty() {
                         snap.current_wallpaper = current;
@@ -1478,6 +1507,13 @@ fn run() -> anyhow::Result<()> {
                         settings.dirty = true;
                     }
                 }
+                WorkerEvent::WallpaperDownloadFailed { id, reason } => {
+                    logger.warn("wallpaper", format!("在线壁纸 {id} 下载失败: {reason}"));
+                    snap.recent_logs = logger.read_tail_lines(120);
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
+                    }
+                }
                 WorkerEvent::PickedAppToPin(path) => {
                     logger.info("dock", format!("用户选择固定应用到程序坞: {path}"));
                     actions.push(AppAction::PinFileToDock(path));
@@ -1601,9 +1637,8 @@ fn run() -> anyhow::Result<()> {
                     actions.push(AppAction::ToggleControlCenter(log_screen_w - 220.0));
                 }
                 HotkeyEvent::ShowDesktop => {
-                    // The hook already pinned the widgets at the keypress and armed the burst
-                    // atomically; this path only matters if that pin was lost to a lock collision.
-                    // It never re-pins on a late event, which would leave widgets over app windows.
+                    // The hook only arms the short re-anchor burst. Widgets stay in the desktop
+                    // layer throughout, so this path never promotes them over application windows.
                     if !show_desktop_burst_active() {
                         widget_anchor_burst_until = Some(Instant::now() + Duration::from_millis(1200));
                     }
@@ -1611,11 +1646,9 @@ fn run() -> anyhow::Result<()> {
             }
         }
 
-        // Win+D transition finished: recompute each widget's layer from the actual shell state.
-        // If the desktop is still shown the widgets must stay topmost (the shell keeps its wallpaper
-        // host raised); otherwise they return to the desktop layer so real app windows cover them
-        // again. Fired on the falling edge of the hook-recorded burst — the hotkey channel event may
-        // never arrive, so the timer alone cannot be trusted.
+        // Win+D transition finished: give the desktop-layer anchor a few tight passes while the
+        // shell moves its wallpaper host. Widgets remain below every real application window in
+        // both shell states, so this burst never needs a topmost promotion.
         //
         // Computed once for the whole iteration: nothing between here and the probe below can change
         // either timer, and the hook atomic is read on the same tick.
@@ -1630,7 +1663,8 @@ fn run() -> anyhow::Result<()> {
         // with no popovers/animations active), coalesce to 60Hz (16ms) to slash idle CPU wakeups by >90%,
         // while keeping screen edges, clicks, hover & animations at zero-latency 180Hz!
         let (raw_mouse_ev, raw_click) = take_raw_mouse_flags();
-        if raw_mouse_ev || raw_click || had_hotkey || has_any_window_event() {
+        let window_event_pending = has_any_window_event();
+        if raw_mouse_ev || raw_click || had_hotkey || window_event_pending {
             last_ui_activity = Instant::now();
         }
         // Zero-cost wake-on-mouse-activity: if any plugged-in 2.4G wireless mouse was asleep on
@@ -1651,17 +1685,16 @@ fn run() -> anyhow::Result<()> {
         // Issue #19: Win+D ("show desktop") lifts the shell wallpaper host above the HWND_BOTTOM
         // widgets and never notifies them (WS_EX_NOACTIVATE). During the short burst after Win+D
         // check every frame — the shell raises the host within ~60ms, so a slow probe is a visible
-        // blink. Otherwise fall back to a cheap 400ms safety net.
+        // blink. Outside the transition keep a short safety net as other applications can change
+        // Z-order without sending an event to one of our HWNDs.
         let anchor_interval = if in_anchor_burst {
             Duration::from_millis(16)
         } else {
-            Duration::from_millis(400)
+            Duration::from_millis(120)
         };
-        if last_widget_pin_sync.elapsed() >= Duration::from_secs(2) {
-            last_widget_pin_sync = Instant::now();
-            macdesk_win32::keyhook::set_show_desktop_pin_hwnds(widgets.live_hwnds());
-        }
-        if (anchor_burst_ended || last_widget_anchor_probe.elapsed() >= anchor_interval)
+        if (anchor_burst_ended
+            || window_event_pending
+            || last_widget_anchor_probe.elapsed() >= anchor_interval)
             && !session_locked
             && !snap.shell_suspended()
             && cfg_store.data.widgets.enabled
@@ -1717,11 +1750,17 @@ fn run() -> anyhow::Result<()> {
             && overlays.active == ActiveOverlay::None
             && !island.expanded
             && dock.hovered_uid().is_none();
+        // A hidden or rising Dock is itself the edge interaction target. Do not put these raw
+        // moves through the middle-of-screen coalescing path, otherwise the first move toward the
+        // bottom can wait for the 5–16ms throttle window before the Dock even starts its dwell.
+        let dock_needs_immediate_cursor = dock.is_hidden_or_hiding()
+            || secondary_docks.iter().any(|secondary| secondary.is_hidden_or_hiding());
         let can_throttle_cursor = raw_mouse_ev
             && !raw_click
             && !first_cursor_sync
             && !prev_any_animating
             && raw_sink_ok
+            && !dock_needs_immediate_cursor
             && if in_quiet_mid {
                 last_mid_cursor_at.elapsed() < Duration::from_millis(16)
             } else {
@@ -1958,8 +1997,11 @@ fn run() -> anyhow::Result<()> {
             actions.push(AppAction::CheckUpdate);
         }
 
-        // Execute all queued typed actions
-        for act in actions.drain(..) {
+        // Execute the current action batch. Follow-up actions are queued for the
+        // next frame, which lets workflows such as restoring a config reuse the
+        // central SaveConfig synchronization path without borrowing the drain.
+        let queued_actions = std::mem::take(&mut actions);
+        for act in queued_actions {
             let (act, dock_monitor) = match act {
                 AppAction::DockOnMonitor { monitor, bottom_inset, action } => (*action, Some((monitor, bottom_inset))),
                 action => (action, None),
@@ -2227,6 +2269,84 @@ fn run() -> anyhow::Result<()> {
                         settings.dirty = true;
                     }
                 }
+                AppAction::ApplyBeautifyPreset(preset) => {
+                    // Keep these presets outcome-driven. They only touch the shell
+                    // arrangement and visual style, leaving wallpaper, widgets, and
+                    // startup preference exactly as the user configured them.
+                    if !is_known_beautify_preset(&preset) {
+                        logger.warn("settings", format!("忽略未知的一键美化方案：{preset}"));
+                        continue;
+                    }
+                    let hide_desktop_icons = true;
+                    let taskbar_mode = "hidden";
+                    let secondary_taskbar_mode = SecondaryTaskbarMode::Hide;
+                    cfg_store.data.dock.enabled = true;
+                    // Keep both shell surfaces visible until they overlap real app content,
+                    // then hide them automatically and restore them when the obstruction clears.
+                    cfg_store.data.dock.auto_hide = false;
+                    cfg_store.data.dock.hide_mode = "dodge".into();
+                    cfg_store.data.dock.reserve = false;
+                    cfg_store.data.menubar.enabled = true;
+                    cfg_store.data.menubar.hide_mode = "dodge".into();
+                    cfg_store.data.menubar.reserve = true;
+                    cfg_store.data.glass_style = "frosted".into();
+                    cfg_store.data.glass_blur = 60;
+                    cfg_store.data.glass_opacity = 78;
+                    cfg_store.data.icon_style = "macos".into();
+                    cfg_store.data.menubar.logo_style = "macdesk".into();
+                    cfg_store.data.solid_settings = true;
+
+                    if hide_desktop_icons && snap.desktop_icons_visible {
+                        snap.desktop_icons_visible = false;
+                        bg.send(WorkerCommand::ToggleDesktopIcons);
+                    }
+                    let previous_mode = cfg_store.data.taskbar.mode.clone();
+                    temp_taskbar_visible = false;
+                    cfg_store.data.taskbar.mode = taskbar_mode.into();
+                    cfg_store.data.taskbar.secondary_mode = secondary_taskbar_mode;
+                    let explicit_disable_autohide = cfg_store.data.taskbar.mode == "normal"
+                        && previous_mode == "autohide";
+                    if !is_test_run && !snap.native_compatibility {
+                        set_taskbar_mode_explicit(&cfg_store.data.taskbar.mode, explicit_disable_autohide);
+                    }
+                    pre_compat_taskbar_visible = false;
+                    refresh_secondary_docks = true;
+                    if smoke_test_secs.is_none() {
+                        sync_appbars(
+                            &cfg_store.data,
+                            menubar.win.dpi_scale,
+                            &own_hwnd_set,
+                            true,
+                            snap.native_compatibility,
+                        );
+                        sync_taskbar_lift(&mut dock, &mut popovers);
+                        last_appbar_sig = (
+                            cfg_store.data.menubar.enabled,
+                            cfg_store.data.menubar.reserve,
+                            cfg_store.data.menubar.hide_mode.clone(),
+                            cfg_store.data.dock.enabled,
+                            cfg_store.data.dock.reserve,
+                            cfg_store.data.dock.hide_mode.clone(),
+                            cfg_store.data.dock.icon_size.round() as i32,
+                            cfg_store.data.dock.bottom_offset.round() as i32,
+                            cfg_store.data.taskbar.mode.clone(),
+                        );
+                    }
+                    queue_save_cfg(&bg, &cfg_store);
+                    bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                    menubar.sync_hide_target(&cfg_store.data, &snap, popovers.is_top_popover_open());
+                    dock.sync_hide_target(&cfg_store.data, &cfg_store.data.dock, &snap);
+                    menubar.dirty = true;
+                    mark_docks_dirty(&mut dock, &mut secondary_docks);
+                    island.mark_state_dirty();
+                    if cfg_store.data.widgets.enabled || widgets.any_visible() {
+                        widgets.mark_all_dirty();
+                    }
+                    popovers.dirty = true;
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
+                    }
+                }
                 AppAction::SetIconStyle(style) => {
                     if matches!(style.as_str(), "macos" | "win11") {
                         cfg_store.data.icon_style = style;
@@ -2252,6 +2372,10 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::ApplyWallpaper(path) => {
                     bg.send(WorkerCommand::ApplyWallpaper(path));
+                }
+                AppAction::DownloadWallpaper { id, url, target } => {
+                    logger.info("wallpaper", format!("开始下载在线壁纸 {id}"));
+                    bg.send(WorkerCommand::DownloadWallpaper { id, url, target });
                 }
                 AppAction::PickLocalWallpaper => {
                     bg.send(WorkerCommand::PickLocalWallpaper);
@@ -2697,7 +2821,15 @@ fn run() -> anyhow::Result<()> {
                         format!("台前驾驶舱 -> {}", if stage_wall.open { "打开" } else { "关闭" }),
                     );
                 }
-                AppAction::StartColorPicker => overlays.open(ActiveOverlay::ColorPicker),
+                AppAction::StartColorPicker => {
+                    overlays.open(ActiveOverlay::ColorPicker);
+                }
+                AppAction::StartScreenshot => {
+                    overlays.close();
+                    if let Err(error) = macdesk_win32::screenshot::start() {
+                        logger.warn("screenshot", error);
+                    }
+                }
                 AppAction::OpenFinder => bg.send(WorkerCommand::LaunchApp { path: "explorer.exe".into(), args: String::new(), monitor: launch_monitor }),
                 AppAction::OpenDownloadsFolder => {
                     bg.send(WorkerCommand::LaunchApp { path: "explorer.exe".into(), args: "shell:Downloads".into(), monitor: launch_monitor });
@@ -3512,6 +3644,53 @@ fn run() -> anyhow::Result<()> {
                     snap.recent_logs = logger.read_tail_lines(120);
                     settings.dirty = true;
                 }
+                AppAction::OpenConfigFolder => {
+                    let dir = cfg_store.data_dir().to_string_lossy().to_string();
+                    open_explorer(Some(&dir));
+                }
+                AppAction::CopyConfigJson => {
+                    match serde_json::to_value(&cfg_store.data) {
+                        Ok(mut value) => {
+                            redact_config_secrets(&mut value);
+                            match serde_json::to_string_pretty(&value) {
+                                Ok(json) => {
+                                    copy_text_to_clipboard(&json);
+                                    logger.info("config", "已复制安全配置 JSON 到剪贴板（密钥已隐藏）");
+                                    snap.recent_logs = logger.read_tail_lines(120);
+                                    snap.log_file_size_kb = logger.file_size_kb();
+                                }
+                                Err(err) => logger.error("config", format!("复制配置失败：{err}")),
+                            }
+                        }
+                        Err(err) => logger.error("config", format!("复制配置失败：{err}")),
+                    }
+                    settings.dirty = true;
+                }
+                AppAction::RestoreConfigBackup => {
+                    let backup = cfg_store.data_dir().join("config.json.bak");
+                    match std::fs::read(&backup)
+                        .ok()
+                        .and_then(|raw| serde_json::from_slice::<MacDeskConfig>(&raw).ok())
+                    {
+                        Some(restored) => {
+                            cfg_store.data = restored;
+                            // SaveConfig rotates the current file into the backup
+                            // before writing the restored data, so this operation
+                            // remains reversible with one more click.
+                            actions.push(AppAction::SaveConfig);
+                            logger.info("config", "已恢复上一版配置，正在同步桌面组件");
+                            snap.recent_logs = logger.read_tail_lines(120);
+                            snap.log_file_size_kb = logger.file_size_kb();
+                            settings.dirty = true;
+                        }
+                        None => {
+                            logger.warn("config", "未找到可用的 config.json.bak");
+                            snap.recent_logs = logger.read_tail_lines(120);
+                            snap.log_file_size_kb = logger.file_size_kb();
+                            settings.dirty = true;
+                        }
+                    }
+                }
                 AppAction::ToggleDebugLogging => {
                     cfg_store.data.logging.debug = !cfg_store.data.logging.debug;
                     logger.set_debug(cfg_store.data.logging.debug);
@@ -4227,6 +4406,9 @@ fn run() -> anyhow::Result<()> {
                 menubar.win.dpi_scale,
                 snap.shell_suspended() || session_locked,
             );
+            if widgets.take_layout_changed() {
+                queue_save_cfg(&bg, &cfg_store);
+            }
             rendered_any = true;
         }
         if popovers.dirty {
@@ -4802,6 +4984,20 @@ fn detect_hot_corner_action<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copied_config_redacts_nested_secrets_without_mutating_shape() {
+        let mut value = serde_json::json!({
+            "aiQuota": { "apiKey": "relay-key", "label": "Codex" },
+            "proxySecret": "proxy-key",
+            "nested": [{ "password": "pw", "visible": true }],
+        });
+        redact_config_secrets(&mut value);
+        assert_eq!(value["aiQuota"]["apiKey"], "<已隐藏>");
+        assert_eq!(value["proxySecret"], "<已隐藏>");
+        assert_eq!(value["nested"][0]["password"], "<已隐藏>");
+        assert_eq!(value["nested"][0]["visible"], true);
+    }
 
     #[test]
     fn duplicate_settings_requests_wake_only_the_matching_instance_once() -> anyhow::Result<()> {

@@ -245,6 +245,7 @@ pub struct WidgetsView {
     monitor: ScreenRect,
     monitor_dpi: Option<f32>,
     monitor_changed: bool,
+    layout_changed: bool,
     pub dirty: bool,
 }
 
@@ -256,38 +257,35 @@ impl WidgetsView {
             monitor: ScreenRect { left: 0, top: 0, right: screen_w, bottom: screen_h },
             monitor_dpi: None,
             monitor_changed: true,
+            layout_changed: false,
             dirty: true,
         })
+    }
+
+    /// Returns and clears the one-shot layout repair flag. Startup normalization and
+    /// automatic collision repair must be persisted just like a manual drag.
+    pub fn take_layout_changed(&mut self) -> bool {
+        std::mem::take(&mut self.layout_changed)
     }
 
     pub fn any_visible(&self) -> bool {
         self.slots.iter().any(|s| s.win.visible)
     }
 
-    /// Puts every widget in the Z-layer that matches the current shell state, and reports whether
-    /// the desktop is currently being shown.
+    /// Puts every widget in the layer appropriate for the current shell state.
     ///
-    /// Widgets are `WS_EX_NOACTIVATE`, so Windows never notifies them when Win+D covers them. The
-    /// shell also keeps its wallpaper host raised for as long as the desktop stays shown — not just
-    /// during the animation — so "widget is buried, lift it" is not a state machine that converges:
-    /// a widget lifted out of the normal band reads as *not* buried, and the previous code therefore
-    /// never dropped it back, leaving every widget `TOPMOST` over app windows after the first Win+D.
-    /// Reconciling against an explicit "is the desktop shown" signal is what converges.
+    /// Widgets are `WS_EX_NOACTIVATE`, so Windows never notifies them when Win+D covers them. Keep
+    /// them in the non-topmost desktop band above the wallpaper host in both shell states. The
+    /// anchor repair raises them over the wallpaper without placing them over application windows.
     ///
     /// `set_widget_topmost` is idempotent, so calling this every probe costs one style check per
     /// widget and no Z-order churn.
     ///
-    /// A widget covered by a wallpaper host while the predicate says "desktop not shown" is a
-    /// contradiction, and the wrong half is the one that leaves an invisible widget behind. Trust
-    /// visibility: pin it topmost so it is always seen, and the next tick demotes it back into the
-    /// desktop layer (which is anchored above *every* host, so it cannot be re-covered). That
-    /// converges in one extra tick instead of oscillating.
     pub fn reconcile_desktop_layer(&mut self) -> bool {
         if self.test_windows {
             return false;
         }
-        let showing = macdesk_win32::windows::desktop_is_showing();
-        let mut any_buried = false;
+        let mut repaired = false;
         for slot in &mut self.slots {
             if !slot.win.visible {
                 continue;
@@ -297,26 +295,11 @@ impl WidgetsView {
                 self.dirty = true;
             }
             let hwnd = slot.win.hwnd_isize();
-            macdesk_win32::windows::set_widget_topmost(hwnd, showing);
-            if !showing && macdesk_win32::windows::widget_below_desktop_host(hwnd) {
-                macdesk_win32::windows::set_widget_topmost(hwnd, true);
-                any_buried = true;
+            if !macdesk_win32::windows::set_widget_topmost(hwnd, false) {
+                repaired = true;
             }
         }
-        showing || any_buried
-    }
-
-    /// Live, visible widget HWNDs for the keyboard-hook Win+D pre-emptive pin.
-    ///
-    /// The hook cannot ask the shell whether the desktop is about to be shown (it runs *before* the
-    /// toggle), so it pre-emptively pins these for a moment; the main loop then reconciles them
-    /// against the real shell state a frame later. Measured: that state settles within ~26 ms.
-    pub fn live_hwnds(&self) -> Vec<isize> {
-        self.slots
-            .iter()
-            .filter(|s| s.win.visible)
-            .map(|s| s.win.hwnd_isize())
-            .collect()
+        repaired
     }
 
     pub fn drop_gpu_resources(&mut self) {
@@ -500,13 +483,35 @@ impl WidgetsView {
         let log_screen_w = self.monitor.width() as f32 / dpi;
         let log_screen_h = self.monitor.height() as f32 / dpi;
 
-        // Gather already-positioned widgets so new/unpositioned widgets never overlap them
+        // Normalize saved positions before creating windows. A widget can become larger
+        // through the context menu or by an older config being loaded, leaving an existing
+        // neighbor under it. Keep the earlier item stable and move the later item to the
+        // nearest clean slot so this repair also survives the next launch.
         let mut occupied: Vec<(f32, f32, f32, f32)> = Vec::new();
-        for item in cfg.widgets.items.iter().take(MAX_WIDGET_SLOTS) {
+        for item in cfg.widgets.items.iter_mut().take(MAX_WIDGET_SLOTS) {
             if let (Some(px), Some(py)) = (item.x, item.y) {
                 let (cw, ch) = widget_card_dims(&item.size);
-                let lx = px as f32 / dpi + CARD_PAD;
-                let ly = py as f32 / dpi + CARD_PAD;
+                let mut lx = px as f32 / dpi + CARD_PAD;
+                let mut ly = py as f32 / dpi + CARD_PAD;
+                let current = (lx, ly, cw, ch);
+                if occupied.iter().any(|&other| rects_overlap(current, other, 4.0)) {
+                    let (new_lx, new_ly) =
+                        find_free_widget_slot(&item.size, log_screen_w, log_screen_h, &occupied);
+                    let win_w = widget_win_dims(&item.size).0;
+                    let win_h = widget_win_dims(&item.size).1;
+                    let (new_px, new_py) = self.clamp_phys_pos(
+                        dpi,
+                        win_w,
+                        win_h,
+                        ((new_lx - CARD_PAD) * dpi).round() as i32,
+                        ((new_ly - CARD_PAD) * dpi).round() as i32,
+                    );
+                    item.x = Some(new_px);
+                    item.y = Some(new_py);
+                    lx = new_px as f32 / dpi + CARD_PAD;
+                    ly = new_py as f32 / dpi + CARD_PAD;
+                    positions_assigned = true;
+                }
                 occupied.push((lx, ly, cw, ch));
             }
         }
@@ -580,6 +585,9 @@ impl WidgetsView {
                     dirty: true,
                 });
             }
+        }
+        if positions_assigned {
+            self.layout_changed = true;
         }
         positions_assigned
     }
@@ -847,15 +855,10 @@ impl WidgetsView {
             let was_visible = slot.win.visible;
             slot.win.show();
             if !was_visible && !self.test_windows {
-                // `show()` places desktop_layer windows at HWND_BOTTOM (under Progman) because the
-                // gfx crate cannot see the shell's host windows; re-anchor into the correct band.
-                // If the desktop happens to be shown right now (Win+D), the desktop layer would be
-                // behind the raised wallpaper host, so use the live shell state instead of a
-                // hard-coded "demote".
-                macdesk_win32::windows::set_widget_topmost(
-                    slot.win.hwnd_isize(),
-                    macdesk_win32::windows::desktop_is_showing(),
-                );
+                // `show()` places desktop-layer windows at HWND_BOTTOM (under Progman) because the
+                // gfx crate cannot see the shell's host windows. Re-anchor above the live
+                // wallpaper host while keeping the widget in the non-topmost band.
+                macdesk_win32::windows::set_widget_topmost(slot.win.hwnd_isize(), false);
             }
 
             let (cw, ch) = widget_card_dims(&item.size);
@@ -2433,8 +2436,8 @@ mod tests {
     fn desktop_reconciliation_restores_only_externally_hidden_or_minimized_widgets()
     -> anyhow::Result<()> {
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible, SW_HIDE,
-            SW_SHOWMINNOACTIVE, ShowWindow,
+              GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible,
+              ShowWindow, GWL_EXSTYLE, SW_HIDE, SW_SHOWMINNOACTIVE, WS_EX_TOPMOST,
         };
 
         let mut cfg = MacDeskConfig::default();
@@ -2447,6 +2450,13 @@ mod tests {
         view.sync_slots(&mut cfg, 1.0);
         view.slots[0].win.show();
         let hwnd = view.slots[0].win.hwnd();
+          view.reconcile_desktop_layer();
+          let extended_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+          assert_eq!(
+              extended_style & WS_EX_TOPMOST.0 as isize,
+              0,
+              "desktop reconciliation must never promote a widget"
+          );
         let mut original = windows::Win32::Foundation::RECT::default();
         unsafe { GetWindowRect(hwnd, &mut original)? };
         for commands in [
@@ -2484,7 +2494,7 @@ mod tests {
         view.slots[0].win.hide_and_release();
         view.reconcile_desktop_layer();
         assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
-        assert!(!view.dirty && view.live_hwnds().is_empty());
+        assert!(!view.dirty && !view.any_visible());
         Ok(())
     }
 
@@ -2508,6 +2518,52 @@ mod tests {
         // Verify spill happened into column 2 (left of column 1)
         let min_x = occupied.iter().map(|r| r.0).fold(f32::INFINITY, f32::min);
         assert!(min_x < screen_w - 400.0, "expected second column spill, min_x={min_x}");
+    }
+
+    #[test]
+    fn existing_saved_positions_are_repaired_after_a_widget_grows() -> anyhow::Result<()> {
+        let mut cfg = MacDeskConfig::default();
+        cfg.widgets.items = vec![
+            WidgetItemConfig {
+                id: "countdown".into(),
+                kind: "countdown".into(),
+                size: "small".into(),
+                x: Some(1552),
+                y: Some(244),
+                ..Default::default()
+            },
+            WidgetItemConfig {
+                id: "quota".into(),
+                kind: "ai_quota".into(),
+                size: "large".into(),
+                x: Some(1552),
+                y: Some(370),
+                ..Default::default()
+            },
+        ];
+        let mut view = WidgetsView::new(1920, 1080, &cfg)?;
+        view.sync_slots(&mut cfg, 1.0);
+
+        let mut occupied = Vec::new();
+        for item in &cfg.widgets.items {
+            let (w, h) = widget_card_dims(&item.size);
+            let rect = (
+                item.x.unwrap() as f32 + CARD_PAD,
+                item.y.unwrap() as f32 + CARD_PAD,
+                w,
+                h,
+            );
+            assert!(
+                !occupied.iter().any(|&other| rects_overlap(rect, other, 2.0)),
+                "repaired widgets still overlap: {rect:?} vs {occupied:?}"
+            );
+            occupied.push(rect);
+        }
+        assert!(view.take_layout_changed());
+        for slot in &mut view.slots {
+            slot.win.hide_and_release();
+        }
+        Ok(())
     }
 
     #[test]

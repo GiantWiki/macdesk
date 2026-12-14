@@ -29,16 +29,45 @@ pub fn http_get_text_timeout(url: &str, bearer_token: Option<&str>, timeout_ms: 
     http_get_with_headers(url, &extra, timeout_ms)
 }
 
+/// Direct-connection variant for public media catalogs whose hosts may be blocked by a stale
+/// system proxy. Callers should use it only for explicitly trusted HTTPS endpoints.
+pub fn http_get_text_timeout_direct(
+    url: &str,
+    bearer_token: Option<&str>,
+    timeout_ms: i32,
+) -> Result<String> {
+    let extra = bearer_token
+        .map(|t| format!("Authorization: Bearer {}\r\n", sanitize_header_val(t)))
+        .unwrap_or_default();
+    http_get_with_headers_mode(url, &extra, timeout_ms, true)
+}
+
 fn sanitize_header_val(s: &str) -> String {
     s.chars().filter(|&c| c != '\r' && c != '\n' && c != '\0').collect()
 }
 
 pub fn http_get_with_headers(url: &str, extra_headers: &str, timeout_ms: i32) -> Result<String> {
+    http_get_with_headers_mode(url, extra_headers, timeout_ms, false)
+}
+
+fn http_get_with_headers_mode(
+    url: &str,
+    extra_headers: &str,
+    timeout_ms: i32,
+    direct: bool,
+) -> Result<String> {
     let mut body = Vec::new();
-    let status = http_stream_get(url, extra_headers, timeout_ms, 2 * 1024 * 1024, |chunk| {
-        body.extend_from_slice(chunk);
-        Ok(())
-    })?;
+    let status = http_stream_get_mode(
+        url,
+        extra_headers,
+        timeout_ms,
+        2 * 1024 * 1024,
+        direct,
+        |chunk| {
+            body.extend_from_slice(chunk);
+            Ok(())
+        },
+    )?;
     if !(200..300).contains(&status) {
         return Err(anyhow!("HTTP {status}"));
     }
@@ -52,6 +81,25 @@ pub fn http_download_to_file(
     extra_headers: &str,
     timeout_ms: i32,
 ) -> Result<u64> {
+    http_download_to_file_mode(url, dest, extra_headers, timeout_ms, false)
+}
+
+pub fn http_download_to_file_direct(
+    url: &str,
+    dest: &Path,
+    extra_headers: &str,
+    timeout_ms: i32,
+) -> Result<u64> {
+    http_download_to_file_mode(url, dest, extra_headers, timeout_ms, true)
+}
+
+fn http_download_to_file_mode(
+    url: &str,
+    dest: &Path,
+    extra_headers: &str,
+    timeout_ms: i32,
+    direct: bool,
+) -> Result<u64> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -59,11 +107,18 @@ pub fn http_download_to_file(
     let result = (|| {
         let mut file = File::create(&tmp)?;
         let mut total = 0u64;
-        let status = http_stream_get(url, extra_headers, timeout_ms, 256 * 1024 * 1024, |chunk| {
-            file.write_all(chunk)?;
-            total += chunk.len() as u64;
-            Ok(())
-        })?;
+        let status = http_stream_get_mode(
+            url,
+            extra_headers,
+            timeout_ms,
+            256 * 1024 * 1024,
+            direct,
+            |chunk| {
+                file.write_all(chunk)?;
+                total += chunk.len() as u64;
+                Ok(())
+            },
+        )?;
         if !(200..300).contains(&status) || total == 0 {
             return Err(anyhow!("下载失败 HTTP {status}（{total} 字节）"));
         }
@@ -83,11 +138,12 @@ fn is_loopback_host(host: &str) -> bool {
     h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1"
 }
 
-fn http_stream_get<F>(
+fn http_stream_get_mode<F>(
     url: &str,
     extra_headers: &str,
     timeout_ms: i32,
     max_bytes: usize,
+    direct: bool,
     mut on_chunk: F,
 ) -> Result<u32>
 where
@@ -113,7 +169,7 @@ where
         let path = String::from_utf16_lossy(&path_buf[..comps.dwUrlPathLength as usize]);
         let is_https = comps.nScheme
             == windows::Win32::Networking::WinHttp::WINHTTP_INTERNET_SCHEME(2);
-        let access_type = if is_loopback_host(&host) {
+        let access_type = if direct || is_loopback_host(&host) {
             WINHTTP_ACCESS_TYPE_NO_PROXY
         } else {
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY

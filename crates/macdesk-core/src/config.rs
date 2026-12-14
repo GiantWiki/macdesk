@@ -1020,6 +1020,7 @@ impl HotkeyBinding {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParsedHotkey {
+    pub win: bool,
     pub ctrl: bool,
     pub alt: bool,
     pub shift: bool,
@@ -1027,8 +1028,9 @@ pub struct ParsedHotkey {
 }
 
 /// Parses a human-readable hotkey combo string like `"Alt+Space"`, `"Ctrl+Shift+C"`, `"Alt+`"`,
-/// or `"F9"` into Win32 modifier flags + virtual key code.
+/// `"Win+Space"`, or `"F9"` into Win32 modifier flags + virtual key code.
 pub fn parse_hotkey_combo(combo: &str) -> Option<ParsedHotkey> {
+    let mut win = false;
     let mut ctrl = false;
     let mut alt = false;
     let mut shift = false;
@@ -1040,6 +1042,7 @@ pub fn parse_hotkey_combo(combo: &str) -> Option<ParsedHotkey> {
             continue;
         }
         match tok.to_ascii_lowercase().as_str() {
+            "win" | "windows" | "meta" | "super" | "command" | "cmd" => win = true,
             "ctrl" | "control" => ctrl = true,
             "alt" | "option" => alt = true,
             "shift" => shift = true,
@@ -1051,10 +1054,11 @@ pub fn parse_hotkey_combo(combo: &str) -> Option<ParsedHotkey> {
     }
     let vk = vk?;
     let is_fn = (0x70..=0x7B).contains(&vk);
-    if !ctrl && !alt && !shift && !is_fn {
+    if !win && !ctrl && !alt && !shift && !is_fn {
         return None;
     }
     Some(ParsedHotkey {
+        win,
         ctrl,
         alt,
         shift,
@@ -1066,6 +1070,17 @@ pub fn parse_hotkey_combo(combo: &str) -> Option<ParsedHotkey> {
 /// (e.g. `"Ctrl+Shift+C"`, `"Alt+Space"`, `"Alt+`"`). Returns `None` for bare modifier keys
 /// or unsafe bare typing keys.
 pub fn format_hotkey_combo(ctrl: bool, alt: bool, shift: bool, vk: u16) -> Option<String> {
+    format_hotkey_combo_with_win(false, ctrl, alt, shift, vk)
+}
+
+/// Formats Win32 modifier flags, including the Windows key, into a normalized combo string.
+pub fn format_hotkey_combo_with_win(
+    win: bool,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    vk: u16,
+) -> Option<String> {
     if matches!(
         vk,
         0x10 | 0x11 | 0x12 | 0xA0 | 0xA1 | 0xA2 | 0xA3 | 0xA4 | 0xA5 | 0x5B | 0x5C
@@ -1074,10 +1089,13 @@ pub fn format_hotkey_combo(ctrl: bool, alt: bool, shift: bool, vk: u16) -> Optio
     }
     let key_name = vk_to_key_name(vk)?;
     let is_fn = (0x70..=0x7B).contains(&vk);
-    if !ctrl && !alt && !shift && !is_fn {
+    if !win && !ctrl && !alt && !shift && !is_fn {
         return None;
     }
-    let mut parts: Vec<&str> = Vec::with_capacity(4);
+    let mut parts: Vec<&str> = Vec::with_capacity(5);
+    if win {
+        parts.push("Win");
+    }
     if ctrl {
         parts.push("Ctrl");
     }
@@ -1601,6 +1619,14 @@ mod tests {
             format_hotkey_combo(false, false, false, 0x78).as_deref(),
             Some("F9")
         );
+
+        let win = parse_hotkey_combo("Windows + Shift + Space").expect("Win+Shift+Space");
+        assert!(win.win && win.shift && !win.ctrl && !win.alt && win.vk == 0x20);
+        assert_eq!(
+            format_hotkey_combo_with_win(true, false, false, true, 0x20).as_deref(),
+            Some("Win+Shift+Space")
+        );
+        assert!(parse_hotkey_combo("Win").is_none());
     }
 
     #[test]
