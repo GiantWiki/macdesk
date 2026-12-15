@@ -46,6 +46,9 @@ pub enum AppAction {
 
     // Tray interaction
     TrayClick { item: TrayAppItem, right_click: bool },
+    /// Second click of a double-click on a tray icon (real WM_LBUTTONDBLCLK
+    /// forwarded to the app; apps like Steam treat single and double differently).
+    TrayDoubleClick { item: TrayAppItem },
     SetTrayViewMode(String),
     TogglePinTrayItem(String),
     ClearPinnedTrayItems,

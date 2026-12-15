@@ -179,7 +179,7 @@ pub enum WorkerCommand {
     SuppressOsd(bool),
     DismissNotif(i64),
     ClearAllNotifs(i64),
-    ClickTrayItem { item: TrayAppItem, right_click: bool, click_pos: (i32, i32) },
+    ClickTrayItem { item: TrayAppItem, right_click: bool, double_click: bool, click_pos: (i32, i32) },
     CheckUpdate { current_version: String },
     DownloadUpdate { asset: AssetIdentity, mirror: String },
     InstallUpdate(InstallRequest),
@@ -190,6 +190,27 @@ pub enum WorkerCommand {
     RefreshRelays,
     RefreshPeripherals,
     Shutdown,
+}
+
+/// True when a decoded tray icon snapshot carries essentially no color information
+/// (e.g. QQ's grayscale "generic" snapshot). Such snapshots look wrong in the menubar,
+/// so callers fall through to the executable's own colored icon instead.
+fn icon_looks_monochrome(bmp: &IconBitmap) -> bool {
+    let mut opaque = 0u32;
+    let mut colored = 0u32;
+    for px in bmp.pixels.chunks_exact(4) {
+        let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
+        if a < 24 {
+            continue;
+        }
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        opaque += 1;
+        if max - min > 32 {
+            colored += 1;
+        }
+    }
+    opaque > 0 && colored * 20 < opaque
 }
 
 /// Collapse slider bursts and repeated saves. Shutdown still drains the
@@ -453,7 +474,9 @@ impl BackgroundRuntime {
                                         }
                                         let before = seen.len();
                                         seen.retain(|k| {
-                                            (!k.starts_with("tray:") && !k.starts_with("win11-snap:"))
+                                            (!k.starts_with("tray:")
+                                                && !k.starts_with("win11-snap:")
+                                                && !k.starts_with("tray-hook:"))
                                                 || active_keys.contains(k)
                                         });
                                         if seen.len() < before {
@@ -465,17 +488,31 @@ impl BackgroundRuntime {
                                         let snap_bmp = key
                                             .strip_prefix("win11-snap:")
                                             .and_then(read_win11_notify_icon_snapshot)
-                                            .and_then(|bytes| decode_icon_snapshot_bgra(&bytes, 64));
+                                            .and_then(|bytes| decode_icon_snapshot_bgra(&bytes, 64))
+                                            .filter(|bmp| !icon_looks_monochrome(bmp));
+                                        // Hook-owned icons are live per-frame handles; never
+                                        // fall back to the exe/window icon for them, or a
+                                        // transient extract failure (or a monochrome frame) would
+                                        // permanently cache a stale default icon.
+                                        let is_hook_key = key.starts_with("tray-hook:");
                                         let bmp_opt = extract_tray_hicon_bgra(h_icon, 48)
                                             .or(snap_bmp)
                                             .or_else(|| {
-                                                if !exe_path.is_empty() {
+                                                if is_hook_key {
+                                                    None
+                                                } else if !exe_path.is_empty() {
                                                     extract_icon_bgra(&exe_path, 64)
                                                 } else {
                                                     None
                                                 }
                                             })
-                                            .or_else(|| extract_window_icon_bgra(hwnd, 64));
+                                            .or_else(|| {
+                                                if is_hook_key {
+                                                    None
+                                                } else {
+                                                    extract_window_icon_bgra(hwnd, 64)
+                                                }
+                                            });
                                         if let Some(bmp) = bmp_opt {
                                             let _ = ev_tx
                                                 .send(WorkerEvent::IconReady(key, Arc::new(bmp)));
@@ -1180,8 +1217,8 @@ impl BackgroundRuntime {
                                         notify();
                                     }
                                 }
-                                WorkerCommand::ClickTrayItem { item, right_click, click_pos } => {
-                                    if !macdesk_win32::traybridge::click_tray_item_at(&item, right_click, click_pos) {
+                                WorkerCommand::ClickTrayItem { item, right_click, double_click, click_pos } => {
+                                    if !macdesk_win32::traybridge::click_tray_item_ex_at(&item, right_click, double_click, click_pos) {
                                         log_c.warn("tray", format!("无法转发原生托盘操作: {}", item.title));
                                         let _ = ev_tx.send(WorkerEvent::TrayActionUnavailable(item.title));
                                         notify();

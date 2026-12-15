@@ -1,0 +1,20 @@
+[package]
+name = "macdesk-trayhook"
+version = "1.7.9"
+edition = "2021"
+authors = ["ibi6"]
+license = "MIT"
+repository = "https://github.com/ibi6/macdesk"
+description = "Optional explorer tray hook DLL for MacDesk (injects WH_CALLWNDPROC into the taskbar thread to learn real tray icon callback messages)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

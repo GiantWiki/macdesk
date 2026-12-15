@@ -374,6 +374,13 @@ impl MenuBarView {
                         actions.push(AppAction::ClosePopovers);
                     }
                 }
+                WindowEvent::DoubleClick { x, y } => {
+                    if let Some(hit) = self.hits.iter().find(|h| h.rect.contains(x, y)) {
+                        if let AppAction::TrayClick { item, right_click: false } = &hit.action {
+                            actions.push(AppAction::TrayDoubleClick { item: item.clone() });
+                        }
+                    }
+                }
                 WindowEvent::PointerDown {
                     x,
                     y,

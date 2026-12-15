@@ -614,6 +614,7 @@ impl SettingsView {
 
     fn apply_toggle(cfg: &mut MacDeskConfig, key: &str, actions: &mut Vec<AppAction>) {
         match key {
+            "tray.hookEnabled" => cfg.tray.hook_enabled = !cfg.tray.hook_enabled,
             "compatibility.enabled" => cfg.compatibility.enabled = !cfg.compatibility.enabled,
             "compatibility.autoGlodon" => cfg.compatibility.auto_glodon = !cfg.compatibility.auto_glodon,
             "launchAtLogin" => {
@@ -2063,6 +2064,20 @@ impl SettingsView {
                         );
                         fb.hits.push((clr_btn, SettingHit::Action(AppAction::ClearPinnedTrayItems)));
                     }
+                    fb.row_y = pin_card.bottom() + 12.0;
+                    let hook_note = if !cfg.tray.hook_enabled {
+                        "已关闭：托盘点击走系统托盘自动化".to_string()
+                    } else if macdesk_win32::trayhook::dll_loaded() {
+                        "已启用：使用 Explorer 回调捕获后台托盘".to_string()
+                    } else {
+                        "未找到 macdesk_trayhook.dll，开关暂不生效".to_string()
+                    };
+                    fb.add_toggle(
+                        "后台托盘增强 (Hook)",
+                        &hook_note,
+                        cfg.tray.hook_enabled,
+                        "tray.hookEnabled",
+                    );
                 }
                 4 => {
                     fb.add_toggle("启用灵动岛 (Dynamic Island)", "顶部弹簧形变胶囊：媒体、专注钟、暂存架、隐私与快捷面板", cfg.island.enabled, "island.enabled");
