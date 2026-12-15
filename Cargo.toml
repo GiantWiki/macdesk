@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["crates/macdesk-trayhook"]
 members = [
     "crates/macdesk-core",
     "crates/macdesk-win32",

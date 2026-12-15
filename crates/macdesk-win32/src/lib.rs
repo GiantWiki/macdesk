@@ -16,6 +16,7 @@ pub mod osd_suppress;
 pub mod peripherals;
 pub mod proxy;
 pub mod traybridge;
+pub mod trayhook;
 pub mod updater;
 pub mod util;
 pub mod wallpapers;

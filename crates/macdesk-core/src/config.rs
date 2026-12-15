@@ -427,6 +427,9 @@ pub struct TrayConfig {
     pub view_mode: String, // list | grid
     /// Durable tray pin keys (e.g. `exe:wechat`, `exe:clash-verge`) pinned onto the top MenuBar right wing.
     pub pinned_apps: Vec<String>,
+    /// Enable the optional Explorer tray hook (`macdesk_trayhook.dll`) that captures real
+    /// tray callback messages so background tray clicks work without UI Automation.
+    pub hook_enabled: bool,
 }
 
 impl Default for TrayConfig {
@@ -434,6 +437,7 @@ impl Default for TrayConfig {
         Self {
             view_mode: "list".into(),
             pinned_apps: Vec::new(),
+            hook_enabled: true,
         }
     }
 }
@@ -1708,5 +1712,21 @@ mod tests {
         assert!(!store.data.tray.toggle_pin("exe:wechat".into()));
         assert!(!store.data.tray.is_pinned("exe:wechat"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tray_hook_enabled_defaults_on_and_disables_cleanly() {
+        assert!(TrayConfig::default().hook_enabled);
+        // Old configs predating the field still parse and keep the hook on.
+        let legacy: TrayConfig =
+            serde_json::from_str(r#"{"viewMode":"grid","pinnedApps":[]}"#).unwrap();
+        assert!(legacy.hook_enabled);
+        assert_eq!(legacy.view_mode, "grid");
+        // Explicit opt-out round-trips.
+        let off: TrayConfig =
+            serde_json::from_str(r#"{"viewMode":"list","pinnedApps":[],"hookEnabled":false}"#)
+                .unwrap();
+        assert!(!off.hook_enabled);
+        assert_eq!(serde_json::to_string(&off).unwrap().contains("\"hookEnabled\":false"), true);
     }
 }

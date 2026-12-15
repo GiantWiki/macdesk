@@ -814,6 +814,20 @@ impl PopoverHost {
                         }
                     }
                 }
+                WindowEvent::DoubleClick { x, y } => {
+                    let dbl = self
+                        .hits
+                        .iter()
+                        .find(|h| h.rect.contains(x, y))
+                        .and_then(|hit| match &hit.action {
+                            AppAction::TrayClick { item, right_click: false } => Some(item.clone()),
+                            _ => None,
+                        });
+                    if let Some(item) = dbl {
+                        self.close();
+                        actions.push(AppAction::TrayDoubleClick { item });
+                    }
+                }
                 _ => {}
             }
         }

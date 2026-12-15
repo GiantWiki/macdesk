@@ -538,6 +538,8 @@ fn run() -> anyhow::Result<()> {
         suppress_win10_native_osd(true);
     }
     configure_hotkeys(cfg_store.data.osd.replace_native, &cfg_store.data.keys);
+    // Apply the tray hook preference before the worker starts polling tray items.
+    macdesk_win32::trayhook::set_enabled(cfg_store.data.tray.hook_enabled);
 
     // 7. Start zero-polling OS-event-driven background runtime + dedicated WH_KEYBOARD_LL thread
     let bg = BackgroundRuntime::start(
@@ -734,6 +736,9 @@ fn run() -> anyhow::Result<()> {
     let mut bri_override_until: Option<Instant> = None;
     let mut last_os_env_refresh: Option<Instant> = None;
     let mut last_pinned_tray_sync = Instant::now();
+    let mut last_trayhook_poll: Option<Instant> = None;
+    let mut last_trayhook_sig: u64 = 0;
+    let mut last_left_tray_click: Option<(String, Instant)> = None;
     let mut devices_refresh_due: Option<Instant> = None;
     let mut devices_refresh_followup: Option<Instant> = None;
     let mut last_wake_peripheral_refresh: Option<Instant> = None;
@@ -1442,7 +1447,9 @@ fn run() -> anyhow::Result<()> {
                         bg.send(WorkerCommand::InvalidateIcons(evicted));
                     }
                     // Only dirty the exact view(s) that actually render this icon category!
-                    let is_tray = path.starts_with("tray:") || path.starts_with("win11-snap:");
+                    let is_tray = path.starts_with("tray:")
+                        || path.starts_with("win11-snap:")
+                        || path.starts_with("tray-hook:");
                     let is_wall = path.starts_with("wall:");
                     let is_win11 = path.starts_with("win11:");
                     if !is_tray && !is_wall {
@@ -2140,7 +2147,36 @@ fn run() -> anyhow::Result<()> {
                         popovers.close();
                     }
                     let click_pos = get_cursor_pos();
-                    bg.send(WorkerCommand::ClickTrayItem { item, right_click, click_pos });
+                    let double_click = {
+                        if right_click {
+                            last_left_tray_click = None;
+                            false
+                        } else {
+                            let now = Instant::now();
+                            let is_double = last_left_tray_click.as_ref().is_some_and(|(id, at)| {
+                                *id == item.id
+                                    && now.duration_since(*at) <= Duration::from_millis(500)
+                            });
+                            last_left_tray_click = if is_double {
+                                None
+                            } else {
+                                Some((item.id.clone(), now))
+                            };
+                            is_double
+                        }
+                    };
+                    bg.send(WorkerCommand::ClickTrayItem { item, right_click, double_click, click_pos });
+                }
+                AppAction::TrayDoubleClick { item } => {
+                    popovers.close();
+                    last_left_tray_click = None;
+                    let click_pos = get_cursor_pos();
+                    bg.send(WorkerCommand::ClickTrayItem {
+                        item,
+                        right_click: false,
+                        double_click: true,
+                        click_pos,
+                    });
                 }
                 AppAction::SetTrayViewMode(mode) => {
                     cfg_store.data.tray.view_mode = mode;
@@ -3878,6 +3914,7 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::SaveConfig => {
                     logger.debug("config", "保存配置并同步后台工作线程");
+                    macdesk_win32::trayhook::set_enabled(cfg_store.data.tray.hook_enabled);
                     queue_save_cfg(&bg, &cfg_store);
                     snap.ai_quota = merge_ai_quota_providers(&cfg_store.data.ai_quota,
                         latest_local_ai_providers.clone(), latest_relay_providers.clone());
@@ -4634,6 +4671,25 @@ fn run() -> anyhow::Result<()> {
         {
             last_pinned_tray_sync = now;
             bg.send(WorkerCommand::LoadTray);
+        }
+        // Live tray icon refresh (e.g. QQ's unread-message flashing frame). The hook
+        // table changes whenever an app sends NIM_MODIFY with a new HICON; poll a
+        // cheap signature only while the tray is actually being shown, and reload
+        // when it changes instead of waiting for the 12s pinned sync.
+        let tray_visible = !cfg_store.data.tray.pinned_apps.is_empty()
+            || matches!(popovers.active, ActivePopover::Tray { .. });
+        if tray_visible && !is_test_run && !snap.shell_suspended() && !stage_wall.open && !session_locked {
+            let due = last_trayhook_poll.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(250));
+            if due {
+                last_trayhook_poll = Some(now);
+                let sig = macdesk_win32::trayhook::signature();
+                if sig != 0 {
+                    if last_trayhook_sig != 0 && sig != last_trayhook_sig {
+                        bg.send(WorkerCommand::LoadTray);
+                    }
+                    last_trayhook_sig = sig;
+                }
+            }
         }
         if devices_refresh_due.is_some_and(|t| now >= t) {
             devices_refresh_due = None;

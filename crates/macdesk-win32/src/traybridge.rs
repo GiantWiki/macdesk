@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
     IsWindowVisible, LoadIconW, PostMessageW, SendMessageTimeoutW, SetForegroundWindow,
     GWL_EXSTYLE, GWL_STYLE, GW_OWNER, IDI_APPLICATION, SMTO_ABORTIFHUNG,
-    WM_CONTEXTMENU, WM_LBUTTONDOWN,
+    WM_CONTEXTMENU, WM_LBUTTONDOWN, WM_LBUTTONDBLCLK,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_CAPTION, WS_CHILD,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MINIMIZEBOX, WS_SYSMENU,
 };
@@ -403,6 +403,9 @@ pub fn list_tray_items() -> Vec<TrayAppItem> {
             }
         }
     }
+
+    // Optional explorer hook: enrich registry-discovered icons with real callback messages.
+    crate::trayhook::apply_to_items(&mut items);
 
     // Third-party apps FIRST, useful Windows hardware items (Bluetooth / USB Eject) at the end
     items.sort_by_key(|it| it.is_system);
@@ -941,7 +944,7 @@ fn discover_win11_tray_items(self_pid: u32) -> Vec<TrayAppItem> {
     items
 }
 
-fn query_pid_exe(pid: u32) -> String {
+pub(crate) fn query_pid_exe(pid: u32) -> String {
     unsafe {
         let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return String::new();
@@ -1367,7 +1370,7 @@ fn try_wake_chat_app(
         })
         .is_some_and(|item| {
             // An in-flight UI Automation request can still deliver its click after a timeout.
-            send_tray_click(item, false, crate::windows::get_cursor_pos()).unwrap_or(true)
+            send_tray_click(item, false, false, crate::windows::get_cursor_pos()).unwrap_or(true)
         })
 }
 
@@ -1453,7 +1456,13 @@ fn is_pid_foreground(pid: u32) -> bool {
     }
 }
 
-fn tray_click_events(version: u32, right_click: bool) -> &'static [u32] {
+fn tray_click_events(version: u32, right_click: bool, double_click: bool) -> &'static [u32] {
+    if double_click && !right_click {
+        return match version == 4 {
+            true => &[WM_LBUTTONDBLCLK],
+            false => &[WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP],
+        };
+    }
     match (version == 4, right_click) {
         (true, true) => &[WM_CONTEXTMENU],
         (false, true) => &[WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP],
@@ -1504,10 +1513,38 @@ pub fn click_tray_item(item: &TrayAppItem, right_click: bool) -> bool {
 }
 
 pub fn click_tray_item_at(item: &TrayAppItem, right_click: bool, pos: (i32, i32)) -> bool {
-    send_tray_click(item, right_click, pos).unwrap_or(false)
+    click_tray_item_ex_at(item, right_click, false, pos)
 }
 
-fn send_tray_click(item: &TrayAppItem, right_click: bool, (x, y): (i32, i32)) -> Option<bool> {
+/// Same as `click_tray_item_at`, with an optional double-click gesture: Windows
+/// sends `WM_LBUTTONDBLCLK` (not a second `WM_LBUTTONDOWN`) on the second click,
+/// and some apps (Steam) give single click and double click different meanings.
+pub fn click_tray_item_ex_at(
+    item: &TrayAppItem,
+    right_click: bool,
+    double_click: bool,
+    pos: (i32, i32),
+) -> bool {
+    send_tray_click(item, right_click, double_click, pos).unwrap_or(false)
+}
+
+fn send_tray_click(
+    item: &TrayAppItem,
+    right_click: bool,
+    double_click: bool,
+    (x, y): (i32, i32),
+) -> Option<bool> {
+    let mut patched;
+    // Always re-resolve against the live hook table before clicking: a legacy-toolbar
+    // item can carry a stale callback_msg/hwnd after the app restarts or the taskbar
+    // was rebuilt, and the hook table has the authoritative values.
+    let item = if !item.is_system {
+        patched = item.clone();
+        crate::trayhook::enrich_item(&mut patched);
+        &patched
+    } else {
+        item
+    };
     unsafe {
         let hwnd = hwnd_from_isize(item.hwnd);
         if item.callback_msg == 0
@@ -1532,7 +1569,7 @@ fn send_tray_click(item: &TrayAppItem, right_click: bool, (x, y): (i32, i32)) ->
         let wp_v4 = WPARAM(make_word_pair(x, y));
         let is_v4 = item.u_version == 4;
 
-        for &ev in tray_click_events(item.u_version, right_click) {
+        for &ev in tray_click_events(item.u_version, right_click, double_click) {
             let sent = if is_v4 {
                 let lp = LPARAM(make_word_pair(ev as i32, item.uid as i32) as isize);
                 PostMessageW(Some(hwnd), item.callback_msg, wp_v4, lp)
@@ -1865,6 +1902,100 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn double_click_events_are_distinct_from_single_click() {
+        let v3_single = tray_click_events(0, false, false);
+        let v3_double = tray_click_events(0, false, true);
+        assert!(!v3_single.contains(&WM_LBUTTONDBLCLK));
+        assert!(v3_double.contains(&WM_LBUTTONDBLCLK));
+        assert_eq!(v3_double[v3_double.len() - 1], WM_LBUTTONUP);
+        let v4_double = tray_click_events(4, false, true);
+        assert_eq!(v4_double, &[WM_LBUTTONDBLCLK]);
+        // Right click is never turned into a double click.
+        assert_eq!(
+            tray_click_events(0, true, true),
+            tray_click_events(0, true, false)
+        );
+        assert_eq!(
+            tray_click_events(4, true, true),
+            tray_click_events(4, true, false)
+        );
+    }
+
+    #[test]
+    fn double_click_sends_the_double_click_message() {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, PeekMessageW, RegisterClassW,
+            UnregisterClassW, MSG, PM_REMOVE, WM_APP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        };
+        unsafe extern "system" fn fixture_proc(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+        ) -> windows::Win32::Foundation::LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        unsafe {
+            let class_name = to_wide("MacDeskTrayDoubleClickFixture");
+            let module = GetModuleHandleW(None).unwrap();
+            let atom = RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(fixture_proc),
+                hInstance: module.into(),
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            });
+            assert_ne!(atom, 0);
+            let hwnd = CreateWindowExW(
+                Default::default(),
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(class_name.as_ptr()),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create native callback window");
+            struct WindowGuard(HWND);
+            impl Drop for WindowGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = DestroyWindow(self.0);
+                    }
+                }
+            }
+            let _guard = WindowGuard(hwnd);
+            let callback = WM_APP + 72;
+            for version in [0, 4] {
+                let item = TrayAppItem {
+                    hwnd: hwnd_to_isize(hwnd),
+                    uid: 42,
+                    callback_msg: callback,
+                    u_version: version,
+                    pid: GetCurrentProcessId(),
+                    ..Default::default()
+                };
+                assert!(click_tray_item_ex_at(&item, false, true, (10, 20)));
+                let mut msg = MSG::default();
+                let mut events = Vec::new();
+                while PeekMessageW(&mut msg, Some(hwnd), callback, callback, PM_REMOVE).as_bool() {
+                    events.push(msg.lParam.0 as u32 & 0xffff);
+                }
+                assert!(
+                    events.contains(&WM_LBUTTONDBLCLK),
+                    "version {version}: double click must send WM_LBUTTONDBLCLK"
+                );
+            }
+            let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), Some(module.into()));
         }
     }
 

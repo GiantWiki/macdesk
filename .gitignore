@@ -1,6 +1,7 @@
 # Rust build artifacts
 /target/
 **/target/
+crates/macdesk-trayhook/Cargo.lock
 
 # Release packaging & temporary outputs
 /dist/
@@ -25,3 +26,6 @@ Thumbs.db
 desktop.ini
 .vscode/
 .idea/
+
+# Local agent scratch notes
+/.dsh-switchman/
