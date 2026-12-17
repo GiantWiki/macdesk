@@ -4,7 +4,7 @@ use chrono::{Datelike, Local, NaiveDate};
 use macdesk_core::config::MacDeskConfig;
 use macdesk_core::dock_metrics::ScreenRect;
 use macdesk_core::lunar::solar_to_lunar;
-use macdesk_core::state::{AppSnapshot, DockAppEntry, DockEntryKind};
+use macdesk_core::state::{AppSnapshot, DockAppEntry, DockEntryKind, WindowInfo};
 use macdesk_gfx::canvas::{GlassCanvas, RectF};
 use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
 use macdesk_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
@@ -17,6 +17,23 @@ use macdesk_win32::dwm_thumb::DwmThumbManager;
 use macdesk_win32::windows::{focus_window, get_current_username};
 use std::path::Path;
 use std::time::{Duration, Instant};
+
+/// Chromium-based browsers keep a last composited surface that DWM can thumbnail even after
+/// the window is minimized, so a minimized Chrome/Edge window with no captured frame can still
+/// show its real content instead of a titlebar-only PrintWindow stub.
+fn supports_minimized_dwm_thumbnail(window: &WindowInfo) -> bool {
+    let exe = window.exe_path.trim().to_ascii_lowercase();
+    [
+        "chrome.exe",
+        "msedge.exe",
+        "brave.exe",
+        "opera.exe",
+        "vivaldi.exe",
+        "chromium.exe",
+    ]
+    .iter()
+    .any(|name| exe.ends_with(name))
+}
 
 #[derive(Debug, Clone)]
 pub enum ActivePopover {
@@ -3849,8 +3866,41 @@ impl PopoverHost {
                             macdesk_core::compatibility::native_compatibility_app(&cfg.compatibility, &window.exe_path)
                         });
                         if native_only || source.is_some_and(|window| window.minimized) {
-                            c.draw_text(if native_only { "原生窗口 · 点击打开" } else { "窗口已最小化 · 点击恢复" },
-                                thumb_inner, 11.0, TextWeight::Medium, theme.text_muted, TextAlign::Center);
+                            if !native_only && cfg.dock.minimized_preview {
+                                // Prefer the last visible frame captured by the worker. If it
+                                // was never captured (e.g. Chrome windows already minimized at
+                                // startup), Chromium can still supply DWM's last composited
+                                // surface; the placeholder stays underneath as a fallback.
+                                if let Some(bmp) = gpu.get_window_preview(*hwnd) {
+                                    let sz = unsafe { bmp.GetSize() };
+                                    if sz.width > 0.0 && sz.height > 0.0 {
+                                        let aspect = sz.width / sz.height;
+                                        let mut tw = thumb_inner.w;
+                                        let mut th = tw / aspect;
+                                        if th > thumb_inner.h {
+                                            th = thumb_inner.h;
+                                            tw = th * aspect;
+                                        }
+                                        let dst = RectF::new(
+                                            thumb_inner.cx() - tw * 0.5,
+                                            thumb_inner.cy() - th * 0.5,
+                                            tw,
+                                            th,
+                                        );
+                                        c.draw_bitmap_rounded(&bmp, dst, 6.0, 1.0);
+                                        c.stroke_rounded_rect(dst, 6.0, theme.glass_border.with_alpha(0.55), 1.0);
+                                    }
+                                } else {
+                                    c.draw_text("正在准备最小化前预览…",
+                                        thumb_inner, 11.0, TextWeight::Medium, theme.text_muted, TextAlign::Center);
+                                    if source.is_some_and(supports_minimized_dwm_thumbnail) {
+                                        thumb_slots.push((*hwnd, thumb_rect));
+                                    }
+                                }
+                            } else {
+                                c.draw_text(if native_only { "原生窗口 · 点击打开" } else { "窗口已最小化 · 点击恢复" },
+                                    thumb_inner, 11.0, TextWeight::Medium, theme.text_muted, TextAlign::Center);
+                            }
                         } else {
                             thumb_slots.push((*hwnd, thumb_rect));
                         }
@@ -4164,6 +4214,21 @@ fn compute_popover_anchor_px(screen_w: i32, scale: f32, anchor_log_x: f32, log_w
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chromium_browser_windows_can_use_minimized_dwm_thumbnail_fallback() {
+        let mut window = WindowInfo::default();
+        for exe in [
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Apps\Brave\brave.exe",
+        ] {
+            window.exe_path = exe.into();
+            assert!(supports_minimized_dwm_thumbnail(&window), "{exe}");
+        }
+        window.exe_path = r"C:\Windows\System32\notepad.exe".into();
+        assert!(!supports_minimized_dwm_thumbnail(&window));
+    }
 
     #[test]
     fn widget_menu_fits_work_areas_and_preserves_desktop_coordinates() {

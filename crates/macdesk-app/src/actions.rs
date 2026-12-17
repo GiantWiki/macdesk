@@ -46,6 +46,12 @@ pub enum AppAction {
 
     // Tray interaction
     TrayClick { item: TrayAppItem, right_click: bool },
+    /// Pointer entered / left a tray icon drawn by MacDesk (hover forwarding to the
+    /// owning application, e.g. rich popups such as QQ's).
+    TrayHover { item: TrayAppItem, entered: bool },
+    /// Legacy tray callbacks receive repeated mouse-move messages while the pointer
+    /// remains over the icon, matching the Windows shell's continuous hover stream.
+    TrayHoverPulse { item: TrayAppItem },
     /// Second click of a double-click on a tray icon (real WM_LBUTTONDBLCLK
     /// forwarded to the app; apps like Steam treat single and double differently).
     TrayDoubleClick { item: TrayAppItem },

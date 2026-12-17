@@ -11,9 +11,13 @@ use macdesk_gfx::canvas::{GlassCanvas, RectF};
 use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
 use macdesk_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
 use macdesk_gfx::theme::{Color, Theme};
-use macdesk_win32::windows::{is_any_mouse_button_down, is_live_app_window, is_window_foreground};
+use macdesk_win32::icons::resolve_shortcut;
+use macdesk_win32::windows::{
+    is_any_mouse_button_down, is_live_app_window, is_process_foreground, is_window_foreground,
+    is_window_minimized,
+};
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 struct DragPinState {
     uid: String,
@@ -82,6 +86,9 @@ pub struct DockView {
     drag_pin: Option<DragPinState>,
     running_order: Vec<String>,
     last_active_by_exe: HashMap<String, isize>,
+    /// Window HWNDs whose asynchronous restore was requested by a Dock click. A quick second
+    /// click must still minimise even if the focus worker has not flipped IsIconic yet.
+    pending_restore: HashMap<isize, Instant>,
     entries_sig: Option<u64>,
     icon_geometry: Vec<(f32, f32)>,
     eff_dock_scratch: macdesk_core::config::DockConfig,
@@ -164,6 +171,7 @@ impl DockView {
             drag_pin: None,
             running_order: Vec::new(),
             last_active_by_exe: HashMap::new(),
+            pending_restore: HashMap::new(),
             entries_sig: None,
             icon_geometry: Vec::new(),
             eff_dock_scratch: macdesk_core::config::DockConfig::default(),
@@ -657,15 +665,37 @@ impl DockView {
                     // Foreground on ANOTHER display with "打开窗口跟随程序坞" enabled -> carry it over
                     // instead of hiding it on the far screen (user report: click on secondary Dock did nothing).
                     let here = macdesk_win32::windows::window_is_on_monitor(w.hwnd, self.monitor_rect());
-                    let minimise = dock_click_minimises(
-                        is_window_foreground(w.hwnd),
-                        w.minimized,
+                    // Use live state rather than the scan snapshot: after click one restores the
+                    // window, the snapshot can still say `minimized = true` for a debounce tick,
+                    // which would make click two raise it again instead of minimizing it.
+                    // Some apps own foreground through a different window of the same process
+                    // (e.g. Kikoeru's always-on-top subtitle overlay), so also accept the app's
+                    // process owning the foreground window.
+                    let live_minimized = is_window_minimized(w.hwnd);
+                    let app_foreground =
+                        is_window_foreground(w.hwnd) || is_process_foreground(w.pid);
+                    let now = Instant::now();
+                    self.pending_restore.retain(|_, requested_at| {
+                        now.saturating_duration_since(*requested_at)
+                            <= DOCK_RESTORE_PENDING_WINDOW
+                    });
+                    let restore_pending = self.pending_restore.contains_key(&w.hwnd);
+                    let minimise = dock_click_minimises_with_pending(
+                        app_foreground,
+                        live_minimized,
                         here,
                         prefer_source_monitor,
+                        restore_pending,
                     );
                     if minimise {
+                        self.pending_restore.remove(&w.hwnd);
                         actions.push(AppAction::MinimizeWindow(w.hwnd));
                     } else {
+                        if live_minimized {
+                            // Mark only a real restore request. A double-click on a merely
+                            // background window should still leave the app in front.
+                            self.pending_restore.insert(w.hwnd, now);
+                        }
                         actions.push(AppAction::ClosePopovers);
                         actions.push(AppAction::FocusWindow(w.hwnd));
                     }
@@ -1112,12 +1142,33 @@ impl DockView {
 
         let mut matched_exes = std::collections::HashSet::new();
         for pin in &cfg.pins {
-            let low = pin.path.to_ascii_lowercase();
-            matched_exes.insert(low.clone());
+            let low = pin.path.trim().to_ascii_lowercase();
+            // A shortcut pin launches its resolved target .exe, so its running window reports
+            // the target path rather than the .lnk path. Match both; otherwise Firefox / QQ /
+            // Steam-style pins never show a running indicator and their windows appear a
+            // second time (with a separate icon) in the running section.
+            let target = if low.ends_with(".lnk") {
+                resolve_shortcut(&pin.path)
+                    .map(|res| res.target_path.trim().to_ascii_lowercase())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if !low.is_empty() {
+                matched_exes.insert(low.clone());
+            }
+            if !target.is_empty() && target != low {
+                matched_exes.insert(target.clone());
+            }
             let wins: Vec<_> = snap
                 .windows
                 .iter()
-                .filter(|w| !low.is_empty() && w.exe_path.eq_ignore_ascii_case(&low))
+                .filter(|w| {
+                    !low.is_empty()
+                        && (w.exe_path.eq_ignore_ascii_case(&low)
+                            || (!target.is_empty() && w.exe_path.eq_ignore_ascii_case(&target)))
+                })
                 .cloned()
                 .collect();
             entries.push(DockAppEntry {
@@ -1141,10 +1192,13 @@ impl DockView {
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty())
                 .collect();
-            let mut by_exe: HashMap<String, (String, String, Vec<_>)> = HashMap::new();
+            // key -> (display name, exe path, icon key, windows)
+            let mut by_exe: HashMap<String, (String, String, String, Vec<_>)> = HashMap::new();
             for w in &snap.windows {
-                let low = w.exe_path.to_ascii_lowercase();
-                if low.is_empty() || low.ends_with("explorer.exe") || matched_exes.contains(&low) {
+                let low = w.exe_path.trim().to_ascii_lowercase();
+                if !low.is_empty()
+                    && (low.ends_with("explorer.exe") || matched_exes.contains(&low))
+                {
                     continue;
                 }
                 let stem = std::path::Path::new(&low)
@@ -1152,20 +1206,35 @@ impl DockView {
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_string();
-                if hidden_set.contains(&low) || (!stem.is_empty() && hidden_set.contains(&stem)) {
+                let app_key = w.app_name.trim().to_ascii_lowercase();
+                if (!low.is_empty() && hidden_set.contains(&low))
+                    || (!stem.is_empty() && hidden_set.contains(&stem))
+                    || (low.is_empty() && !app_key.is_empty() && hidden_set.contains(&app_key))
+                {
                     continue;
                 }
                 // Separate UWP / MSIX apps hosted inside ApplicationFrameHost.exe by app name
                 // so Settings, Calculator, Photos, Store each get their own Dock slot & icon!
-                let group_key = if low.ends_with("applicationframehost.exe") {
-                    format!("uwp:{}", w.app_name.to_ascii_lowercase())
+                // Windows without a readable exe path (e.g. elevated clients) are grouped by
+                // PID instead of being dropped; their live window icon is used as the key.
+                let (group_key, icon_key) = if low.is_empty() {
+                    (format!("pid:{}", w.pid), format!("hwnd:{}", w.hwnd))
+                } else if low.ends_with("applicationframehost.exe") {
+                    (format!("uwp:{app_key}"), format!("hwnd:{}", w.hwnd))
                 } else {
-                    low
+                    (low.clone(), w.exe_path.clone())
+                };
+                let display_name = if !w.app_name.trim().is_empty() {
+                    w.app_name.clone()
+                } else if !w.title.trim().is_empty() {
+                    w.title.clone()
+                } else {
+                    "应用".into()
                 };
                 by_exe
                     .entry(group_key)
-                    .or_insert_with(|| (w.app_name.clone(), w.exe_path.clone(), Vec::new()))
-                    .2
+                    .or_insert_with(|| (display_name, w.exe_path.clone(), icon_key, Vec::new()))
+                    .3
                     .push(w.clone());
             }
             // Keep running unpinned apps in a STABLE first-seen order so clicking one NEVER
@@ -1184,14 +1253,7 @@ impl DockView {
             self.running_order.extend(newly_seen);
 
             for key in &self.running_order {
-                if let Some((name, exe_path, wins)) = by_exe.remove(key) {
-                    let icon_key = if key.starts_with("uwp:") {
-                        wins.first()
-                            .map(|w| format!("hwnd:{}", w.hwnd))
-                            .unwrap_or_else(|| exe_path.clone())
-                    } else {
-                        exe_path.clone()
-                    };
+                if let Some((name, exe_path, icon_key, wins)) = by_exe.remove(key) {
                     entries.push(DockAppEntry {
                         uid: format!("run:{key}"),
                         name,
@@ -1624,8 +1686,6 @@ impl DockView {
                         if use_win_icons {
                             if let Some(bmp) = gpu.get_cached_bitmap("win11:explorer") {
                                 c.draw_bitmap(&bmp, r.inset(1.0, 1.0), 1.0);
-                            } else if let Some(sp) = c.get_or_bake_sprite("sys:finder", 128.0, 128.0, |bc| bc.draw_finder_icon(sprite_box)) {
-                                c.draw_bitmap(&sp, r, 1.0);
                             } else {
                                 c.draw_finder_icon(r);
                             }
@@ -1637,11 +1697,10 @@ impl DockView {
                     }
                     DockEntryKind::Launchpad => {
                         if use_win_icons {
-                            if let Some(sp) = c.get_or_bake_sprite("sys:win11_start", 128.0, 128.0, |bc| bc.draw_win11_start_icon(sprite_box)) {
-                                c.draw_bitmap(&sp, r, 1.0);
-                            } else {
-                                c.draw_win11_start_icon(r);
-                            }
+                            // Four small vector tiles are cheaper than an offscreen bake, and
+                            // drawing them straight into the Dock frame avoids any shared
+                            // bake-target/cache invalidation that could leave the icon blank.
+                            c.draw_win11_start_icon(r);
                         } else if let Some(sp) = c.get_or_bake_sprite("sys:launchpad", 128.0, 128.0, |bc| bc.draw_launchpad_icon(sprite_box)) {
                             c.draw_bitmap(&sp, r, 1.0);
                         } else {
@@ -1833,6 +1892,21 @@ pub fn dock_click_minimises(
     prefer_source_monitor: bool,
 ) -> bool {
     !minimized && foreground && (!prefer_source_monitor || on_this_monitor)
+}
+
+/// How long a just-requested restore is considered "in flight". Windows' foreground handoff is
+/// asynchronous; within this window the second Dock click means minimise, not restore again.
+const DOCK_RESTORE_PENDING_WINDOW: Duration = Duration::from_millis(1200);
+
+fn dock_click_minimises_with_pending(
+    foreground: bool,
+    minimized: bool,
+    on_this_monitor: bool,
+    prefer_source_monitor: bool,
+    restore_pending: bool,
+) -> bool {
+    restore_pending
+        || dock_click_minimises(foreground, minimized, on_this_monitor, prefer_source_monitor)
 }
 
 fn compute_dock_fit(
@@ -2059,5 +2133,97 @@ mod tests {
         // Minimised or background windows are always brought forward.
         assert!(!dock_click_minimises(true, true, true, true));
         assert!(!dock_click_minimises(false, false, true, true));
+    }
+
+    #[test]
+    fn pending_restore_makes_the_rapid_second_dock_click_minimise() {
+        // First click restored a minimised window asynchronously; the live IsIconic flag and
+        // foreground window may still lag on the second click.
+        assert!(dock_click_minimises_with_pending(false, true, true, true, true));
+        // Once the pending intent expires, normal live-state rules apply again.
+        assert!(!dock_click_minimises_with_pending(false, true, true, true, false));
+        // A non-minimised background app was never marked pending, so double-click only focuses.
+        assert!(!dock_click_minimises_with_pending(false, false, true, true, false));
+        // Already foreground and restored: ordinary toggle still minimises.
+        assert!(dock_click_minimises_with_pending(true, false, true, true, false));
+        assert!(DOCK_RESTORE_PENDING_WINDOW >= Duration::from_millis(800));
+    }
+
+    #[test]
+    fn running_entries_group_windows_without_exe_path_by_pid_and_hide_by_app_name() -> anyhow::Result<()> {
+        let mut cfg = MacDeskConfig::default();
+        cfg.pins.clear();
+        let mut dock = DockView::new(1280, 720, &cfg)?;
+        let mut snap = AppSnapshot::default();
+        snap.windows = vec![
+            // Elevated / protected client whose process path could not be queried.
+            WindowInfo {
+                hwnd: 9001,
+                pid: 4321,
+                app_name: "UU加速器".into(),
+                title: "UU加速器".into(),
+                ..Default::default()
+            },
+            WindowInfo {
+                hwnd: 9002,
+                pid: 4321,
+                app_name: "UU加速器".into(),
+                title: "UU加速器 2".into(),
+                ..Default::default()
+            },
+        ];
+        let entries = dock.build_entries(&cfg, &cfg.dock, &snap);
+        let running: Vec<_> = entries.iter().filter(|e| !e.pinned && e.uid.starts_with("run:")).collect();
+        assert_eq!(running.len(), 1, "windows without an exe path must still surface as one running entry");
+        assert_eq!(running[0].uid, "run:pid:4321");
+        assert_eq!(running[0].icon_key, "hwnd:9001");
+        assert_eq!(running[0].windows.len(), 2);
+
+        // Hiding by the displayed app name must work even when exe_path is empty.
+        cfg.dock.hidden_apps = vec!["uu加速器".into()];
+        let entries = dock.build_entries(&cfg, &cfg.dock, &snap);
+        assert!(entries.iter().all(|e| !e.uid.starts_with("run:")));
+        Ok(())
+    }
+
+    #[test]
+    fn shortcut_pin_matches_its_target_exe_window() -> anyhow::Result<()> {
+        // A real Start Menu shortcut shipped with Windows; resolve_shortcut gives the target.
+        let candidate = std::env::var("ProgramData")
+            .map(|p| format!("{p}\\Microsoft\\Windows\\Start Menu\\Programs\\Steam\\Steam.lnk"))
+            .unwrap_or_default();
+        let Some(resolved) = resolve_shortcut(&candidate) else {
+            eprintln!("no Steam shortcut on this machine; skipping");
+            return Ok(());
+        };
+        if resolved.target_path.is_empty() {
+            return Ok(());
+        }
+        let mut cfg = MacDeskConfig::default();
+        cfg.pins = vec![macdesk_core::config::DockPin {
+            id: "pin-steam".into(),
+            name: "Steam".into(),
+            path: candidate,
+            ..Default::default()
+        }];
+        let mut dock = DockView::new(1280, 720, &cfg)?;
+        let mut snap = AppSnapshot::default();
+        snap.windows = vec![WindowInfo {
+            hwnd: 9003,
+            pid: 4322,
+            exe_path: resolved.target_path.clone(),
+            app_name: "Steam".into(),
+            title: "Steam".into(),
+            ..Default::default()
+        }];
+        let entries = dock.build_entries(&cfg, &cfg.dock, &snap);
+        let pin = entries.iter().find(|e| e.uid == "pin-steam").expect("pinned entry");
+        assert!(pin.running, "shortcut pin must recognise the resolved exe window as running");
+        assert_eq!(pin.windows.len(), 1);
+        assert!(
+            entries.iter().all(|e| !e.uid.starts_with("run:")),
+            "the same window must not appear again in the running section"
+        );
+        Ok(())
     }
 }

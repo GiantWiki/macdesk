@@ -9,7 +9,7 @@ use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
 use macdesk_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
 use macdesk_gfx::theme::{Color, Theme};
 use macdesk_win32::windows::is_any_mouse_button_down;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 struct HitZone {
@@ -48,6 +48,10 @@ pub struct MenuBarView {
     right_hits: Vec<HitZone>,
     tray_right_down: Option<String>,
     hover_idx: Option<usize>,
+    /// Tray icon that currently has an active native hover (entered, not yet left).
+    hover_tray_item: Option<TrayAppItem>,
+    /// Timestamp of the last legacy-callback hover pulse, throttled to ~30 Hz.
+    hover_tray_pulse_at: Option<Instant>,
     left_wing_rect: RectF,
     right_wing_rect: RectF,
     is_split: bool,
@@ -95,6 +99,8 @@ impl MenuBarView {
             right_hits: Vec::new(),
             tray_right_down: None,
             hover_idx: None,
+            hover_tray_item: None,
+            hover_tray_pulse_at: None,
             left_wing_rect: RectF::default(),
             right_wing_rect: RectF::default(),
             is_split: true,
@@ -282,9 +288,16 @@ impl MenuBarView {
             !in_wing
         };
         self.win.set_click_through(click_through);
-        if click_through && self.hover_idx.is_some() {
-            // Clear stuck pill highlight immediately when WS_EX_TRANSPARENT suppresses WM_MOUSELEAVE
-            self.hover_idx = None;
+        // Drive hover from the global cursor sample, not only from WM_MOUSEMOVE. While the
+        // bar is click-through that message is never delivered, so a cursor entering the bar
+        // used to produce no hover at all until a click/extra movement re-enabled hit testing.
+        let next_hover = if click_through {
+            None
+        } else {
+            self.hits.iter().position(|h| h.rect.contains(gx, gy))
+        };
+        if next_hover != self.hover_idx {
+            self.hover_idx = next_hover;
             self.dirty = true;
         }
     }
@@ -449,6 +462,62 @@ impl MenuBarView {
                     *action = AppAction::DockOnMonitor { monitor, bottom_inset: 0, action: Box::new(inner) };
                 }
             }
+        }
+    }
+
+    /// Emits `TrayHover` actions when the pointer enters or leaves a pinned tray icon.
+    /// Called once per frame after `update_global_cursor` and `handle_events`, because the
+    /// highlight can also be cleared without a pointer event (click-through toggling,
+    /// auto-hide, window hidden).
+    pub fn sync_tray_hover(&mut self, actions: &mut Vec<AppAction>) {
+        let desired: Option<TrayAppItem> = self
+            .hover_idx
+            .and_then(|idx| self.hits.get(idx))
+            .and_then(|hit| match &hit.action {
+                AppAction::TrayClick { item, right_click: false }
+                    if !item.is_system && item.hwnd != 0 && item.callback_msg != 0 =>
+                {
+                    Some(item.clone())
+                }
+                _ => None,
+            });
+        let same = match (&self.hover_tray_item, &desired) {
+            (Some(old), Some(new)) => {
+                old.id == new.id
+                    && old.hwnd == new.hwnd
+                    && old.uid == new.uid
+                    && old.callback_msg == new.callback_msg
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            let Some(active) = &self.hover_tray_item else { return; };
+            // Version 4 icons use NIN_POPUPOPEN once; legacy icons rely on a continuous
+            // WM_MOUSEMOVE stream while hovered (QQ ignores a single synthetic move after
+            // its first popup). Keep pulsing at about 30 Hz until the pointer leaves.
+            if active.u_version == 4 {
+                return;
+            }
+            if let Some(last) = self.hover_tray_pulse_at {
+                if last.elapsed() < Duration::from_millis(33) {
+                    return;
+                }
+            }
+            if let Some(item) = desired {
+                actions.push(AppAction::TrayHoverPulse { item });
+                self.hover_tray_pulse_at = Some(Instant::now());
+            }
+            return;
+        }
+        self.hover_tray_pulse_at = None;
+        if let Some(old) = self.hover_tray_item.take() {
+            actions.push(AppAction::TrayHover { item: old, entered: false });
+        }
+        if let Some(new) = desired {
+            actions.push(AppAction::TrayHover { item: new.clone(), entered: true });
+            self.hover_tray_item = Some(new);
+            self.hover_tray_pulse_at = Some(Instant::now());
         }
     }
 

@@ -6,7 +6,7 @@ use macdesk_core::config::OriginalSystemSnapshot;
 use macdesk_core::dock_metrics::{evaluate_window_coverage, ScreenRect};
 use macdesk_core::state::WindowInfo;
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::OnceLock;
 use windows::core::{BOOL, PCWSTR, PWSTR};
@@ -781,12 +781,27 @@ unsafe extern "system" fn desktop_winevent_proc(
     ) {
         return;
     }
+    desktop_window_event_queue()
+        .lock()
+        .push_back((event, hwnd_to_isize(hwnd)));
     let raw = DESKTOP_WIN_EVENT_HANDLE.load(Ordering::Relaxed);
     if raw != 0 {
         unsafe {
             let _ = SetEvent(HANDLE(raw as *mut _));
         }
     }
+}
+
+fn desktop_window_event_queue() -> &'static Mutex<VecDeque<(u32, isize)>> {
+    static QUEUE: OnceLock<Mutex<VecDeque<(u32, isize)>>> = OnceLock::new();
+    QUEUE.get_or_init(|| Mutex::new(VecDeque::with_capacity(16)))
+}
+
+/// Drains the lightweight foreground/minimize/move-end notifications recorded by the
+/// desktop WinEvent hook, so the event hub can snapshot window frames at the right time.
+pub fn take_desktop_window_events() -> Vec<(u32, isize)> {
+    let mut q = desktop_window_event_queue().lock();
+    q.drain(..).collect()
 }
 
 unsafe extern "system" fn shell_hook_wnd_proc(
@@ -1596,6 +1611,41 @@ pub fn is_window_foreground(hwnd_id: isize) -> bool {
         let popup = GetLastActivePopup(hwnd);
         !popup.0.is_null() && fg == popup
     }
+}
+
+/// True when the shell's current foreground window belongs to `process_id`.
+///
+/// Some apps (e.g. Qt apps with a separate always-on-top overlay tool window) can own the
+/// foreground through a window that is not their listed main window. Treating the app as
+/// foreground by process lets a second Dock click minimize its main window instead of only
+/// raising it again.
+pub fn is_process_foreground(process_id: u32) -> bool {
+    if process_id == 0 {
+        return false;
+    }
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        pid == process_id
+    }
+}
+
+/// HWND of the current foreground window (0 when there is none).
+pub fn foreground_window_hwnd() -> isize {
+    unsafe { hwnd_to_isize(GetForegroundWindow()) }
+}
+
+/// Live minimized state of a window. A Dock entry carries the state from the last scan,
+/// which can lag a restore by one debounce interval — the click toggle must use the live one.
+pub fn is_window_minimized(hwnd_id: isize) -> bool {
+    if hwnd_id == 0 {
+        return false;
+    }
+    unsafe { IsIconic(hwnd_from_isize(hwnd_id)).as_bool() }
 }
 
 /// Minimized windows retain WS_VISIBLE. A client that cleared it owns its hidden

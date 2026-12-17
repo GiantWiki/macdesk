@@ -403,6 +403,7 @@ fn run() -> anyhow::Result<()> {
     let mut stage_wall = StageWallView::new(screen_w, screen_h)?;
     let mut widget_gallery = WidgetGalleryView::new(screen_w, screen_h)?;
     let mut settings = SettingsView::new()?;
+    settings.restore_window_size(&cfg_store.data);
     if is_test_run && args.iter().any(|arg| arg == "--test-shell") {
         menubar.win.expose_test_window();
         island.win.expose_test_window();
@@ -562,6 +563,11 @@ fn run() -> anyhow::Result<()> {
     if cfg_store.data.icon_style == "win11" {
         win11_icons_requested = true;
         bg.send(WorkerCommand::ExtractWin11Icons(win11_icon_kinds()));
+    }
+    // Pre-scan the Start Menu catalog and warm every Launchpad icon at boot so the first
+    // open never waits on Shell icon extraction. Skipped in isolated test runs.
+    if !is_test_run {
+        bg.send(WorkerCommand::LoadCatalog);
     }
     if !cfg_store.data.tray.pinned_apps.is_empty() && !is_test_run {
         bg.send(WorkerCommand::LoadTray);
@@ -1356,6 +1362,13 @@ fn run() -> anyhow::Result<()> {
                 WorkerEvent::CatalogUpdated(items) => {
                     snap.catalog = items;
                     append_launchpad_apps(&mut snap.catalog, &cfg_store.data.launchpad.custom_apps);
+                    let catalog_icon_keys: Vec<String> = snap
+                        .catalog
+                        .iter()
+                        .map(|app| app.icon_key.clone())
+                        .filter(|k| !k.is_empty())
+                        .collect();
+                    gpu.set_catalog_icon_keys(&catalog_icon_keys);
                     if overlays.active == ActiveOverlay::Launchpad {
                         overlays.dirty = true;
                     }
@@ -1509,6 +1522,27 @@ fn run() -> anyhow::Result<()> {
                         settings.dirty = true;
                     }
                 }
+                WorkerEvent::WindowPreviewReady { hwnd, bmp } => {
+                    if cfg_store.data.dock.minimized_preview
+                        && gpu.put_window_preview(hwnd, bmp.width, bmp.height, &bmp.pixels)
+                    {
+                        if matches!(popovers.active, ActivePopover::DockPreview { .. }) {
+                            popovers.dirty = true;
+                        }
+                    }
+                }
+                WorkerEvent::RecycleCountUpdated(count) => {
+                    if snap.stats.recycle_count != count {
+                        snap.stats.recycle_count = count;
+                        mark_docks_dirty(&mut dock, &mut secondary_docks);
+                    }
+                }
+                WorkerEvent::WindowPreviewsCleared => {
+                    gpu.clear_window_previews();
+                    if matches!(popovers.active, ActivePopover::DockPreview { .. }) {
+                        popovers.dirty = true;
+                    }
+                }
                 WorkerEvent::PruneTrayIcons(active_keys) => {
                     let evicted = gpu.prune_stale_tray_bitmaps(&active_keys);
                     if evicted >= 3 {
@@ -1578,6 +1612,13 @@ fn run() -> anyhow::Result<()> {
                         config.custom_apps.push(path.clone());
                     }
                     append_launchpad_apps(&mut snap.catalog, std::slice::from_ref(&path));
+                    let catalog_icon_keys: Vec<String> = snap
+                        .catalog
+                        .iter()
+                        .map(|app| app.icon_key.clone())
+                        .filter(|k| !k.is_empty())
+                        .collect();
+                    gpu.set_catalog_icon_keys(&catalog_icon_keys);
                     bg.send(WorkerCommand::ExtractIconsBatch(vec![path]));
                     overlays.dirty = true;
                     queue_save_cfg(&bg, &cfg_store);
@@ -2028,6 +2069,26 @@ fn run() -> anyhow::Result<()> {
             settings.handle_events(&mut cfg_store.data, &mut actions);
         }
 
+        // Forward tray-icon hover enter/leave even when the pointer highlight was cleared
+        // by click-through / auto-hide without a fresh window event.
+        // Collect first and dispatch every leave before any enter: the same pinned tray
+        // item can be rendered on several bars, and pointer hand-off between bars must end
+        // as an enter (leave-then-enter), never as enter followed immediately by leave.
+        let mut tray_hover_actions = Vec::new();
+        menubar.sync_tray_hover(&mut tray_hover_actions);
+        for bar in &mut secondary_menubars {
+            bar.sync_tray_hover(&mut tray_hover_actions);
+        }
+        let (leaves, rest): (Vec<_>, Vec<_>) = tray_hover_actions
+            .into_iter()
+            .partition(|a| matches!(a, AppAction::TrayHover { entered: false, .. }));
+        let (enters, pulses): (Vec<_>, Vec<_>) = rest
+            .into_iter()
+            .partition(|a| matches!(a, AppAction::TrayHover { entered: true, .. }));
+        for action in leaves.into_iter().chain(enters).chain(pulses) {
+            actions.push(action);
+        }
+
         // Apply update preferences before dispatching timers and queued actions.
         let enabled = allow_auto_check && cfg_store.data.updates.auto_check;
         if enabled != auto_check {
@@ -2154,6 +2215,17 @@ fn run() -> anyhow::Result<()> {
                     app_name,
                     hwnds,
                 } => {
+                    if cfg_store.data.dock.minimized_preview {
+                        for (hwnd, _, _) in &hwnds {
+                            if snap
+                                .windows
+                                .iter()
+                                .any(|window| window.hwnd == *hwnd && window.minimized)
+                            {
+                                bg.send(WorkerCommand::RequestWindowPreview(*hwnd));
+                            }
+                        }
+                    }
                     popovers.toggle_on_dock_monitor(ActivePopover::DockPreview {
                         source_uid,
                         anchor_x,
@@ -2219,6 +2291,12 @@ fn run() -> anyhow::Result<()> {
                         double_click: true,
                         click_pos,
                     });
+                }
+                AppAction::TrayHover { item, entered } => {
+                    bg.send(WorkerCommand::HoverTrayItem { item, entered });
+                }
+                AppAction::TrayHoverPulse { item } => {
+                    bg.send(WorkerCommand::PulseTrayHover { item });
                 }
                 AppAction::SetTrayViewMode(mode) => {
                     cfg_store.data.tray.view_mode = mode;
@@ -2498,6 +2576,13 @@ fn run() -> anyhow::Result<()> {
                         snap.catalog.retain(|app| !app.path.eq_ignore_ascii_case(&path));
                         bg.send(WorkerCommand::LoadCatalog);
                     }
+                    let catalog_icon_keys: Vec<String> = snap
+                        .catalog
+                        .iter()
+                        .map(|app| app.icon_key.clone())
+                        .filter(|k| !k.is_empty())
+                        .collect();
+                    gpu.set_catalog_icon_keys(&catalog_icon_keys);
                     if !config.hidden_apps.iter().any(|p| p.eq_ignore_ascii_case(&path)) {
                         config.hidden_apps.push(path.clone());
                     }
@@ -2960,17 +3045,10 @@ fn run() -> anyhow::Result<()> {
                     );
                 }
                 AppAction::MinimizeWindow(h) => {
-                    if let Some(monitor) = launch_monitor
-                        .filter(|rect| !macdesk_win32::windows::window_is_on_monitor(h, *rect))
-                    {
-                        macdesk_win32::windows::focus_window_on_monitor_async(
-                            h,
-                            Some(monitor),
-                            |_| {},
-                        );
-                    } else {
-                        minimize_window(h);
-                    }
+                    // Dock activation already decided minimise vs. follow-the-Dock restore.
+                    // Once here, a minimise request must always minimise even when the window
+                    // lives on another monitor (previously it was silently changed to focus).
+                    minimize_window(h);
                 }
                 AppAction::MinimizeAllWindows(hwnds) => {
                     for h in hwnds {

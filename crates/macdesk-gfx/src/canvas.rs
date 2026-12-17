@@ -2255,4 +2255,99 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn win11_start_icon_draws_all_four_tiles_at_150_percent_dpi() {
+        let gpu = GpuDevice::new_with_mode(RendererMode::Warp).expect("WARP GPU init");
+        let scale = 1.5f32;
+        let (pw, ph) = (192u32, 192u32);
+        let dpi = 96.0 * scale;
+        unsafe {
+            let ctx = gpu
+                .d2d_device
+                .CreateDeviceContext(
+                    windows::Win32::Graphics::Direct2D::D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+                )
+                .expect("d2d ctx");
+            let target_props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi,
+                dpiY: dpi,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                ..Default::default()
+            };
+            let target = ctx
+                .CreateBitmap(D2D_SIZE_U { width: pw, height: ph }, None, 0, &target_props)
+                .expect("target bmp");
+            ctx.SetTarget(&target);
+            ctx.SetDpi(dpi, dpi);
+            let solid = ctx
+                .CreateSolidColorBrush(
+                    &D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+                    None,
+                )
+                .expect("solid brush");
+            let grad_cache = RefCell::new(HashMap::new());
+            let noise_brush = RefCell::new(None);
+            let wall_brush = RefCell::new(None);
+            let panel_cache = RefCell::new(GlassPanelCache::default());
+
+            ctx.BeginDraw();
+            // Deliberately render through the same direct path as the Dock (no offscreen bake).
+            let c = GlassCanvas::new(
+                &gpu,
+                &ctx,
+                &solid,
+                &grad_cache,
+                &noise_brush,
+                &wall_brush,
+                &panel_cache,
+                scale,
+                0.0,
+                0.0,
+                128.0,
+                128.0,
+            );
+            c.clear_transparent();
+            c.draw_win11_start_icon(RectF::new(0.0, 0.0, 128.0, 128.0));
+            ctx.EndDraw(None, None).expect("EndDraw start icon");
+
+            let readback_props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: target_props.pixelFormat,
+                dpiX: dpi,
+                dpiY: dpi,
+                bitmapOptions: windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_CPU_READ
+                    | windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                ..Default::default()
+            };
+            let readback = ctx
+                .CreateBitmap(D2D_SIZE_U { width: pw, height: ph }, None, 0, &readback_props)
+                .expect("cpu-read bitmap");
+            readback
+                .CopyFromRenderTarget(None, &ctx, None)
+                .expect("copy rendered icon to readable bitmap");
+            let mapped = readback
+                .Map(windows::Win32::Graphics::Direct2D::D2D1_MAP_OPTIONS_READ)
+                .expect("map readable bitmap");
+            let pixels = std::slice::from_raw_parts(
+                mapped.bits,
+                (mapped.pitch * ph) as usize,
+            );
+            // Centres of the four tiles in physical pixels at 150% DPI.
+            let sample = |px: u32, py: u32| -> (u8, u8, u8, u8) {
+                let i = (py * mapped.pitch + px * 4) as usize;
+                (pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3])
+            };
+            for (px, py) in [(55, 55), (137, 55), (55, 137), (137, 137)] {
+                let (b, g, r, a) = sample(px, py);
+                assert!(a > 200, "tile at ({px},{py}) must be opaque, got BGRA=({b},{g},{r},{a})");
+                assert!(b > 120 && b > r, "tile at ({px},{py}) must be blue, got BGRA=({b},{g},{r},{a})");
+            }
+            readback.Unmap().expect("unmap readback");
+            ctx.SetTarget(None);
+        }
+    }
 }

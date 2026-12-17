@@ -87,6 +87,10 @@ struct TextFormatKey {
 
 struct IconBitmapEntry {
     bmp: ID2D1Bitmap1,
+    /// Uploaded pixel size; `0` for baked sprites. A different size replaces the entry so
+    /// DPI-dependent icon requests (96 / 112 / 144 px) never reuse a stale resolution.
+    width: u32,
+    height: u32,
     last_used: u64,
     pinned: bool,
 }
@@ -94,6 +98,9 @@ struct IconBitmapEntry {
 struct IconBitmapPool {
     entries: HashMap<String, IconBitmapEntry>,
     pinned_keys: HashSet<String>,
+    /// Launchpad catalog icon keys (lower-cased). Preloaded at boot and protected from
+    /// LRU eviction so opening Launchpad never has to re-extract/re-upload its grid.
+    catalog_keys: HashSet<String>,
     clock: u64,
     evicted: Vec<String>,
 }
@@ -103,6 +110,7 @@ impl IconBitmapPool {
         Self {
             entries: HashMap::with_capacity(96),
             pinned_keys: HashSet::with_capacity(32),
+            catalog_keys: HashSet::with_capacity(256),
             clock: 0,
             evicted: Vec::new(),
         }
@@ -113,10 +121,13 @@ impl IconBitmapPool {
         key.starts_with("win11:")
             || key.starts_with("sys:")
             || self.pinned_keys.contains(key)
+            || self.catalog_keys.contains(&key.to_ascii_lowercase())
     }
 
     fn evict_lru_if_needed(&mut self) {
-        const MAX_ENTRIES: usize = 224;
+        // The Start Menu catalog alone can exceed 200 icons; keep headroom so running-app
+        // and tray icons are not churned every time an app starts.
+        const MAX_ENTRIES: usize = 384;
         const EVICT_BATCH: usize = 32;
         if self.entries.len() < MAX_ENTRIES {
             return;
@@ -134,6 +145,12 @@ impl IconBitmapPool {
             }
         }
     }
+}
+
+#[derive(Default)]
+struct WindowPreviewPool {
+    entries: HashMap<isize, (ID2D1Bitmap1, u64)>,
+    clock: u64,
 }
 
 /// Shared singleton rendering device hosting Direct3D 11 + DXGI + DirectComposition + Direct2D 1.1 + DirectWrite.
@@ -157,6 +174,7 @@ pub struct GpuDevice {
     pub renderer_name: String,
     text_formats: Mutex<HashMap<TextFormatKey, IDWriteTextFormat>>,
     icon_bitmaps: Mutex<IconBitmapPool>,
+    window_previews: Mutex<WindowPreviewPool>,
     frosted_noise_bmp: Option<ID2D1Bitmap1>,
     frosted_wallpaper: Mutex<Option<(u64, ID2D1Bitmap1, u32, u32)>>,
     frosted_wallpaper_gen: std::sync::atomic::AtomicU64,
@@ -405,6 +423,7 @@ impl GpuDevice {
                 renderer_name,
                 text_formats: Mutex::new(HashMap::with_capacity(32)),
                 icon_bitmaps: Mutex::new(IconBitmapPool::new()),
+                window_previews: Mutex::new(WindowPreviewPool::default()),
                 frosted_noise_bmp,
                 frosted_wallpaper: Mutex::new(None),
                 frosted_wallpaper_gen: std::sync::atomic::AtomicU64::new(0),
@@ -518,6 +537,19 @@ impl GpuDevice {
         }
     }
 
+    /// Marks the Launchpad catalog icon keys as protected from LRU eviction. Keys are
+    /// matched case-insensitively because shortcut targets and live window paths may differ
+    /// only in casing on Windows.
+    pub fn set_catalog_icon_keys(&self, keys: &[String]) {
+        let mut pool = self.icon_bitmaps.lock();
+        pool.catalog_keys.clear();
+        for k in keys {
+            if !k.is_empty() {
+                pool.catalog_keys.insert(k.to_ascii_lowercase());
+            }
+        }
+    }
+
     /// Returns any icon keys evicted by LRU since the last check so workers & overlays can re-fetch on demand.
     pub fn drain_evicted_icon_keys(&self) -> Vec<String> {
         let mut pool = self.icon_bitmaps.lock();
@@ -539,8 +571,10 @@ impl GpuDevice {
             pool.clock = pool.clock.wrapping_add(1);
             let now = pool.clock;
             if let Some(hit) = pool.entries.get_mut(key) {
-                hit.last_used = now;
-                return Some(hit.bmp.clone());
+                if hit.width == width && hit.height == height {
+                    hit.last_used = now;
+                    return Some(hit.bmp.clone());
+                }
             }
         }
         if width == 0 || height == 0 || pixels.len() < (width * height * 4) as usize {
@@ -571,6 +605,8 @@ impl GpuDevice {
                 key.to_string(),
                 IconBitmapEntry {
                     bmp: bmp.clone(),
+                    width,
+                    height,
                     last_used: now,
                     pinned,
                 },
@@ -598,6 +634,8 @@ impl GpuDevice {
             key.to_string(),
             IconBitmapEntry {
                 bmp,
+                width: 0,
+                height: 0,
                 last_used: now,
                 pinned: true,
             },
@@ -608,6 +646,59 @@ impl GpuDevice {
         let mut pool = self.icon_bitmaps.lock();
         pool.entries.clear();
         pool.evicted.clear();
+    }
+
+    /// Uploads a minimized-window snapshot into a small dedicated LRU (kept apart from app icons).
+    pub fn put_window_preview(&self, hwnd: isize, width: u32, height: u32, pixels: &[u8]) -> bool {
+        if hwnd == 0 || width == 0 || height == 0 || pixels.len() < (width * height * 4) as usize {
+            return false;
+        }
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            ..Default::default()
+        };
+        let sz = windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U { width, height };
+        let Ok(bmp) = (unsafe {
+            self.render_ctx
+                .CreateBitmap(sz, Some(pixels.as_ptr() as *const _), width * 4, &props)
+        }) else {
+            return false;
+        };
+        let mut pool = self.window_previews.lock();
+        let clock = pool.clock.wrapping_add(1);
+        pool.clock = clock;
+        if !pool.entries.contains_key(&hwnd) && pool.entries.len() >= 16 {
+            if let Some(oldest) = pool
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(k, _)| *k)
+            {
+                pool.entries.remove(&oldest);
+            }
+        }
+        pool.entries.insert(hwnd, (bmp, clock));
+        true
+    }
+
+    pub fn get_window_preview(&self, hwnd: isize) -> Option<ID2D1Bitmap1> {
+        let mut pool = self.window_previews.lock();
+        pool.clock = pool.clock.wrapping_add(1);
+        let now = pool.clock;
+        pool.entries.get_mut(&hwnd).map(|(bmp, used)| {
+            *used = now;
+            bmp.clone()
+        })
+    }
+
+    pub fn clear_window_previews(&self) {
+        self.window_previews.lock().entries.clear();
     }
 
     /// Prunes stale dynamic `tray:*` AND `win11-snap:*` GPU bitmaps whose icon is no longer present,
@@ -709,16 +800,17 @@ mod tests {
         assert!(gpu.get_or_upload_bgra("win11:explorer", 4, 4, &px).is_some());
         assert!(gpu.get_or_upload_bgra("sys:finder", 4, 4, &px).is_some());
 
-        for i in 0..240 {
+        // 384 entries is the current cap; fill past it to force LRU eviction of dynamic keys.
+        for i in 0..400 {
             let k = format!("dyn:{i}");
             assert!(gpu.get_or_upload_bgra(&k, 4, 4, &px).is_some());
         }
         let evicted = gpu.drain_evicted_icon_keys();
-        assert!(!evicted.is_empty(), "expected LRU eviction above 224 entries");
+        assert!(!evicted.is_empty(), "expected LRU eviction above 384 entries");
         assert!(gpu.get_cached_bitmap("pinned:edge").is_some());
         assert!(gpu.get_cached_bitmap("win11:explorer").is_some());
         assert!(gpu.get_cached_bitmap("sys:finder").is_some());
-        assert!(gpu.cached_bitmap_count() <= 224);
+        assert!(gpu.cached_bitmap_count() <= 384);
 
         // Verify prune_stale_tray_bitmaps cleans BOTH tray:* and win11-snap:*
         assert!(gpu.get_or_upload_bgra("tray:old:1", 4, 4, &px).is_some());
@@ -730,5 +822,24 @@ mod tests {
         assert_eq!(pruned, 2);
         assert!(gpu.get_cached_bitmap("win11-snap:live").is_some());
         assert!(gpu.get_cached_bitmap("win11-snap:stale").is_none());
+    }
+
+    #[test]
+    fn catalog_icon_keys_are_protected_from_eviction_case_insensitively() {
+        let gpu = GpuDevice::new_with_mode(RendererMode::Warp).expect("WARP GPU");
+        let px = vec![0xFFu8; 4 * 4 * 4];
+        gpu.set_catalog_icon_keys(&[
+            r"C:\Apps\Alpha.lnk".into(),
+            r"C:\Apps\Beta.exe".into(),
+        ]);
+        assert!(gpu.get_or_upload_bgra(r"C:\Apps\Alpha.lnk", 4, 4, &px).is_some());
+        assert!(gpu.get_or_upload_bgra(r"c:\apps\beta.exe", 4, 4, &px).is_some());
+        for i in 0..600 {
+            let k = format!("dyn:{i}");
+            assert!(gpu.get_or_upload_bgra(&k, 4, 4, &px).is_some());
+        }
+        assert!(!gpu.drain_evicted_icon_keys().is_empty());
+        assert!(gpu.get_cached_bitmap(r"C:\Apps\Alpha.lnk").is_some());
+        assert!(gpu.get_cached_bitmap(r"c:\apps\beta.exe").is_some());
     }
 }
