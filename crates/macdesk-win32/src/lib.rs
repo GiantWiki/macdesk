@@ -8,6 +8,7 @@ pub mod hid_battery;
 pub mod icons;
 pub mod keyhook;
 pub mod launch;
+pub mod live_wallpaper;
 pub mod media;
 pub mod net_stats;
 mod native_tray;

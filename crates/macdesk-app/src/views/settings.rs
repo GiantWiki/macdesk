@@ -55,6 +55,8 @@ pub struct SettingsView {
     content_scale: f32,
     wall_scroll: f32,
     wall_max_scroll: f32,
+    quick_scroll: f32,
+    quick_max_scroll: f32,
     log_scroll: f32,
     log_max_scroll: f32,
     ai_scroll: usize,
@@ -139,6 +141,8 @@ impl SettingsView {
             content_scale: 1.0,
             wall_scroll: 0.0,
             wall_max_scroll: 0.0,
+            quick_scroll: 0.0,
+            quick_max_scroll: 0.0,
             log_scroll: 0.0,
             log_max_scroll: 0.0,
             ai_scroll: 0,
@@ -170,6 +174,7 @@ impl SettingsView {
         self.search_preedit.clear();
         self.search_selected = 0;
         self.search_focused = false;
+        self.quick_scroll = 0.0;
         self.open = true;
         self.minimized = false;
         self.needs_front = true;
@@ -321,6 +326,7 @@ impl SettingsView {
                                     self.search_selected = 0;
                                     self.search_focused = false;
                                     self.wall_scroll = 0.0;
+                                    self.quick_scroll = 0.0;
                                     self.log_scroll = 0.0;
                                     self.dirty = true;
                                 }
@@ -379,6 +385,9 @@ impl SettingsView {
                     let step = -(delta as f32 / 120.0) * 56.0;
                     if self.active_tab == 1 && self.wall_max_scroll > 0.0 {
                         self.wall_scroll = (self.wall_scroll + step).clamp(0.0, self.wall_max_scroll);
+                        self.dirty = true;
+                    } else if self.active_tab == 0 && self.quick_max_scroll > 0.0 {
+                        self.quick_scroll = (self.quick_scroll + step).clamp(0.0, self.quick_max_scroll);
                         self.dirty = true;
                     } else if self.active_tab == 9 && self.log_max_scroll > 0.0 {
                         self.log_scroll = (self.log_scroll + step).clamp(0.0, self.log_max_scroll);
@@ -488,6 +497,7 @@ impl SettingsView {
                                 self.search_selected = 0;
                                 self.search_focused = false;
                                 self.wall_scroll = 0.0;
+                                self.quick_scroll = 0.0;
                                 self.log_scroll = 0.0;
                                 self.last_hover_sig = None;
                                 self.dirty = true;
@@ -803,6 +813,7 @@ impl SettingsView {
         self.ai_scroll = ai_scroll;
         let hover_pos = self.hover_pos;
         let wall_scroll = self.wall_scroll;
+        let quick_scroll = self.quick_scroll;
         let log_scroll = self.log_scroll;
         let recording_hotkey = self.recording_hotkey;
         let hotkey_notice = self.hotkey_notice.as_deref();
@@ -811,6 +822,7 @@ impl SettingsView {
         let search_selected = self.search_selected;
         let search_focused = self.search_focused;
         let mut wall_max_scroll = 0.0f32;
+        let mut quick_max_scroll = 0.0f32;
         let mut log_max_scroll = 0.0f32;
         let mut hits = Vec::new();
         let mut sliders = Vec::new();
@@ -1317,10 +1329,12 @@ impl SettingsView {
                 }
             }
 
+            let hits_before = hits.len();
+            let sliders_before = sliders.len();
             let mut fb = FormBuilder {
                 c,
                 content,
-                row_y: content.y + 92.0,
+                row_y: content.y + 92.0 - if active_tab == 0 { quick_scroll } else { 0.0 },
                 compact_spacing: 48.0,
                 theme,
                 hover_pos,
@@ -1451,6 +1465,9 @@ impl SettingsView {
                         draw_pill_button(c, dock, "程序坞设置", false, hover_pos.is_some_and(|(x, y)| dock.contains(x, y)), theme);
                         fb.hits.push((wall, SettingHit::Tab(1)));
                         fb.hits.push((dock, SettingHit::Tab(2)));
+                        // Advance past the hint row so the following cards never
+                        // paint on top of the "还想继续调整？" line and its buttons.
+                        fb.row_y += 44.0;
                     fb.add_compact_choices("界面主题模式", &cfg.theme, "theme", &[("跟随系统", "auto"), ("浅色模式", "light"), ("深色模式", "dark")]);
                     fb.add_compact_choices(
                         "界面材质风格",
@@ -1558,6 +1575,7 @@ impl SettingsView {
                         );
                         fb.hits.push((btn, SettingHit::Action(AppAction::RestartAsAdmin)));
                     }
+                    fb.row_y += 54.0;
                 }
                 1 => {
                     // ---- Wallpaper & Desktop Studio ----
@@ -1579,7 +1597,72 @@ impl SettingsView {
                         "desktopIcons",
                     );
 
-                    // 3-Column Live Wallpaper Gallery
+                    // Local live wallpaper (MP4 / GIF) card
+                    {
+                        let lw = &cfg.live_wallpaper;
+                        let card = RectF::new(content.x, fb.row_y, content.w, 56.0);
+                        draw_settings_card(c, card, 12.0, theme, 1.0);
+                        c.draw_text(
+                            "动态壁纸（本地视频 / GIF）",
+                            RectF::new(card.x + 16.0, card.y + 8.0, card.w - 300.0, 18.0),
+                            12.5,
+                            TextWeight::SemiBold,
+                            theme.text,
+                            TextAlign::Left,
+                        );
+                        let sub = if lw.enabled {
+                            let name = Path::new(&lw.active_file)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("本地动态壁纸");
+                            format!("正在播放：{name}  ·  循环显示在桌面图标后方")
+                        } else {
+                            "导入本地 MP4 / MOV / GIF，在桌面图标后方循环播放".to_string()
+                        };
+                        c.draw_text_ex(
+                            &sub,
+                            RectF::new(card.x + 16.0, card.y + 29.0, card.w - 300.0, 18.0),
+                            10.8,
+                            TextWeight::Normal,
+                            if lw.enabled { theme.accent } else { theme.text_muted },
+                            TextAlign::Left,
+                            false,
+                            true,
+                        );
+                        let b_w = 142.0;
+                        let gap_b = 8.0;
+                        let stop_w = 96.0;
+                        let imp_x = if lw.enabled {
+                            card.right() - 16.0 - stop_w - gap_b - b_w
+                        } else {
+                            card.right() - 16.0 - b_w
+                        };
+                        let b_imp = RectF::new(imp_x, card.cy() - 16.0, b_w, 32.0);
+                        draw_pill_button(
+                            c,
+                            b_imp,
+                            if lw.enabled { "更换动态壁纸..." } else { "+ 导入本地视频/GIF" },
+                            true,
+                            hover_pos.is_some_and(|(x, y)| b_imp.contains(x, y)),
+                            theme,
+                        );
+                        fb.hits.push((b_imp, SettingHit::Action(AppAction::PickLiveWallpaper)));
+                        if lw.enabled {
+                            let b_stop = RectF::new(card.right() - 16.0 - stop_w, card.cy() - 16.0, stop_w, 32.0);
+                            draw_pill_button(
+                                c,
+                                b_stop,
+                                "停止播放",
+                                false,
+                                hover_pos.is_some_and(|(x, y)| b_stop.contains(x, y)),
+                                theme,
+                            );
+                            fb.hits.push((b_stop, SettingHit::Action(AppAction::StopLiveWallpaper)));
+                        }
+                        fb.row_y += 66.0;
+                    }
+
+                    // 3-Column Wallpaper Gallery
                     let grid_top = fb.row_y + 2.0;
                     let grid_h = (content.bottom() - grid_top).max(120.0);
                     let cols = 3usize;
@@ -1592,6 +1675,10 @@ impl SettingsView {
                     let scroll = wall_scroll.clamp(0.0, wall_max_scroll);
 
                     let cur_low = snap.current_wallpaper.to_ascii_lowercase();
+                    let grid_rect = RectF::new(content.x, grid_top, content.w, grid_h);
+                    // Keep scrolled rows inside the gallery viewport so they never paint over
+                    // the controls above or extend below the rounded workspace.
+                    c.push_clip(grid_rect);
                     for (idx, w) in snap.wallpapers.iter().enumerate() {
                         let r = idx / cols;
                         let col = idx % cols;
@@ -1664,8 +1751,18 @@ impl SettingsView {
                         } else {
                             AppAction::ApplyWallpaper(w.path.clone())
                         };
-                        fb.hits.push((card, SettingHit::Action(action)));
+                        let vx0 = card.x.max(grid_rect.x);
+                        let vy0 = card.y.max(grid_rect.y);
+                        let vx1 = card.right().min(grid_rect.right());
+                        let vy1 = card.bottom().min(grid_rect.bottom());
+                        if vx1 > vx0 && vy1 > vy0 {
+                            fb.hits.push((
+                                RectF::new(vx0, vy0, vx1 - vx0, vy1 - vy0),
+                                SettingHit::Action(action),
+                            ));
+                        }
                     }
+                    c.pop_clip();
                 }
                 2 if dock_meters_tab => {
                     let meters = cfg.dock.meters;
@@ -2873,6 +2970,49 @@ impl SettingsView {
                     }
                 }
             }
+            if active_tab == 0 {
+                // Quick Settings is taller than the workspace on small/scaled
+                // displays, so it scrolls like the wallpaper and log pages.
+                let content_total = (fb.row_y + quick_scroll) + 14.0 - workspace.y;
+                quick_max_scroll = (content_total - workspace.h).max(0.0);
+                // Keep hit targets / sliders inside the visible viewport so rows
+                // scrolled out of view can never intercept header or search clicks.
+                fn clip_rect(r: RectF, clip: RectF) -> Option<RectF> {
+                    let x0 = r.x.max(clip.x);
+                    let y0 = r.y.max(clip.y);
+                    let x1 = r.right().min(clip.right());
+                    let y1 = r.bottom().min(clip.bottom());
+                    if x1 - x0 > 1.0 && y1 - y0 > 1.0 {
+                        Some(RectF::new(x0, y0, x1 - x0, y1 - y0))
+                    } else {
+                        None
+                    }
+                }
+                let clip = workspace.inset(1.0, 1.0);
+                let page_hits = hits.split_off(hits_before);
+                for (rect, hit) in page_hits {
+                    if let Some(r) = clip_rect(rect, clip) {
+                        hits.push((r, hit));
+                    }
+                }
+                let page_sliders = sliders.split_off(sliders_before);
+                for slider in page_sliders {
+                    if let Some(r) = clip_rect(slider.rect, clip) {
+                        sliders.push(SliderHit { rect: r, ..slider });
+                    }
+                }
+                if quick_max_scroll > 1.0 {
+                    let view_h = workspace.h;
+                    let scroll = quick_scroll.min(quick_max_scroll);
+                    let sb_h = (view_h * (view_h / (view_h + quick_max_scroll))).clamp(28.0, view_h * 0.8);
+                    let sb_y = workspace.y + (scroll / quick_max_scroll) * (view_h - sb_h);
+                    c.fill_rounded_rect(
+                        RectF::new(workspace.right() - 9.0, sb_y, 4.0, sb_h),
+                        2.0,
+                        theme.accent.with_alpha(if theme.dark { 0.55 } else { 0.45 }),
+                    );
+                }
+            }
             c.pop_clip();
 
             // Paint the search menu last so it floats above whichever page is active.
@@ -2906,6 +3046,8 @@ impl SettingsView {
         self.hits = hits;
         self.sliders = sliders;
         self.wall_max_scroll = wall_max_scroll;
+        self.quick_max_scroll = quick_max_scroll;
+        self.quick_scroll = self.quick_scroll.min(quick_max_scroll);
         self.log_max_scroll = log_max_scroll;
         self.dirty = false;
     }

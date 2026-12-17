@@ -162,6 +162,7 @@ pub enum WorkerCommand {
     ApplyWallpaper(String),
     DownloadWallpaper { id: String, url: String, target: String },
     PickLocalWallpaper,
+    PickLiveWallpaper,
     PickCustomApp { launchpad: bool },
     PickMediaLyrics((String, String, String)),
     LookupMediaLyrics(MediaState),
@@ -288,6 +289,8 @@ pub enum WorkerEvent {
     VolumeOsd { volume: u8, muted: bool },
     BrightnessOsd { brightness: u8 },
     WallpaperApplied(String),
+    LiveWallpaperPicked(String),
+    LiveWallpaperFailed(String),
     WallpaperDownloadFailed { id: String, reason: String },
     PickedAppToPin(String),
     PickedLaunchpadApp(String),
@@ -1035,6 +1038,31 @@ impl BackgroundRuntime {
                                                     .send(WorkerEvent::WallpaperApplied(picked));
                                                 notify2();
                                             }
+                                        }
+                                    });
+                                }
+                                WorkerCommand::PickLiveWallpaper => {
+                                    let ev_tx2 = ev_tx.clone();
+                                    let cfg_2 = cfg_c.clone();
+                                    let notify2 = notify_bg.clone();
+                                    std::thread::spawn(move || {
+                                        if let Some(picked) = pick_file_dialog(
+                                            "选择动态壁纸（本地视频或 GIF）",
+                                            "动态壁纸 (*.mp4;*.m4v;*.mov;*.gif)",
+                                            "*.mp4;*.m4v;*.mov;*.gif",
+                                        ) {
+                                            let fit = cfg_2.lock().live_wallpaper.fit.clone();
+                                            if macdesk_win32::live_wallpaper::apply_live_wallpaper(
+                                                &picked, &fit,
+                                            ) {
+                                                let _ = ev_tx2.send(WorkerEvent::LiveWallpaperPicked(picked));
+                                            } else {
+                                                let _ = ev_tx2.send(WorkerEvent::LiveWallpaperFailed(
+                                                    "无法播放所选文件（请选择本地 MP4/M4V/MOV 视频或 GIF 动图）"
+                                                        .into(),
+                                                ));
+                                            }
+                                            notify2();
                                         }
                                     });
                                 }

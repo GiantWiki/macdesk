@@ -72,6 +72,8 @@ pub enum AppAction {
         target: String,
     },
     PickLocalWallpaper,
+    PickLiveWallpaper,
+    StopLiveWallpaper,
     RestoreOriginalWallpaper,
     OpenWallpapersFolder,
     PickCustomAppForDock,

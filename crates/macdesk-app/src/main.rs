@@ -608,6 +608,20 @@ fn run() -> anyhow::Result<()> {
     if open_settings_on_start {
         open_settings(&mut settings, 0);
     }
+    // Restore a previously enabled local live wallpaper (video / GIF) on startup.
+    if cfg_store.data.live_wallpaper.enabled {
+        let path = cfg_store.data.live_wallpaper.active_file.clone();
+        let fit = cfg_store.data.live_wallpaper.fit.clone();
+        if !path.is_empty() && std::path::Path::new(&path).is_file() {
+            logger.info("wallpaper", format!("启动时恢复动态壁纸: {path}"));
+            std::thread::spawn(move || {
+                let _ = macdesk_win32::live_wallpaper::apply_live_wallpaper(&path, &fit);
+            });
+        } else {
+            cfg_store.data.live_wallpaper.enabled = false;
+            queue_save_cfg(&bg, &cfg_store);
+        }
+    }
 
     // 8. Main 180Hz DWM-Synced / 0Hz Idle-Sleeping Event & Render Loop
     let mut snap = AppSnapshot::default();
@@ -1510,6 +1524,34 @@ fn run() -> anyhow::Result<()> {
                 WorkerEvent::WallpaperApplied(path) => {
                     logger.info("wallpaper", format!("已切换桌面壁纸: {path}"));
                     snap.current_wallpaper = path;
+                    // A static wallpaper replaces any live wallpaper that was playing.
+                    if cfg_store.data.live_wallpaper.enabled {
+                        macdesk_win32::live_wallpaper::stop_live_wallpaper();
+                        cfg_store.data.live_wallpaper.enabled = false;
+                        queue_save_cfg(&bg, &cfg_store);
+                    }
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
+                    }
+                }
+                WorkerEvent::LiveWallpaperPicked(path) => {
+                    let name = std::path::Path::new(&path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&path)
+                        .to_string();
+                    logger.info("wallpaper", format!("已启用本地动态壁纸: {path}"));
+                    cfg_store.data.live_wallpaper.enabled = true;
+                    cfg_store.data.live_wallpaper.active_file = path.clone();
+                    cfg_store.data.live_wallpaper.active_id = name.clone();
+                    queue_save_cfg(&bg, &cfg_store);
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
+                    }
+                }
+                WorkerEvent::LiveWallpaperFailed(reason) => {
+                    logger.warn("wallpaper", format!("动态壁纸应用失败: {reason}"));
+                    snap.recent_logs = logger.read_tail_lines(120);
                     if settings.open && !settings.minimized {
                         settings.dirty = true;
                     }
@@ -2415,6 +2457,20 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::PickLocalWallpaper => {
                     bg.send(WorkerCommand::PickLocalWallpaper);
+                }
+                AppAction::PickLiveWallpaper => {
+                    bg.send(WorkerCommand::PickLiveWallpaper);
+                }
+                AppAction::StopLiveWallpaper => {
+                    macdesk_win32::live_wallpaper::stop_live_wallpaper();
+                    if cfg_store.data.live_wallpaper.enabled {
+                        cfg_store.data.live_wallpaper.enabled = false;
+                        logger.info("wallpaper", "已停止动态壁纸");
+                        queue_save_cfg(&bg, &cfg_store);
+                    }
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
+                    }
                 }
                 AppAction::RestoreOriginalWallpaper => {
                     if let Some(orig) = &cfg_store.data.original {
@@ -3799,6 +3855,18 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::ExplorerRestarted => {
                     refresh_secondary_docks = true;
+                    // A re-parented live wallpaper window dies together with Explorer's desktop
+                    // host, so bring it back once the new shell is ready.
+                    {
+                        let lw = &cfg_store.data.live_wallpaper;
+                        if lw.enabled && !lw.active_file.is_empty() && !is_test_run {
+                            let path = lw.active_file.clone();
+                            let fit = lw.fit.clone();
+                            std::thread::spawn(move || {
+                                let _ = macdesk_win32::live_wallpaper::apply_live_wallpaper(&path, &fit);
+                            });
+                        }
+                    }
                     if !is_test_run {
                         work_area_recheck_at.get_or_insert(Instant::now() + Duration::from_millis(120));
                     }
@@ -4932,6 +5000,7 @@ fn run() -> anyhow::Result<()> {
     }
 
     // 9. Graceful shutdown: unregister listeners, stop hooks/workers cleanly, restore taskbar/gamma, and reap CrashGuard!
+    macdesk_win32::live_wallpaper::stop_live_wallpaper();
     stage_wall.close();
     let _ = unregister_raw_mouse_sink();
     if wts_registered {
