@@ -12,12 +12,15 @@ use windows::Win32::Graphics::Imaging::{
     WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, IBindCtx, IPersistFile, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED, STGM,
 };
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName, SHGetFileInfoW, ShellLink,
     SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SIIGBF, SIIGBF_ICONONLY, SLGP_RAWPATH,
+};
+use windows::Win32::UI::Shell::PropertiesSystem::{
+    GPS_DEFAULT, IPropertyStore, SHGetPropertyStoreFromParsingName,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, DrawIconEx, FindWindowExW, GetClassLongPtrW, GetIconInfo, PrivateExtractIconsW,
@@ -33,7 +36,7 @@ pub struct ResolvedShortcut {
     pub icon_index: i32,
 }
 
-fn expand_env_vars(raw: &str) -> String {
+pub(crate) fn expand_env_vars(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some(start) = rest.find('%') {
@@ -111,6 +114,35 @@ pub fn resolve_shortcut(lnk_path: &str) -> Option<ResolvedShortcut> {
             CoUninitialize();
         }
         res
+    }
+}
+
+/// Reads `System.AppUserModel.ID` stored on a shortcut (if the shortcut declares one).
+/// This is the same identity Windows uses to associate a pinned shortcut with its windows.
+pub fn shortcut_app_user_model_id(lnk_path: &str) -> String {
+    if !lnk_path.to_ascii_lowercase().ends_with(".lnk") {
+        return String::new();
+    }
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let result = (|| -> Option<String> {
+            let wide = to_wide(lnk_path);
+            let store: IPropertyStore = SHGetPropertyStoreFromParsingName(
+                PCWSTR(wide.as_ptr()),
+                None::<&IBindCtx>,
+                GPS_DEFAULT,
+            )
+            .ok()?;
+            Some(crate::windows::prop_store_string(
+                &store,
+                &crate::launch::APP_USER_MODEL_ID,
+            ))
+        })()
+        .unwrap_or_default();
+        if com_ok {
+            CoUninitialize();
+        }
+        result
     }
 }
 

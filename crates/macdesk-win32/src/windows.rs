@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::OnceLock;
 use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_SUCCESS, FILETIME, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    CloseHandle, ERROR_SUCCESS, FILETIME, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT,
+    PROPERTYKEY, RECT, WPARAM,
 };
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED};
@@ -238,6 +239,28 @@ pub fn window_is_on_monitor(hwnd_id: isize, rect: ScreenRect) -> bool {
     unsafe { MonitorFromWindow(hwnd_from_isize(hwnd_id), MONITOR_DEFAULTTONEAREST) == monitor }
 }
 
+/// Saved restore position of a minimized window. Its live `GetWindowRect` is parked far
+/// off-screen, so Stage Wall uses this placement to decide which physical monitor owns it.
+pub fn window_restore_rect(hwnd_id: isize) -> Option<ScreenRect> {
+    let hwnd = hwnd_from_isize(hwnd_id);
+    unsafe {
+        let mut placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if GetWindowPlacement(hwnd, &mut placement).is_err() {
+            return None;
+        }
+        let rect = ScreenRect {
+            left: placement.rcNormalPosition.left,
+            top: placement.rcNormalPosition.top,
+            right: placement.rcNormalPosition.right,
+            bottom: placement.rcNormalPosition.bottom,
+        };
+        (rect.width() > 0 && rect.height() > 0).then_some(rect)
+    }
+}
+
 /// Computes the target rectangle (and maximised state) for transferring a window into `rect`'s monitor.
 fn monitor_transfer_rect(hwnd: HWND, rect: ScreenRect) -> Option<(i32, i32, i32, i32, bool)> {
     let target = monitor_handle(rect)?;
@@ -297,6 +320,25 @@ pub fn move_window_to_monitor(hwnd_id: isize, rect: ScreenRect) -> bool {
         // WPF_ASYNCWINDOWPLACEMENT avoids blocking the shell if the target owns another queue.
         placement.flags |= windows::Win32::UI::WindowsAndMessaging::WPF_ASYNCWINDOWPLACEMENT;
         IsWindowVisible(hwnd).as_bool() && SetWindowPlacement(hwnd, &placement).is_ok()
+    }
+}
+
+/// Makes a minimized/hidden window visible before an explicit Stage Wall transfer.
+/// The target cockpit only adopts visible windows, and a minimized window's off-screen
+/// `GetWindowRect` cannot supply a trustworthy monitor centre.
+pub fn reveal_window_for_transfer(hwnd_id: isize) -> bool {
+    let hwnd = hwnd_from_isize(hwnd_id);
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() || is_cloaked(hwnd) {
+            return false;
+        }
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+        }
+        IsWindowVisible(hwnd).as_bool()
     }
 }
 
@@ -375,6 +417,99 @@ pub fn window_monitor_work_area(hwnd_id: isize) -> ScreenRect {
 }
 
 static PID_EXE_CACHE: OnceLock<Mutex<HashMap<u32, (u64, String)>>> = OnceLock::new();
+
+/// App identity a window declares through the Windows `AppUserModel` shell properties.
+/// These are the same properties Explorer uses to group windows with pinned apps.
+#[derive(Debug, Clone, Default)]
+pub struct WindowAppIdentity {
+    pub app_user_model_id: String,
+    pub relaunch_exe: String,
+    pub relaunch_display_name: String,
+}
+
+pub(crate) fn prop_store_string(store: &IPropertyStore, key: &PROPERTYKEY) -> String {
+    unsafe {
+        let Ok(mut value) = store.GetValue(key) else {
+            return String::new();
+        };
+        let result = match PropVariantToStringAlloc(&value) {
+            Ok(text) => {
+                let s = text.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(text.0.cast()));
+                s
+            }
+            Err(_) => String::new(),
+        };
+        let _ = PropVariantClear(&mut value);
+        result
+    }
+}
+
+/// Extracts the executable path from a Windows `RelaunchCommand`.
+/// Handles quoted commands with arguments, unquoted commands that end at `.exe`
+/// (Steam declares `C:\Program Files (x86)\Steam\steam.exe` with spaces and no quotes),
+/// and `%ENV%` references.
+pub fn relaunch_command_exe(command: &str) -> String {
+    let command = command.trim();
+    if command.is_empty() {
+        return String::new();
+    }
+    let raw = if let Some(rest) = command.strip_prefix('"') {
+        match rest.find('"') {
+            Some(end) => rest[..end].trim(),
+            None => return String::new(),
+        }
+    } else {
+        let lower = command.to_ascii_lowercase();
+        if let Some(pos) = lower.find(".exe") {
+            let end = pos + 4;
+            let boundary = command[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace());
+            if boundary {
+                command[..end].trim()
+            } else {
+                command.split_whitespace().next().unwrap_or("").trim()
+            }
+        } else {
+            command.split_whitespace().next().unwrap_or("").trim()
+        }
+    };
+    crate::icons::expand_env_vars(raw)
+}
+
+/// Reads `AppUserModel.ID`, `RelaunchCommand` and its display name from a top-level window.
+pub fn window_app_identity(hwnd_id: isize) -> WindowAppIdentity {
+    let hwnd = hwnd_from_isize(hwnd_id);
+    if hwnd.0.is_null() {
+        return WindowAppIdentity::default();
+    }
+    unsafe {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let identity = (|| {
+            let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
+            let app_user_model_id =
+                prop_store_string(&store, &crate::launch::APP_USER_MODEL_ID);
+            let command =
+                prop_store_string(&store, &crate::launch::APP_USER_MODEL_RELAUNCH_COMMAND);
+            let relaunch_display_name = prop_store_string(
+                &store,
+                &crate::launch::APP_USER_MODEL_RELAUNCH_DISPLAY_NAME,
+            );
+            Some(WindowAppIdentity {
+                app_user_model_id,
+                relaunch_exe: relaunch_command_exe(&command),
+                relaunch_display_name,
+            })
+        })()
+        .unwrap_or_default();
+        if initialized {
+            CoUninitialize();
+        }
+        identity
+    }
+}
 
 pub(crate) fn packaged_frame_app_id(frame: HWND) -> Option<String> {
     // The shell property survives minimization, when the CoreWindow can detach from its frame.
@@ -531,6 +666,9 @@ pub fn foreground_window_geom_sig() -> (isize, i32, i32, i32, i32, bool, u32) {
 struct StageConfinementState {
     /// Mounted HWND -> allowed physical visible slot (`ScreenRect`) inside Stage Wall's golden frame
     slots: HashMap<isize, ScreenRect>,
+    /// Per-cockpit owner maps (primary=0, each secondary monitor has its own stable owner id) so
+    /// multiple Stage Walls can coexist without one screen's restore clearing another's slots.
+    owners: HashMap<usize, HashMap<isize, ScreenRect>>,
     /// HWNDs currently inside an interactive Win32 mouse drag/resize (`MOVESIZESTART..MOVESIZEEND`)
     in_movesize: HashSet<isize>,
     /// Anti-oscillation cache `(last_observed_vis, slot)` so apps with `ptMinTrackSize > slot` never loop
@@ -542,6 +680,7 @@ fn stage_confinement() -> &'static Mutex<StageConfinementState> {
     STATE.get_or_init(|| {
         Mutex::new(StageConfinementState {
             slots: HashMap::new(),
+            owners: HashMap::new(),
             in_movesize: HashSet::new(),
             last_enforced: HashMap::new(),
         })
@@ -576,44 +715,53 @@ pub fn rect_escapes_slot(vis: ScreenRect, slot: ScreenRect, tol: i32) -> bool {
         || vis.bottom > slot.bottom + tol
 }
 
-/// Updates the active Stage Wall real-window confinement map (`mounted_hwnd -> physical slot`)
+fn rebuild_stage_confined_slots(st: &mut StageConfinementState) {
+    st.slots.clear();
+    for owner_slots in st.owners.values() {
+        st.slots.extend(owner_slots.iter().map(|(&h, &r)| (h, r)));
+    }
+    st.in_movesize.retain(|h| st.slots.contains_key(h));
+    st.last_enforced
+        .retain(|h, (_, prev_slot)| st.slots.get(h) == Some(prev_slot));
+    STAGE_CONFINEMENT_ACTIVE.store(!st.slots.is_empty(), Ordering::Release);
+}
+
+/// Updates one Stage Wall owner's real-window confinement map (`mounted_hwnd -> physical slot`)
 /// and notifies `macdesk-win-hook` to attach/detach per-PID `EVENT_OBJECT_LOCATIONCHANGE` hooks!
-pub fn set_stage_confined_slots(mounted: &HashMap<isize, ScreenRect>) {
+pub fn set_stage_confined_slots(owner: usize, mounted: &HashMap<isize, ScreenRect>) {
     let mut st = stage_confinement().lock();
-    let StageConfinementState {
-        slots,
-        in_movesize,
-        last_enforced,
-    } = &mut *st;
-    slots.clear();
-    slots.extend(mounted.iter().map(|(&h, &r)| (h, r)));
-    in_movesize.retain(|h| slots.contains_key(h));
-    last_enforced.retain(|h, (_, prev_slot)| slots.get(h) == Some(prev_slot));
-    STAGE_CONFINEMENT_ACTIVE.store(!slots.is_empty(), Ordering::Release);
+    if mounted.is_empty() {
+        st.owners.remove(&owner);
+    } else {
+        st.owners.insert(owner, mounted.clone());
+    }
+    rebuild_stage_confined_slots(&mut st);
     drop(st);
     notify_stage_hook_thread();
 }
 
 /// Removes a single HWND from confinement BEFORE restoring its desktop `WINDOWPLACEMENT`.
-pub fn remove_stage_confined_slot(hwnd_id: isize) {
+pub fn remove_stage_confined_slot(owner: usize, hwnd_id: isize) {
     let mut st = stage_confinement().lock();
-    st.slots.remove(&hwnd_id);
+    if let Some(owner_slots) = st.owners.get_mut(&owner) {
+        owner_slots.remove(&hwnd_id);
+        if owner_slots.is_empty() {
+            st.owners.remove(&owner);
+        }
+    }
     st.in_movesize.remove(&hwnd_id);
     st.last_enforced.remove(&hwnd_id);
-    STAGE_CONFINEMENT_ACTIVE.store(!st.slots.is_empty(), Ordering::Release);
+    rebuild_stage_confined_slots(&mut st);
     drop(st);
     notify_stage_hook_thread();
 }
 
-/// Clears all Stage Wall confinement slots BEFORE restoring windows on cockpit exit/drop.
-pub fn clear_stage_confined_slots() {
-    STAGE_CONFINEMENT_ACTIVE.store(false, Ordering::Release);
-    {
-        let mut st = stage_confinement().lock();
-        st.slots.clear();
-        st.in_movesize.clear();
-        st.last_enforced.clear();
-    }
+/// Clears one Stage Wall owner's confinement slots BEFORE restoring windows on cockpit exit/drop.
+pub fn clear_stage_confined_slots(owner: usize) {
+    let mut st = stage_confinement().lock();
+    st.owners.remove(&owner);
+    rebuild_stage_confined_slots(&mut st);
+    drop(st);
     notify_stage_hook_thread();
 }
 
@@ -1055,8 +1203,8 @@ pub fn is_known_main_app_class(cls: &str) -> bool {
         || cls.ends_with("QWindowOwnDCIcon")
 }
 
-/// Maps known tray-resident IM / chat executable stems to a canonical app group key so Stage Wall
-/// can surface running background WeChat / QQ / DingTalk / Feishu windows without duplicating visible ones.
+/// Maps known tray-resident IM / chat executable stems to a canonical app group key so a tray-icon
+/// click can wake the app's existing process instead of launching a duplicate instance.
 pub fn tray_chat_group_for_exe_path(exe_path: &str) -> Option<&'static str> {
     let stem = std::path::Path::new(exe_path)
         .file_stem()
@@ -1075,6 +1223,186 @@ pub fn tray_chat_group_for_exe_path(exe_path: &str) -> Option<&'static str> {
         "slack" => Some("slack"),
         _ => None,
     }
+}
+
+/// A background-resident chat entry offered as a one-click wake icon in Stage Wall's top HUD.
+/// These are deliberately NOT window cards and never enter the cockpit window list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundChatApp {
+    pub group: &'static str,
+    pub app_name: &'static str,
+    pub exe_path: String,
+}
+
+/// Chat applications in v1.7.2's tray-wake scope keep a Stage Wall top-bar wake icon.
+/// Ordinary tray-resident utilities (Steam, FanControl, Everything, ...) stay exclusively
+/// in the system tray.
+pub fn stage_tray_wake_chat(exe_path: &str) -> Option<(&'static str, &'static str)> {
+    match tray_chat_group_for_exe_path(exe_path)? {
+        "wechat" => Some(("wechat", "微信")),
+        "qq" => Some(("qq", "QQ")),
+        "tim" => Some(("tim", "TIM")),
+        "dingtalk" => Some(("dingtalk", "钉钉")),
+        "feishu" => Some(("feishu", "飞书")),
+        "wxwork" => Some(("wxwork", "企业微信")),
+        "telegram" => Some(("telegram", "Telegram")),
+        "discord" => Some(("discord", "Discord")),
+        "slack" => Some(("slack", "Slack")),
+        _ => None,
+    }
+}
+
+/// Display order of Stage Wall's top-bar background chat icons (matches v1.7.2's chat scope).
+pub fn stage_tray_wake_rank(group: &str) -> u8 {
+    match group {
+        "wechat" => 0,
+        "qq" => 1,
+        "tim" => 2,
+        "dingtalk" => 3,
+        "feishu" => 4,
+        "wxwork" => 5,
+        "telegram" => 6,
+        "discord" => 7,
+        "slack" => 8,
+        _ => u8::MAX,
+    }
+}
+
+/// Discovers hidden (`SW_HIDE`) main windows for background-resident chat apps whose group
+/// has no visible window in `visible_windows`. Feeds Stage Wall's top wake icons only.
+pub fn scan_background_tray_chat_apps(visible_windows: &[WindowInfo]) -> Vec<BackgroundChatApp> {
+    let mut visible_groups: HashSet<&'static str> = HashSet::new();
+    for w in visible_windows {
+        if let Some((group, _)) = stage_tray_wake_chat(&w.exe_path) {
+            visible_groups.insert(group);
+        }
+    }
+
+    struct Ctx {
+        self_pid: u32,
+        visible_groups: HashSet<&'static str>,
+        pid_exe_cache: HashMap<u32, String>,
+        best_by_group: HashMap<&'static str, (i32, BackgroundChatApp)>,
+    }
+
+    unsafe extern "system" fn enum_hidden_cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        unsafe {
+            let ctx = &mut *(lp.0 as *mut Ctx);
+            if IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            if (style & WS_CHILD.0) != 0 {
+                return BOOL(1);
+            }
+            // Fast pre-filter before any process query: most hidden HWNDs are 0x0 helpers.
+            let iconic = IsIconic(hwnd).as_bool();
+            let mut rc = RECT::default();
+            let (rw, rh) = if GetWindowRect(hwnd, &mut rc).is_ok() {
+                ((rc.right - rc.left).max(0), (rc.bottom - rc.top).max(0))
+            } else {
+                (0, 0)
+            };
+            if !iconic && (rw < 240 || rh < 160) {
+                return BOOL(1);
+            }
+
+            let cls = get_window_class(hwnd);
+            let cls_low = cls.to_ascii_lowercase();
+            if cls_low.contains("trayicon")
+                || cls_low.contains("messageonly")
+                || cls_low.contains("tooltip")
+                || cls_low == "ime"
+                || cls_low == "msctfime ui"
+                || cls_low == "gdi+ hook window class"
+            {
+                return BOOL(1);
+            }
+
+            let known_cls = is_known_main_app_class(&cls);
+            let has_cap = (style & WS_CAPTION.0) == WS_CAPTION.0;
+            let has_sysmenu = (style & WS_SYSMENU.0) != 0;
+            if !known_cls && !(has_cap && has_sysmenu) {
+                return BOOL(1);
+            }
+
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == ctx.self_pid {
+                return BOOL(1);
+            }
+            let exe = ctx
+                .pid_exe_cache
+                .entry(pid)
+                .or_insert_with(|| query_exe_path(pid))
+                .clone();
+            let Some((group, app_name)) = stage_tray_wake_chat(&exe) else {
+                return BOOL(1);
+            };
+            if ctx.visible_groups.contains(group) {
+                return BOOL(1);
+            }
+
+            let title = get_window_title(hwnd);
+            if matches!(
+                title.as_str(),
+                "Default IME" | "MSCTFIME UI" | "GDI+ Window" | "Program Manager"
+            ) {
+                return BOOL(1);
+            }
+            if !hidden_main_window_is_safe(&cls, &title) {
+                return BOOL(1);
+            }
+
+            let mut score = 100i32;
+            if known_cls {
+                score += 3_000;
+            }
+            if !title.is_empty() {
+                score += 800;
+            }
+            if has_cap && has_sysmenu {
+                score += 700;
+            }
+            if matches!(cls.as_str(), "WeChatMainWndForPC" | "mmui::MainWindow") {
+                score += 1_500;
+            }
+            let area_bonus = ((rw as i64 * rh as i64).min(2_000_000) / 2_000) as i32;
+            score += area_bonus;
+
+            let replace = ctx
+                .best_by_group
+                .get(group)
+                .is_none_or(|(best_s, _)| score > *best_s);
+            if replace {
+                ctx.best_by_group.insert(
+                    group,
+                    (
+                        score,
+                        BackgroundChatApp {
+                            group,
+                            app_name,
+                            exe_path: exe,
+                        },
+                    ),
+                );
+            }
+            BOOL(1)
+        }
+    }
+
+    let mut ctx = Ctx {
+        self_pid: unsafe { GetCurrentProcessId() },
+        visible_groups,
+        pid_exe_cache: HashMap::new(),
+        best_by_group: HashMap::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_hidden_cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    let mut out: Vec<BackgroundChatApp> = ctx.best_by_group.into_values().map(|(_, app)| app).collect();
+    out.sort_by_key(|app| stage_tray_wake_rank(app.group));
+    out
 }
 
 fn fullscreen_geometry(rect: ScreenRect, monitor: ScreenRect, maximized: bool, style: u32) -> bool {
@@ -1363,7 +1691,20 @@ pub fn scan_desktop_windows(
                 }
             }
 
-            let app_name = if frame { title.clone() } else { friendly_app_name(&exe_path, &title) };
+            // Windows' own AppUserModel declarations identify which app a window belongs to
+            // and what to pin/relaunch, even when the visible window is hosted by a helper exe.
+            let identity = window_app_identity(hid);
+            let declared_name = identity.relaunch_display_name.trim();
+            let declared_name_is_literal = !declared_name.is_empty()
+                && !declared_name.starts_with('@')
+                && !declared_name.to_ascii_lowercase().starts_with("ms-resource:");
+            let app_name = if frame {
+                title.clone()
+            } else if declared_name_is_literal {
+                declared_name.to_string()
+            } else {
+                friendly_app_name(&exe_path, &title)
+            };
 
             ctx.windows.push(WindowInfo {
                 hwnd: hid,
@@ -1371,6 +1712,8 @@ pub fn scan_desktop_windows(
                 title,
                 exe_path,
                 app_name,
+                relaunch_exe: identity.relaunch_exe,
+                app_user_model_id: identity.app_user_model_id,
                 minimized,
                 maximized,
                 rect,
@@ -1449,153 +1792,6 @@ pub fn scan_desktop_windows(
         foreground_overlaps_menubar: ctx.foreground_overlaps_menubar,
         dock_overlapped: ctx.dock_overlapped,
     }
-}
-
-/// Discovers running background tray-hidden (`SW_HIDE`) main windows for IM / chat apps
-/// (WeChat 3.x / Weixin 4.0, QQ NT, TIM, DingTalk, Feishu, WXWork, Telegram, Discord, Slack)
-/// that are NOT already represented in `visible_windows`, so Stage Wall can display and wake them
-/// into live interactive real windows on click without cluttering the desktop or Dock!
-pub fn scan_tray_hidden_stage_windows(visible_windows: &[WindowInfo]) -> Vec<WindowInfo> {
-    let mut visible_groups: HashSet<&'static str> = HashSet::new();
-    for w in visible_windows {
-        if let Some(g) = tray_chat_group_for_exe_path(&w.exe_path) {
-            visible_groups.insert(g);
-        }
-    }
-
-    struct Ctx {
-        self_pid: u32,
-        visible_groups: HashSet<&'static str>,
-        pid_exe_cache: HashMap<u32, String>,
-        best_by_group: HashMap<&'static str, (i32, WindowInfo)>,
-    }
-
-    unsafe extern "system" fn enum_hidden_cb(hwnd: HWND, lp: LPARAM) -> BOOL {
-        unsafe {
-            let ctx = &mut *(lp.0 as *mut Ctx);
-            if IsWindowVisible(hwnd).as_bool() {
-                return BOOL(1);
-            }
-            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-            if (style & WS_CHILD.0) != 0 {
-                return BOOL(1);
-            }
-            // Fast pre-filter BEFORE any OpenProcess / QueryFullProcessImageNameW syscall!
-            // 98% of hidden HWNDs are 0x0 message-only/COM/IME helpers -> rejected in <1us!
-            let iconic = IsIconic(hwnd).as_bool();
-            let mut rc = RECT::default();
-            let (rw, rh) = if GetWindowRect(hwnd, &mut rc).is_ok() {
-                ((rc.right - rc.left).max(0), (rc.bottom - rc.top).max(0))
-            } else {
-                (0, 0)
-            };
-            if !iconic && (rw < 240 || rh < 160) {
-                return BOOL(1);
-            }
-
-            let cls = get_window_class(hwnd);
-            let cls_low = cls.to_ascii_lowercase();
-            if cls_low.contains("trayicon")
-                || cls_low.contains("messageonly")
-                || cls_low.contains("tooltip")
-                || cls_low == "ime"
-                || cls_low == "msctfime ui"
-                || cls_low == "gdi+ hook window class"
-            {
-                return BOOL(1);
-            }
-
-            let known_cls = is_known_main_app_class(&cls);
-            let has_cap = (style & WS_CAPTION.0) == WS_CAPTION.0;
-            let has_sysmenu = (style & WS_SYSMENU.0) != 0;
-            if !known_cls && !(has_cap && has_sysmenu) {
-                return BOOL(1);
-            }
-
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid == 0 || pid == ctx.self_pid {
-                return BOOL(1);
-            }
-            let exe = ctx
-                .pid_exe_cache
-                .entry(pid)
-                .or_insert_with(|| query_exe_path(pid))
-                .clone();
-            let Some(group) = tray_chat_group_for_exe_path(&exe) else {
-                return BOOL(1);
-            };
-            if ctx.visible_groups.contains(group) {
-                return BOOL(1);
-            }
-
-            let title = get_window_title(hwnd);
-            if matches!(
-                title.as_str(),
-                "Default IME" | "MSCTFIME UI" | "GDI+ Window" | "Program Manager"
-            ) {
-                return BOOL(1);
-            }
-            if !hidden_main_window_is_safe(&cls, &title) {
-                return BOOL(1);
-            }
-
-            let mut score = 100i32;
-            if known_cls {
-                score += 3_000;
-            }
-            if !title.is_empty() {
-                score += 800;
-            }
-            if has_cap && has_sysmenu {
-                score += 700;
-            }
-            if matches!(cls.as_str(), "WeChatMainWndForPC" | "mmui::MainWindow") {
-                score += 1_500;
-            }
-            let area_bonus = ((rw as i64 * rh as i64).min(2_000_000) / 2_000) as i32;
-            score += area_bonus;
-
-            let app_name = friendly_app_name(&exe, &title);
-            let display_title = if title.is_empty() {
-                format!("{app_name} (后台托盘)")
-            } else {
-                title
-            };
-            let info = WindowInfo {
-                hwnd: hwnd_to_isize(hwnd),
-                pid,
-                title: display_title,
-                exe_path: exe,
-                app_name,
-                minimized: true,
-                maximized: false,
-                rect: None,
-                is_active: false,
-            };
-            let replace = ctx
-                .best_by_group
-                .get(group)
-                .is_none_or(|(best_s, _)| score > *best_s);
-            if replace {
-                ctx.best_by_group.insert(group, (score, info));
-            }
-            BOOL(1)
-        }
-    }
-
-    let mut ctx = Ctx {
-        self_pid: unsafe { GetCurrentProcessId() },
-        visible_groups,
-        pid_exe_cache: HashMap::new(),
-        best_by_group: HashMap::new(),
-    };
-    unsafe {
-        let _ = EnumWindows(Some(enum_hidden_cb), LPARAM(&mut ctx as *mut Ctx as isize));
-    }
-    let mut out: Vec<WindowInfo> = ctx.best_by_group.into_values().map(|(_, w)| w).collect();
-    out.sort_by(|a, b| a.app_name.cmp(&b.app_name));
-    out
 }
 
 pub fn is_window_foreground(hwnd_id: isize) -> bool {
@@ -3956,6 +4152,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn relaunch_command_extracts_exe_for_quoted_unquoted_and_arg_forms() {
+        assert_eq!(
+            relaunch_command_exe(r"C:\Program Files (x86)\Steam\steam.exe"),
+            r"C:\Program Files (x86)\Steam\steam.exe",
+            "Steam's unquoted RelaunchCommand keeps the whole path including spaces"
+        );
+        assert_eq!(
+            relaunch_command_exe(
+                r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --profile-directory=Default"#
+            ),
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+        );
+        assert_eq!(
+            relaunch_command_exe(r"C:\Apps\Tool.exe --flag value"),
+            r"C:\Apps\Tool.exe"
+        );
+        assert_eq!(relaunch_command_exe("   "), "");
+        assert_eq!(relaunch_command_exe(r#""unterminated"#), "");
+    }
+
+    #[test]
     fn fullscreen_detection_rejects_normal_maximize_and_secondary_monitor_windows() {
         let monitor = ScreenRect {
             left: 0,
@@ -4045,6 +4262,65 @@ mod tests {
                 assert!(!unsafe { IsWindowVisible(hwnd).as_bool() });
                 unsafe { DestroyWindow(hwnd).unwrap() };
             }
+        }
+    }
+
+    #[test]
+    fn stage_z_sync_lowers_a_topmost_backdrop_below_its_mounted_windows() {
+        use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
+
+        let _test = RESTORE_TEST.lock();
+        unsafe {
+            let class = to_wide("STATIC");
+            let make = |x: i32, y: i32| {
+                CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    PCWSTR(class.as_ptr()),
+                    PCWSTR::null(),
+                    WS_OVERLAPPEDWINDOW,
+                    x,
+                    y,
+                    260,
+                    180,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let real = make(40, 40);
+            let stage = make(100, 100);
+            let _ = ShowWindow(real, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(stage, SW_SHOWNOACTIVATE);
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            // Put the backdrop on top of its real window on purpose (simulates activating it).
+            let _ = SetWindowPos(real, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+            let _ = SetWindowPos(real, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            let _ = SetWindowPos(stage, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+            let _ = SetWindowPos(stage, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            let is_above = |upper: HWND, lower: HWND| {
+                let Ok(mut cur) = GetTopWindow(None) else {
+                    return false;
+                };
+                while !cur.0.is_null() && cur != lower {
+                    if cur == upper {
+                        return true;
+                    }
+                    match GetWindow(cur, GW_HWNDNEXT) {
+                        Ok(next) => cur = next,
+                        Err(_) => break,
+                    }
+                }
+                false
+            };
+            assert!(is_above(stage, real), "fixture: backdrop must start above real window");
+
+            sync_stage_below_real_windows(hwnd_to_isize(stage), &[hwnd_to_isize(real)]);
+
+            assert!(is_above(real, stage), "backdrop must be lowered behind its mounted window");
+            let _ = DestroyWindow(stage);
+            let _ = DestroyWindow(real);
         }
     }
 
@@ -4368,6 +4644,49 @@ mod tests {
             tray_chat_group_for_exe_path(r"D:\qq\QQEX.exe"),
             None
         );
+
+        // Stage Wall top-bar wake icons follow v1.7.2's chat application scope.
+        assert_eq!(
+            stage_tray_wake_chat(r"D:\Tencent\Weixin\Weixin.exe"),
+            Some(("wechat", "微信"))
+        );
+        assert_eq!(
+            stage_tray_wake_chat(r"C:\Program Files\Tencent\WeChat\WeChat.exe"),
+            Some(("wechat", "微信"))
+        );
+        assert_eq!(
+            stage_tray_wake_chat(r"D:\qq\QQ.exe"),
+            Some(("qq", "QQ"))
+        );
+        assert_eq!(
+            stage_tray_wake_chat(r"C:\Apps\Discord.exe"),
+            Some(("discord", "Discord"))
+        );
+        assert_eq!(
+            stage_tray_wake_chat(r"D:\Telegram\Telegram.exe"),
+            Some(("telegram", "Telegram"))
+        );
+        assert_eq!(stage_tray_wake_chat(r"D:\qq\TIM.exe"), Some(("tim", "TIM")));
+        assert_eq!(
+            stage_tray_wake_chat(r"C:\Apps\DingTalk.exe"),
+            Some(("dingtalk", "钉钉"))
+        );
+        assert_eq!(
+            stage_tray_wake_chat(r"C:\Apps\Feishu.exe"),
+            Some(("feishu", "飞书"))
+        );
+        assert_eq!(
+            stage_tray_wake_chat(r"C:\Apps\WXWork.exe"),
+            Some(("wxwork", "企业微信"))
+        );
+        assert_eq!(
+            stage_tray_wake_chat(r"C:\Apps\Slack.exe"),
+            Some(("slack", "Slack"))
+        );
+        assert_eq!(stage_tray_wake_chat(r"C:\Apps\Steam.exe"), None);
+        assert!(stage_tray_wake_rank("wechat") < stage_tray_wake_rank("qq"));
+        assert!(stage_tray_wake_rank("qq") < stage_tray_wake_rank("discord"));
+        assert_eq!(stage_tray_wake_rank("steam"), u8::MAX);
     }
 
     #[test]

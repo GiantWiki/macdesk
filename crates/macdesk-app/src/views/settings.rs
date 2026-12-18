@@ -320,6 +320,11 @@ impl SettingsView {
         (unscrolled_bottom - workspace_bottom + 6.0).max(0.0)
     }
 
+    /// Tabs whose form is taller than the workspace reuse the scrollable-form machinery.
+    fn form_scroll_tab(tab: usize) -> bool {
+        matches!(tab, 0 | 6)
+    }
+
     /// The window is a borderless popup, so it lays itself out at its real logical
     /// size (content_scale stays 1.0) and clamps to the current monitor's work area.
     /// Maximizing fills the work area; restoring brings back `normal_size`.
@@ -499,7 +504,7 @@ impl SettingsView {
                         self.dirty = true;
                     }
                     let step = -(delta as f32 / 120.0) * 56.0;
-                    if self.active_tab == 0 && self.quick_max_scroll > 0.0 {
+                    if Self::form_scroll_tab(self.active_tab) && self.quick_max_scroll > 0.0 {
                         self.quick_scroll = (self.quick_scroll + step).clamp(0.0, self.quick_max_scroll);
                         self.dirty = true;
                     } else if self.active_tab == 1 && self.wall_max_scroll > 0.0 {
@@ -584,7 +589,7 @@ impl SettingsView {
                     } else {
                         // Controls in the quick-settings form are laid out in scrolled
                         // screen coordinates; only the visible viewport is interactive.
-                        let clip = (self.active_tab == 0).then(|| self.quick_viewport());
+                        let clip = Self::form_scroll_tab(self.active_tab).then(|| self.quick_viewport());
                         let hit_idx = self
                             .hits
                             .iter()
@@ -649,7 +654,7 @@ impl SettingsView {
                     // Window edge resize (the borderless popup has no native sizing frame).
                     // The quick-settings scrollbar is grabbed from a wider invisible lane before
                     // window resizing so the tiny painted thumb is easy to drag to the very end.
-                    if self.active_tab == 0 && self.quick_max_scroll > 0.0 {
+                    if Self::form_scroll_tab(self.active_tab) && self.quick_max_scroll > 0.0 {
                         if let Some(track @ (top, height, thumb_h)) = self.quick_scroll_track {
                             let lane = RectF::new(self.quick_viewport().right() - 10.0, top - 4.0, 18.0, height + 8.0);
                             if lane.contains(x, y) {
@@ -710,7 +715,7 @@ impl SettingsView {
                     }
 
                     // Sliders
-                    let clip = (self.active_tab == 0).then(|| self.quick_viewport());
+                    let clip = Self::form_scroll_tab(self.active_tab).then(|| self.quick_viewport());
                     let can_hit_slider = |rect: RectF| {
                         rect.contains(x, y) && clip.map_or(true, |v| v.contains(x, y))
                     };
@@ -931,6 +936,9 @@ impl SettingsView {
             "aiQuota.enabled" => cfg.ai_quota.enabled = !cfg.ai_quota.enabled,
             "aiQuota.showInMenuBar" => cfg.ai_quota.show_in_menu_bar = !cfg.ai_quota.show_in_menu_bar,
             "stageWall.showInMenuBar" => cfg.stage_wall.show_in_menu_bar = !cfg.stage_wall.show_in_menu_bar,
+            "stageWall.secondaryEnabled" => {
+                cfg.stage_wall.secondary_enabled = !cfg.stage_wall.secondary_enabled;
+            }
             "nightShift.enabled" => actions.push(AppAction::ToggleNightShift),
             "hotCorners.enabled" => cfg.hot_corners.enabled = !cfg.hot_corners.enabled,
             "keys.interceptWinA" => cfg.keys.intercept_win_a = !cfg.keys.intercept_win_a,
@@ -1032,6 +1040,15 @@ impl SettingsView {
                 actions.push(AppAction::RefreshAll);
             }
             "aiQuota.compactMode" => cfg.ai_quota.compact_mode = val,
+            "stageWall.focusColumns" => {
+                cfg.stage_wall.focus_columns = if val == "double" { "double" } else { "single" }.into();
+            }
+            "stageWall.focusHeroSide" => {
+                cfg.stage_wall.focus_hero_side = if val == "right" { "right" } else { "left" }.into();
+            }
+            "stageWall.focusHeroVertical" => {
+                cfg.stage_wall.focus_hero_vertical = if val == "bottom" { "bottom" } else { "top" }.into();
+            }
             "island.placement" => cfg.island.placement = val,
             "keys.winKeyAction" => cfg.keys.win_key_action = val,
             "updates.mirror" => cfg.updates.mirror = val,
@@ -1596,7 +1613,7 @@ impl SettingsView {
             let mut fb = FormBuilder {
                 c,
                 content,
-                row_y: content.y + 92.0 - if active_tab == 0 { quick_scroll } else { 0.0 },
+                row_y: content.y + 92.0 - if Self::form_scroll_tab(active_tab) { quick_scroll } else { 0.0 },
                 compact_spacing: 48.0,
                 theme,
                 // Form controls already use the scrolled `row_y`, so the pointer must be
@@ -2550,6 +2567,33 @@ impl SettingsView {
                     let ai_mode = if cfg.ai_quota.show_used_pct { "used" } else { "remaining" };
                     fb.add_choices("额度百分比显示模式", ai_mode, "aiQuota.displayMode", &[("显示剩余%", "remaining"), ("显示已用%", "used")]);
                     fb.add_toggle("在菜单栏显示台前调度入口", "一键打开 Stage Wall 实时窗口驾驶舱", cfg.stage_wall.show_in_menu_bar, "stageWall.showInMenuBar");
+                    let focus_cols = if cfg.stage_wall.focus_columns == "double" { "double" } else { "single" };
+                    fb.add_choices(
+                        "聚焦右栏排布",
+                        focus_cols,
+                        "stageWall.focusColumns",
+                        &[("单排·满后滚动", "single"), ("双排·超单排展开", "double")],
+                    );
+                    let hero_side = if cfg.stage_wall.focus_hero_side == "right" { "right" } else { "left" };
+                    fb.add_choices(
+                        "横屏聚焦主窗位置",
+                        hero_side,
+                        "stageWall.focusHeroSide",
+                        &[("主窗在左", "left"), ("主窗在右", "right")],
+                    );
+                    let hero_vertical = if cfg.stage_wall.focus_hero_vertical == "bottom" { "bottom" } else { "top" };
+                    fb.add_choices(
+                        "竖屏聚焦主窗位置",
+                        hero_vertical,
+                        "stageWall.focusHeroVertical",
+                        &[("主窗在上", "top"), ("主窗在下", "bottom")],
+                    );
+                    fb.add_toggle(
+                        "副屏也进入台前模式",
+                        "横屏可左右、竖屏可上下；卡片顶部可一键把窗口送到另一块屏",
+                        cfg.stage_wall.secondary_enabled,
+                        "stageWall.secondaryEnabled",
+                    );
 
                     // API Relay / Official Billing Balance Manager
                     let hdr_y = fb.row_y + 4.0;
@@ -2616,6 +2660,22 @@ impl SettingsView {
                             ry += 44.0;
                         }
                     }
+                    let content_bottom = fb.row_y + quick_scroll + 56.0;
+                    quick_max_scroll = Self::quick_scroll_limit(content_bottom, workspace.bottom());
+                    if quick_max_scroll > 0.5 {
+                        let track = RectF::new(workspace.right() - 8.0, workspace.y + 8.0, 4.0, workspace.h - 16.0);
+                        c.fill_rounded_rect(track, 2.0, theme.text_muted.with_alpha(0.18));
+                        let thumb_h = (track.h * (workspace.h / content_bottom).clamp(0.15, 1.0)).max(24.0).min(track.h);
+                        let ty = track.y + (track.h - thumb_h) * (quick_scroll / quick_max_scroll).clamp(0.0, 1.0);
+                        let dragging = self.quick_scroll_drag.is_some();
+                        c.fill_rounded_rect(
+                            RectF::new(track.x, ty, track.w, thumb_h),
+                            2.0,
+                            theme.accent.with_alpha(if dragging { 0.95 } else { 0.75 }),
+                        );
+                        quick_scrollbar = Some((track.y, track.h, thumb_h));
+                    }
+                    quick_hit_end = fb.hits.len();
                 }
                 7 => {
                     fb.add_choices("单按 Win 键行为", &cfg.keys.win_key_action, "keys.winKeyAction", &[("快捷电源菜单", "powermenu"), ("原生开始", "none"), ("启动台", "launchpad")]);

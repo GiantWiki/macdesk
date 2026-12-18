@@ -10,6 +10,13 @@ pub struct WindowInfo {
     pub title: String,
     pub exe_path: String,
     pub app_name: String,
+    /// Canonical launch executable declared by the window via
+    /// `System.AppUserModel.RelaunchCommand`. A window hosted by a helper process
+    /// (e.g. `steamwebhelper.exe`) points back to the app's real executable.
+    pub relaunch_exe: String,
+    /// `System.AppUserModel.ID` declared by the window (if any), used to match
+    /// pinned shortcuts/AppUserModel identities the way the Windows taskbar does.
+    pub app_user_model_id: String,
     pub minimized: bool,
     pub maximized: bool,
     pub rect: Option<ScreenRect>,

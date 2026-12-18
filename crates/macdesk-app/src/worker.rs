@@ -2748,11 +2748,15 @@ fn compute_window_scan_sig(scan: &WindowScanResult) -> u64 {
     for w in &scan.windows {
         w.hwnd.hash(&mut h);
         w.title.hash(&mut h);
+        w.app_name.hash(&mut h);
+        w.exe_path.hash(&mut h);
+        w.relaunch_exe.hash(&mut h);
+        w.app_user_model_id.hash(&mut h);
         w.minimized.hash(&mut h);
         w.maximized.hash(&mut h);
-        if w.maximized {
-            w.rect.map(|r| (r.left, r.top, r.right, r.bottom)).hash(&mut h);
-        }
+        // Window geometry matters to the per-monitor Stage Wall hand-off and to preview
+        // aspect ratios. Hash it for every normal window, not only maximized ones.
+        w.rect.map(|r| (r.left, r.top, r.right, r.bottom)).hash(&mut h);
         w.is_active.hash(&mut h);
     }
     h.finish()

@@ -85,6 +85,112 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
+fn secondary_stage_wall_monitors() -> Vec<ScreenRect> {
+    secondary_monitor_rects(false, false)
+        .into_iter()
+        .map(|(rect, _)| rect)
+        .collect()
+}
+
+/// Keeps secondary Stage Wall cockpits in sync with the option, primary open state and monitor
+/// topology. Existing cockpits are reused; removed monitors restore their windows cleanly.
+fn sync_secondary_stage_walls(
+    cfg: &MacDeskConfig,
+    primary_open: bool,
+    monitors: &[ScreenRect],
+    walls: &mut Vec<StageWallView>,
+    own_hwnd_set: &mut HashSet<isize>,
+    bg: &BackgroundRuntime,
+    logger: &Logger,
+) {
+    let wanted: Vec<ScreenRect> = if primary_open && cfg.stage_wall.secondary_enabled {
+        monitors.to_vec()
+    } else {
+        Vec::new()
+    };
+    let mut old = std::mem::take(walls);
+    let mut kept: Vec<StageWallView> = Vec::new();
+    for mut wall in old.drain(..) {
+        if wanted.iter().any(|m| *m == wall.monitor_rect()) {
+            kept.push(wall);
+        } else {
+            wall.close();
+            let hwnd = wall.win.hwnd_isize();
+            own_hwnd_set.remove(&hwnd);
+            bg.unregister_own_hwnd(hwnd);
+        }
+    }
+    let mut result = Vec::new();
+    for monitor in wanted {
+        if let Some(idx) = kept.iter().position(|w| w.monitor_rect() == monitor) {
+            let wall = kept.swap_remove(idx);
+            result.push(wall);
+        } else {
+            match StageWallView::new_for_monitor(monitor) {
+                Ok(mut wall) => {
+                    wall.open_with_config(cfg);
+                    let hwnd = wall.win.hwnd_isize();
+                    own_hwnd_set.insert(hwnd);
+                    bg.register_own_hwnd(hwnd);
+                    result.push(wall);
+                }
+                Err(err) => logger.warn("stage_wall", format!("无法创建副屏台前驾驶舱: {err:#}")),
+            }
+        }
+    }
+    *walls = result;
+}
+
+fn close_secondary_stage_walls(
+    walls: &mut Vec<StageWallView>,
+    own_hwnd_set: &mut HashSet<isize>,
+    bg: &BackgroundRuntime,
+) {
+    for mut wall in walls.drain(..) {
+        wall.close();
+        let hwnd = wall.win.hwnd_isize();
+        own_hwnd_set.remove(&hwnd);
+        bg.unregister_own_hwnd(hwnd);
+    }
+}
+
+/// Pairs each open cockpit with one peer monitor for its card transfer button:
+/// main → first secondary, secondary → main. With no peer wall the action is hidden.
+fn sync_stage_transfer_targets(
+    primary: &mut StageWallView,
+    secondaries: &mut [StageWallView],
+) {
+    if !primary.open {
+        return;
+    }
+    let primary_rect = primary.monitor_rect();
+    let primary_target = secondaries.first().map(|wall| wall.monitor_rect());
+    primary.set_transfer_target(primary_target);
+    for wall in secondaries.iter_mut() {
+        wall.set_transfer_target(Some(primary_rect));
+    }
+}
+
+/// After an explicit cross-monitor transfer, do not wait for the worker's next debounced
+/// snapshot: re-scan synchronously so both cockpits render the new ownership immediately.
+fn refresh_snapshot_after_stage_transfer(
+    snap: &mut AppSnapshot,
+    cfg: &MacDeskConfig,
+    own_hwnd_set: &HashSet<isize>,
+    dpi_scale: f32,
+) {
+    let dpi = dpi_scale.max(0.5);
+    let top_bar_h = if should_reserve_menubar_work_area(&cfg.menubar) {
+        (32.0 * dpi).round() as i32
+    } else {
+        0
+    };
+    let dock_zone_h = ((cfg.dock.icon_size + cfg.dock.bottom_offset + 24.0) * dpi)
+        .round() as i32;
+    let fresh = macdesk_win32::windows::scan_desktop_windows(own_hwnd_set, top_bar_h, dock_zone_h);
+    snap.windows = fresh.windows;
+}
+
 fn main() {
     if let Err(err) = run() {
         eprintln!("MacDesk Native fatal error: {err:#}");
@@ -401,6 +507,7 @@ fn run() -> anyhow::Result<()> {
     let mut popovers = PopoverHost::new(screen_w, screen_h)?;
     let mut overlays = OverlayHost::new(screen_w, screen_h)?;
     let mut stage_wall = StageWallView::new(screen_w, screen_h)?;
+    let mut secondary_stage_walls = Vec::<StageWallView>::new();
     let mut widget_gallery = WidgetGalleryView::new(screen_w, screen_h)?;
     let mut settings = SettingsView::new()?;
     settings.restore_window_size(&cfg_store.data);
@@ -814,6 +921,9 @@ fn run() -> anyhow::Result<()> {
                 DispatchMessageW(&msg);
             }
         }
+        if stage_wall.open || !secondary_stage_walls.is_empty() {
+            sync_stage_transfer_targets(&mut stage_wall, &mut secondary_stage_walls);
+        }
 
         if settings_request.take()? {
             // Apply the request before draining window events. A close or minimize in
@@ -877,6 +987,7 @@ fn run() -> anyhow::Result<()> {
                                         ow.title != nw.title
                                             || ow.app_name != nw.app_name
                                             || ow.minimized != nw.minimized
+                                            || ow.rect != nw.rect
                                     }
                                     None => true,
                                 }
@@ -1264,6 +1375,9 @@ fn run() -> anyhow::Result<()> {
                 }
                 WorkerEvent::TrayUpdated(items) => {
                     snap.tray_items = items;
+                    if stage_wall.open {
+                        stage_wall.dirty = true;
+                    }
                     if !cfg_store.data.tray.pinned_apps.is_empty() {
                         sync_pinned_gpu_keys(&mut gpu, &cfg_store.data, &snap);
                         menubar.dirty = true;
@@ -2065,6 +2179,9 @@ fn run() -> anyhow::Result<()> {
             }
             overlays.handle_events(&cfg_store.data, &snap, &mut actions);
             stage_wall.handle_events(&snap, &mut actions);
+            for wall in &mut secondary_stage_walls {
+                wall.handle_events(&snap, &mut actions);
+            }
             widget_gallery.handle_events(&mut actions);
             settings.handle_events(&mut cfg_store.data, &mut actions);
         }
@@ -2079,6 +2196,7 @@ fn run() -> anyhow::Result<()> {
         for bar in &mut secondary_menubars {
             bar.sync_tray_hover(&mut tray_hover_actions);
         }
+        stage_wall.sync_tray_hover(&snap, &mut tray_hover_actions);
         let (leaves, rest): (Vec<_>, Vec<_>) = tray_hover_actions
             .into_iter()
             .partition(|a| matches!(a, AppAction::TrayHover { entered: false, .. }));
@@ -2990,6 +3108,19 @@ fn run() -> anyhow::Result<()> {
                     overlays.close();
                     popovers.close();
                     stage_wall.toggle(&cfg_store.data);
+                    let monitors = secondary_stage_wall_monitors();
+                    sync_secondary_stage_walls(
+                        &cfg_store.data,
+                        stage_wall.open,
+                        &monitors,
+                        &mut secondary_stage_walls,
+                        &mut own_hwnd_set,
+                        &bg,
+                        &logger,
+                    );
+                    stage_wall.set_filter_to_monitor(
+                        stage_wall.open && cfg_store.data.stage_wall.secondary_enabled,
+                    );
                     if stage_wall.open {
                         bg.send(WorkerCommand::LoadDownloads);
                     }
@@ -2997,6 +3128,72 @@ fn run() -> anyhow::Result<()> {
                         "stage",
                         format!("台前驾驶舱 -> {}", if stage_wall.open { "打开" } else { "关闭" }),
                     );
+                }
+                AppAction::TransferStageWindow { hwnd, target } => {
+                    let mut source_primary = false;
+                    let mut source_secondary: Option<usize> = None;
+                    if stage_wall.release_window_for_transfer(hwnd) {
+                        source_primary = true;
+                    } else {
+                        for (index, wall) in secondary_stage_walls.iter_mut().enumerate() {
+                            if wall.release_window_for_transfer(hwnd) {
+                                source_secondary = Some(index);
+                                break;
+                            }
+                        }
+                    }
+                    if source_primary || source_secondary.is_some() {
+                        macdesk_win32::windows::reveal_window_for_transfer(hwnd);
+                        let moved = macdesk_win32::windows::move_window_to_monitor(hwnd, target)
+                            || macdesk_win32::windows::force_move_window_to_monitor(hwnd, target);
+                        if moved {
+                            macdesk_win32::windows::schedule_monitor_correction(hwnd, target);
+                            refresh_snapshot_after_stage_transfer(
+                                &mut snap,
+                                &cfg_store.data,
+                                &own_hwnd_set,
+                                menubar.win.dpi_scale,
+                            );
+                            if stage_wall.monitor_rect() == target {
+                                stage_wall.reveal_incoming_window(hwnd);
+                            }
+                            for wall in &mut secondary_stage_walls {
+                                if wall.monitor_rect() == target {
+                                    wall.reveal_incoming_window(hwnd);
+                                    break;
+                                }
+                            }
+                            logger.info(
+                                "stage",
+                                format!(
+                                    "台前窗口 hwnd={hwnd} 已送往另一块显示器 @{},{}",
+                                    target.left, target.top
+                                ),
+                            );
+                            stage_wall.dirty = true;
+                            for wall in &mut secondary_stage_walls {
+                                wall.dirty = true;
+                            }
+                            bg.send(WorkerCommand::RefreshNow);
+                        } else {
+                            if source_primary {
+                                stage_wall.cancel_transfer_handoff(hwnd);
+                            } else if let Some(index) = source_secondary {
+                                if let Some(wall) = secondary_stage_walls.get_mut(index) {
+                                    wall.cancel_transfer_handoff(hwnd);
+                                }
+                            }
+                            logger.warn(
+                                "stage",
+                                format!("台前窗口 hwnd={hwnd} 跨屏移动失败，已保留原归属"),
+                            );
+                        }
+                    } else {
+                        logger.warn(
+                            "stage",
+                            format!("台前窗口 hwnd={hwnd} 不在任何打开驾驶舱的归属表中"),
+                        );
+                    }
                 }
                 AppAction::StartColorPicker => {
                     overlays.open(ActiveOverlay::ColorPicker);
@@ -3974,6 +4171,7 @@ fn run() -> anyhow::Result<()> {
                 AppAction::SessionLocked(locked) => {
                     session_locked = locked;
                     if locked && stage_wall.open {
+                        close_secondary_stage_walls(&mut secondary_stage_walls, &mut own_hwnd_set, &bg);
                         stage_wall.close();
                     }
                     bg.set_session_locked(locked);
@@ -4025,6 +4223,7 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::EndSession => {
                     logger.info("lifecycle", "收到 Windows 关机/注销通知 (WM_ENDSESSION)，立即恢复系统状态");
+                    close_secondary_stage_walls(&mut secondary_stage_walls, &mut own_hwnd_set, &bg);
                     stage_wall.close();
                     if !is_test_run {
                         set_taskbar_guard_hidden(false);
@@ -4127,6 +4326,17 @@ fn run() -> anyhow::Result<()> {
                     }
                     if stage_wall.open {
                         stage_wall.dirty = true;
+                        stage_wall.set_filter_to_monitor(cfg_store.data.stage_wall.secondary_enabled);
+                        let monitors = secondary_stage_wall_monitors();
+                        sync_secondary_stage_walls(
+                            &cfg_store.data,
+                            true,
+                            &monitors,
+                            &mut secondary_stage_walls,
+                            &mut own_hwnd_set,
+                            &bg,
+                            &logger,
+                        );
                     }
                     if settings.open && !settings.minimized {
                         settings.dirty = true;
@@ -4202,6 +4412,7 @@ fn run() -> anyhow::Result<()> {
             popovers.close();
             overlays.close();
             if stage_wall.open {
+                close_secondary_stage_walls(&mut secondary_stage_walls, &mut own_hwnd_set, &bg);
                 stage_wall.close();
             }
             if wants_native {
@@ -4275,6 +4486,21 @@ fn run() -> anyhow::Result<()> {
                 || enable_secondary_menubar != secondary_menubar_enabled;
             let monitors = secondary_monitor_rects(hide_secondary_taskbars, enable_secondary);
             has_secondary_display = !monitors.is_empty();
+            if stage_wall.open || !secondary_stage_walls.is_empty() {
+                let wall_monitors: Vec<ScreenRect> = monitors.iter().map(|(rect, _)| *rect).collect();
+                sync_secondary_stage_walls(
+                    &cfg_store.data,
+                    stage_wall.open,
+                    &wall_monitors,
+                    &mut secondary_stage_walls,
+                    &mut own_hwnd_set,
+                    &bg,
+                    &logger,
+                );
+                if stage_wall.open {
+                    stage_wall.set_filter_to_monitor(cfg_store.data.stage_wall.secondary_enabled);
+                }
+            }
             let widget_monitor = if widgets_on_secondary {
                 monitors.first().map_or(mon_rect, |(rect, _)| *rect)
             } else {
@@ -4409,6 +4635,10 @@ fn run() -> anyhow::Result<()> {
             }
         }
 
+        if !stage_wall.open && !secondary_stage_walls.is_empty() {
+            close_secondary_stage_walls(&mut secondary_stage_walls, &mut own_hwnd_set, &bg);
+        }
+
         let media_widget_visible = !stage_wall.open
             && !session_locked
             && !snap.shell_suspended()
@@ -4439,6 +4669,9 @@ fn run() -> anyhow::Result<()> {
             any_animating |= island.tick(dt, &cfg_store.data, &snap, media_widget_visible);
         } else {
             stage_wall.tick();
+            for wall in &mut secondary_stage_walls {
+                wall.tick();
+            }
         }
         if !cfg_store.data.island.auto_lyrics {
             island.cancel_lyrics_lookup();
@@ -4603,8 +4836,19 @@ fn run() -> anyhow::Result<()> {
             rendered_any = true;
         }
         if stage_wall.dirty {
+            for wall in &mut secondary_stage_walls {
+                wall.dirty = true;
+            }
+        }
+        if stage_wall.dirty {
             stage_wall.render(&gpu, &cfg_store.data, &snap, &theme, &mut actions);
             rendered_any = true;
+        }
+        for wall in &mut secondary_stage_walls {
+            if wall.dirty {
+                wall.render(&gpu, &cfg_store.data, &snap, &theme, &mut actions);
+                rendered_any = true;
+            }
         }
         if widget_gallery.dirty {
             widget_gallery.render(&gpu, &cfg_store.data, &snap, &theme);
@@ -4635,6 +4879,7 @@ fn run() -> anyhow::Result<()> {
             || popovers.win.take_device_lost()
             || overlays.win.take_device_lost()
             || stage_wall.win.take_device_lost()
+            || secondary_stage_walls.iter_mut().any(|wall| wall.win.take_device_lost())
             || widget_gallery.win.take_device_lost()
             || settings.win.take_device_lost();
         if device_lost {
@@ -4654,6 +4899,9 @@ fn run() -> anyhow::Result<()> {
             popovers.win.drop_gpu_resources();
             overlays.win.drop_gpu_resources();
             stage_wall.drop_gpu_resources();
+            for wall in &mut secondary_stage_walls {
+                wall.drop_gpu_resources();
+            }
             widget_gallery.win.drop_gpu_resources();
             settings.win.drop_gpu_resources();
             if let Ok(new_gpu) = GpuDevice::new_with_mode(renderer_mode) {
@@ -5021,6 +5269,11 @@ fn run() -> anyhow::Result<()> {
                     if let Some(d) = stage_wall.next_deadline_ms() {
                         ms = ms.min(d);
                     }
+                    for wall in &secondary_stage_walls {
+                        if let Some(d) = wall.next_deadline_ms() {
+                            ms = ms.min(d);
+                        }
+                    }
                     if let Some((_, since, false)) = hot_corner_dwell {
                         let rem = Duration::from_millis(220).saturating_sub(since.elapsed());
                         ms = ms.min(rem.as_millis().clamp(20, 220) as u32);
@@ -5079,6 +5332,7 @@ fn run() -> anyhow::Result<()> {
 
     // 9. Graceful shutdown: unregister listeners, stop hooks/workers cleanly, restore taskbar/gamma, and reap CrashGuard!
     macdesk_win32::live_wallpaper::stop_live_wallpaper();
+    close_secondary_stage_walls(&mut secondary_stage_walls, &mut own_hwnd_set, &bg);
     stage_wall.close();
     let _ = unregister_raw_mouse_sink();
     if wts_registered {

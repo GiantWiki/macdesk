@@ -3,17 +3,18 @@ use chrono::Local;
 use macdesk_core::config::MacDeskConfig;
 use macdesk_core::dock_metrics::ScreenRect;
 use macdesk_core::stage_model::{classify_stage_window, extract_unread_badge, StageCategory};
-use macdesk_core::state::{AppSnapshot, WindowInfo};
+use macdesk_core::state::{AppSnapshot, TrayAppItem, WindowInfo};
 use macdesk_gfx::canvas::{GlassCanvas, RectF};
 use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
 use macdesk_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
 use macdesk_gfx::theme::{Color, Theme};
 use macdesk_win32::dwm_thumb::{DwmThumbManager, ThumbSlot};
 use macdesk_win32::windows::{
-    RealWindowSnapshot, clear_stage_confined_slots, focus_window, is_live_app_window,
-    mount_real_window_in_stage, remove_stage_confined_slot, restore_real_window_snapshot,
-    scan_tray_hidden_stage_windows, set_stage_confined_slots, snapshot_real_window,
-    sync_stage_below_real_windows, tray_chat_group_for_exe_path,
+    BackgroundChatApp, RealWindowSnapshot, clear_stage_confined_slots, focus_window,
+    is_live_app_window, mount_real_window_in_stage, remove_stage_confined_slot,
+    restore_real_window_snapshot, scan_background_tray_chat_apps, set_stage_confined_slots,
+    snapshot_real_window, stage_tray_wake_chat, stage_tray_wake_rank,
+    sync_stage_below_real_windows, window_restore_rect,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -50,6 +51,7 @@ enum CockpitHit {
     OpenLatestDownload(String),
     OpenAiDetail,
     RefreshAll,
+    WakeTrayApp(String),
     CardClose(isize),
     CardMinimize(isize),
     CardFocusHero(isize),
@@ -57,6 +59,7 @@ enum CockpitHit {
     CardToggleCrop(isize),
     CardToggleReal(isize),
     CardSelectViewport(isize),
+    CardTransfer(isize),
 }
 
 struct StagePalette {
@@ -150,7 +153,7 @@ fn category_sort_rank(cat: StageCategory) -> u8 {
     }
 }
 
-/// Focus-mode geometry: left 70% pinned big Hero real window + right 30% scrollable column of ALL remaining windows.
+/// Focus-mode geometry: pinned big Hero on the left + a content-sized, scrollable rail of the remaining windows on the right.
 #[derive(Debug, Clone)]
 pub struct FocusLayout {
     pub hero_rect: RectF,
@@ -160,10 +163,106 @@ pub struct FocusLayout {
     #[cfg_attr(not(test), allow(dead_code))]
     pub max_visible_side: usize,
     pub rail_total: usize,
+    /// 1 normally; 2 when the remaining windows no longer fit a single readable column.
+    pub columns: usize,
 }
 
-/// Computes Focus mode geometry: left 70% big Hero + right 30% vertical column of remaining windows.
-pub fn compute_focus_layout(area: RectF, remaining_count: usize, rail_offset: usize) -> FocusLayout {
+const FOCUS_DEFAULT_ASPECT: f32 = 16.0 / 9.0;
+const FOCUS_RAIL_HEADER_H: f32 = 24.0;
+const FOCUS_RAIL_HEADER_GAP: f32 = 6.0;
+const FOCUS_RAIL_GAP: f32 = 10.0;
+const FOCUS_COLUMN_GAP: f32 = 10.0;
+const FOCUS_MIN_CARD_H: f32 = 112.0;
+const FOCUS_MIN_CARD_W: f32 = 200.0;
+const FOCUS_MAX_CARD_H: f32 = 260.0;
+const FOCUS_RAIL_MAX_FRACTION: f32 = 0.42;
+const FOCUS_SINGLE_MAX_VISIBLE: usize = 7;
+const FOCUS_GRID_MAX_ROWS: usize = 7;
+const FOCUS_SIDE_HEADER_H: f32 = 28.0;
+const FOCUS_SIDE_VP_PAD: f32 = 5.0;
+/// Content aspect ratio (`w / h`) of a real window, used to size Focus-mode rail cards so
+/// DWM live thumbnails are not letterboxed inside a much wider slot. Falls back to 16:9 for
+/// minimized/uninitialized windows whose saved rect is unusable.
+pub fn focus_window_aspect(win: &WindowInfo) -> f32 {
+    let Some(rect) = win.rect else {
+        return FOCUS_DEFAULT_ASPECT;
+    };
+    let w = rect.width() as f32;
+    let h = rect.height() as f32;
+    if w.is_finite()
+        && h.is_finite()
+        && w >= 160.0
+        && h >= 120.0
+        && w <= 16384.0
+        && h <= 16384.0
+    {
+        (w / h).clamp(0.35, 5.0)
+    } else {
+        FOCUS_DEFAULT_ASPECT
+    }
+}
+
+/// Median aspect ratio minimizes total letterboxed area across mixed-size windows and keeps
+/// the rail width stable while scrolling (it is computed from all remaining windows).
+fn median_aspect(aspects: &[f32]) -> f32 {
+    let mut valid: Vec<f32> = aspects
+        .iter()
+        .copied()
+        .filter(|a| a.is_finite() && *a > 0.0)
+        .collect();
+    if valid.is_empty() {
+        return FOCUS_DEFAULT_ASPECT;
+    }
+    valid.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = valid.len() / 2;
+    if valid.len() % 2 == 0 {
+        (valid[mid - 1] + valid[mid]) * 0.5
+    } else {
+        valid[mid]
+    }
+}
+
+/// Computes Focus mode geometry from the remaining windows' content aspect ratios.
+///
+/// The rail width is derived from what the previews actually need instead of a fixed 30%
+/// slice: the hero absorbs the rest. When the remaining windows overflow one readable
+/// column, the rail switches to two columns (still scrollable through `rail_offset`).
+pub fn compute_focus_layout(area: RectF, side_aspects: &[f32], rail_offset: usize) -> FocusLayout {
+    compute_focus_layout_columns(area, side_aspects, rail_offset, 0)
+}
+
+/// `requested_columns`: 0 = automatic (legacy/initial behavior), 1 = force single column,
+/// 2 = force two columns when the workspace is wide enough.
+fn compute_focus_layout_columns(
+    area: RectF,
+    side_aspects: &[f32],
+    rail_offset: usize,
+    requested_columns: usize,
+) -> FocusLayout {
+    compute_focus_layout_full(
+        area,
+        side_aspects,
+        rail_offset,
+        requested_columns,
+        false,
+        false,
+        FOCUS_DEFAULT_ASPECT,
+    )
+}
+
+/// Full Focus geometry: landscape workspaces use a left/right hero+rail split (`hero_side_right`
+/// mirrors it), portrait workspaces (e.g. vertical secondary monitors) switch to a vertical
+/// hero + two-column grid. `hero_bottom` chooses whether that portrait hero sits below the grid.
+fn compute_focus_layout_full(
+    area: RectF,
+    side_aspects: &[f32],
+    rail_offset: usize,
+    requested_columns: usize,
+    hero_side_right: bool,
+    hero_bottom: bool,
+    hero_aspect: f32,
+) -> FocusLayout {
+    let remaining_count = side_aspects.len();
     if remaining_count == 0 {
         return FocusLayout {
             hero_rect: area,
@@ -172,43 +271,299 @@ pub fn compute_focus_layout(area: RectF, remaining_count: usize, rail_offset: us
             rail_offset: 0,
             max_visible_side: 0,
             rail_total: 0,
+            columns: 1,
         };
     }
-    let gap = 14.0f32;
-    let hero_w = ((area.w - gap) * 0.70).floor();
-    let side_w = (area.w - gap - hero_w).max(240.0);
-    let hero_rect = RectF::new(area.x, area.y, hero_w, area.h);
-    let side_x = area.x + hero_w + gap;
-    let header_h = 24.0f32;
-    let rail_header_rect = Some(RectF::new(side_x, area.y, side_w, header_h));
-
-    let rail_y = area.y + header_h + 6.0;
-    let rail_h = (area.h - header_h - 6.0).max(112.0);
-    let rail_gap = 10.0f32;
-    let min_card_h = 112.0f32;
-    let max_visible_side = (((rail_h + rail_gap) / (min_card_h + rail_gap)).floor() as usize).clamp(3, 7);
-    let shown = remaining_count.min(max_visible_side);
-    let clamped_offset = rail_offset.min(remaining_count.saturating_sub(shown));
-
-    let raw_h = ((rail_h - rail_gap * (shown.saturating_sub(1) as f32)) / shown.max(1) as f32).floor();
-    let card_h = if remaining_count <= 2 {
-        raw_h.min(260.0)
-    } else {
-        raw_h
+    if area.h > area.w {
+        return compute_focus_layout_portrait(
+            area,
+            side_aspects,
+            rail_offset,
+            hero_aspect,
+            hero_bottom,
+        );
     }
-    .max(88.0);
+    let gap = 14.0f32;
+    let usable_w = (area.w - gap).max(0.0);
+    let rail_h = (area.h - FOCUS_RAIL_HEADER_H - FOCUS_RAIL_HEADER_GAP).max(112.0);
+    let aspect = median_aspect(side_aspects);
+    let min_h_for_width = FOCUS_SIDE_HEADER_H
+        + 2.0 * FOCUS_SIDE_VP_PAD
+        + ((FOCUS_MIN_CARD_W - 2.0 * FOCUS_SIDE_VP_PAD) / aspect).max(0.0);
+    let height_cap = FOCUS_MAX_CARD_H.max(min_h_for_width);
 
-    let side_rects = (0..shown)
-        .map(|i| RectF::new(side_x, rail_y + i as f32 * (card_h + rail_gap), side_w, card_h))
-        .collect();
+    // Tall content needs fewer rows so each card can stay at least FOCUS_MIN_CARD_W wide;
+    // scrolling covers the rest. Landscape 16:9 still fits 7 rows on a 1440p workspace.
+    let single_capacity = (((rail_h + FOCUS_RAIL_GAP)
+        / (min_h_for_width.max(FOCUS_MIN_CARD_H) + FOCUS_RAIL_GAP))
+        .floor() as usize)
+        .clamp(2, FOCUS_SINGLE_MAX_VISIBLE);
+    let two_col_min_rail = 2.0 * FOCUS_MIN_CARD_W + FOCUS_COLUMN_GAP;
+    let two_col_available = usable_w * FOCUS_RAIL_MAX_FRACTION >= two_col_min_rail;
+    let columns = if two_col_available
+        && (requested_columns == 2
+            || (requested_columns == 0 && remaining_count > single_capacity))
+    {
+        2
+    } else {
+        1
+    };
+
+    // First decide how many cards are visible at once; then derive the rail width from the
+    // aspect-correct card width. Both columns share one uniform card size.
+    let (capacity, shown, card_h, ideal_rail_w, min_rail, max_rail) = if columns == 2 {
+        let rows_cap = (((rail_h + FOCUS_RAIL_GAP)
+            / (min_h_for_width.max(FOCUS_MIN_CARD_H) + FOCUS_RAIL_GAP))
+            .floor() as usize)
+            .clamp(1, FOCUS_GRID_MAX_ROWS);
+        let capacity = rows_cap * 2;
+        let shown = remaining_count.min(capacity);
+        let rows = shown.div_ceil(2).max(1);
+        let raw_h = ((rail_h - FOCUS_RAIL_GAP * (rows.saturating_sub(1) as f32))
+            / rows as f32)
+            .floor();
+        let card_h = raw_h.min(height_cap).max(88.0);
+        let vp_h = (card_h - FOCUS_SIDE_HEADER_H - 2.0 * FOCUS_SIDE_VP_PAD).max(48.0);
+        let ideal_card_w = (aspect * vp_h + 2.0 * FOCUS_SIDE_VP_PAD).round();
+        let min_rail = two_col_min_rail.min(usable_w * FOCUS_RAIL_MAX_FRACTION);
+        let max_rail = (usable_w * FOCUS_RAIL_MAX_FRACTION).max(min_rail);
+        (
+            capacity,
+            shown,
+            card_h,
+            2.0 * ideal_card_w + FOCUS_COLUMN_GAP,
+            min_rail,
+            max_rail,
+        )
+    } else {
+        let capacity = single_capacity;
+        let shown = remaining_count.min(capacity);
+        let raw_h = ((rail_h - FOCUS_RAIL_GAP * (shown.saturating_sub(1) as f32))
+            / shown.max(1) as f32)
+            .floor();
+        let card_h = raw_h.min(height_cap).max(88.0);
+        let vp_h = (card_h - FOCUS_SIDE_HEADER_H - 2.0 * FOCUS_SIDE_VP_PAD).max(48.0);
+        let ideal_w = (aspect * vp_h + 2.0 * FOCUS_SIDE_VP_PAD).round();
+        let min_rail = FOCUS_MIN_CARD_W.min(usable_w * 0.45);
+        let max_rail = (usable_w * FOCUS_RAIL_MAX_FRACTION).max(min_rail);
+        (capacity, shown, card_h, ideal_w, min_rail, max_rail)
+    };
+
+    let rail_w = ideal_rail_w.clamp(min_rail, max_rail);
+    let card_w = if columns == 2 {
+        ((rail_w - FOCUS_COLUMN_GAP) * 0.5).floor()
+    } else {
+        rail_w
+    };
+    let rail_w = if columns == 2 {
+        card_w * 2.0 + FOCUS_COLUMN_GAP
+    } else {
+        rail_w
+    };
+    let clamped_offset = rail_offset.min(remaining_count.saturating_sub(shown));
+    let hero_w = (area.w - gap - rail_w).max(0.0);
+    let (hero_x, side_x) = if hero_side_right {
+        (area.x + area.w - hero_w, area.x)
+    } else {
+        (area.x, area.x + hero_w + gap)
+    };
+    let hero_rect = RectF::new(hero_x, area.y, hero_w, area.h);
+    let rail_header_rect = Some(RectF::new(side_x, area.y, rail_w, FOCUS_RAIL_HEADER_H));
+    let rail_y = area.y + FOCUS_RAIL_HEADER_H + FOCUS_RAIL_HEADER_GAP;
+
+    let mut side_rects = Vec::with_capacity(shown);
+    for i in 0..shown {
+        let row = i / columns;
+        let col = i % columns;
+        side_rects.push(RectF::new(
+            side_x + col as f32 * (card_w + FOCUS_COLUMN_GAP),
+            rail_y + row as f32 * (card_h + FOCUS_RAIL_GAP),
+            card_w,
+            card_h,
+        ));
+    }
 
     FocusLayout {
         hero_rect,
         rail_header_rect,
         side_rects,
         rail_offset: clamped_offset,
-        max_visible_side,
+        max_visible_side: capacity,
         rail_total: remaining_count,
+        columns,
+    }
+}
+
+/// Portrait Focus: hero spans the width (height follows its content aspect within sane bounds);
+/// remaining windows fill a two-column grid above or below it and scroll by rows once full.
+fn compute_focus_layout_portrait(
+    area: RectF,
+    side_aspects: &[f32],
+    rail_offset: usize,
+    hero_aspect: f32,
+    hero_bottom: bool,
+) -> FocusLayout {
+    let remaining_count = side_aspects.len();
+    let gap = 14.0f32;
+    let aspect = median_aspect(side_aspects);
+    let hero_aspect = if hero_aspect.is_finite() && hero_aspect > 0.0 {
+        hero_aspect.clamp(0.35, 5.0)
+    } else {
+        FOCUS_DEFAULT_ASPECT
+    };
+    let max_hero_h = (area.h - gap - FOCUS_RAIL_HEADER_H - FOCUS_RAIL_HEADER_GAP - 112.0)
+        .max(120.0)
+        .min(area.h);
+    let lo = (area.h * 0.25).min(max_hero_h);
+    let hi = (area.h * 0.62).min(max_hero_h).max(lo);
+    let hero_h = (area.w / hero_aspect).clamp(lo, hi);
+    let rail_h = (area.h - hero_h - gap - FOCUS_RAIL_HEADER_H - FOCUS_RAIL_HEADER_GAP)
+        .max(88.0);
+    let (hero_rect, rail_header_rect, rail_y) = if hero_bottom {
+        let header_y = area.y;
+        let rail_y = header_y + FOCUS_RAIL_HEADER_H + FOCUS_RAIL_HEADER_GAP;
+        (
+            RectF::new(area.x, area.bottom() - hero_h, area.w, hero_h),
+            RectF::new(area.x, header_y, area.w, FOCUS_RAIL_HEADER_H),
+            rail_y,
+        )
+    } else {
+        let rail_top = area.y + hero_h + gap;
+        (
+            RectF::new(area.x, area.y, area.w, hero_h),
+            RectF::new(area.x, rail_top, area.w, FOCUS_RAIL_HEADER_H),
+            rail_top + FOCUS_RAIL_HEADER_H + FOCUS_RAIL_HEADER_GAP,
+        )
+    };
+    let columns = 2usize;
+    let card_w = ((area.w - FOCUS_COLUMN_GAP) / 2.0).floor().max(1.0);
+    let vp_w = (card_w - 2.0 * FOCUS_SIDE_VP_PAD).max(48.0);
+    let ideal_h = (vp_w / aspect + FOCUS_SIDE_HEADER_H + 2.0 * FOCUS_SIDE_VP_PAD).round();
+    let card_h = ideal_h.clamp(88.0, (rail_h - FOCUS_RAIL_GAP).max(88.0));
+    let rows_fit = (((rail_h + FOCUS_RAIL_GAP) / (card_h + FOCUS_RAIL_GAP)).floor() as usize)
+        .max(1);
+    let capacity = rows_fit * columns;
+    let shown = remaining_count.min(capacity);
+    let clamped_offset = rail_offset.min(remaining_count.saturating_sub(shown));
+    let mut side_rects = Vec::with_capacity(shown);
+    for i in 0..shown {
+        let row = i / columns;
+        let col = i % columns;
+        side_rects.push(RectF::new(
+            area.x + col as f32 * (card_w + FOCUS_COLUMN_GAP),
+            rail_y + row as f32 * (card_h + FOCUS_RAIL_GAP),
+            card_w,
+            card_h,
+        ));
+    }
+    FocusLayout {
+        hero_rect,
+        rail_header_rect: Some(rail_header_rect),
+        side_rects,
+        rail_offset: clamped_offset,
+        max_visible_side: capacity,
+        rail_total: remaining_count,
+        columns,
+    }
+}
+
+/// Frozen Focus geometry for the active session. New windows fill free slots (or remain
+/// reachable through scrolling once full) without resizing/moving the hero or existing cards.
+/// The template is rebuilt only for explicit actions: entering Focus, filtering/searching,
+/// switching hero/mode, or a workspace/DPI size change.
+#[derive(Debug, Clone)]
+struct FocusLayoutTemplate {
+    area_x: f32,
+    area_y: f32,
+    area_w: f32,
+    area_h: f32,
+    hero_rect: RectF,
+    rail_header_rect: RectF,
+    rail_x: f32,
+    rail_y: f32,
+    card_w: f32,
+    card_h: f32,
+    columns: usize,
+    capacity: usize,
+}
+
+impl FocusLayoutTemplate {
+    fn build(
+        area: RectF,
+        side_aspects: &[f32],
+        requested_columns: usize,
+        hero_aspect: f32,
+        hero_side_right: bool,
+        hero_bottom: bool,
+    ) -> Option<Self> {
+        let fl = compute_focus_layout_full(
+            area,
+            side_aspects,
+            0,
+            requested_columns,
+            hero_side_right,
+            hero_bottom,
+            hero_aspect,
+        );
+        let first = *fl.side_rects.first()?;
+        let header = fl.rail_header_rect?;
+        let rail_h = (area.h - FOCUS_RAIL_HEADER_H - FOCUS_RAIL_HEADER_GAP).max(112.0);
+        let rows_fit = (((rail_h + FOCUS_RAIL_GAP) / (first.h + FOCUS_RAIL_GAP)).floor()
+            as usize)
+            .max(1);
+        let portrait = area.h > area.w;
+        let columns = fl.columns.max(1);
+        let capacity = if portrait {
+            fl.max_visible_side
+        } else {
+            rows_fit * columns
+        };
+        Some(Self {
+            area_x: area.x,
+            area_y: area.y,
+            area_w: area.w,
+            area_h: area.h,
+            hero_rect: fl.hero_rect,
+            rail_header_rect: header,
+            rail_x: header.x,
+            rail_y: header.y + FOCUS_RAIL_HEADER_H + FOCUS_RAIL_HEADER_GAP,
+            card_w: first.w,
+            card_h: first.h,
+            columns,
+            capacity,
+        })
+    }
+
+    fn matches_area(&self, area: RectF) -> bool {
+        (self.area_x - area.x).abs() < 0.01
+            && (self.area_y - area.y).abs() < 0.01
+            && (self.area_w - area.w).abs() < 0.01
+            && (self.area_h - area.h).abs() < 0.01
+    }
+
+    fn layout(&self, remaining_count: usize, rail_offset: usize) -> FocusLayout {
+        let shown = remaining_count.min(self.capacity);
+        let clamped_offset = rail_offset.min(remaining_count.saturating_sub(shown));
+        let mut side_rects = Vec::with_capacity(shown);
+        for i in 0..shown {
+            let row = i / self.columns;
+            let col = i % self.columns;
+            side_rects.push(RectF::new(
+                self.rail_x + col as f32 * (self.card_w + FOCUS_COLUMN_GAP),
+                self.rail_y + row as f32 * (self.card_h + FOCUS_RAIL_GAP),
+                self.card_w,
+                self.card_h,
+            ));
+        }
+        FocusLayout {
+            hero_rect: self.hero_rect,
+            rail_header_rect: Some(self.rail_header_rect),
+            side_rects,
+            rail_offset: clamped_offset,
+            max_visible_side: self.capacity,
+            rail_total: remaining_count,
+            columns: self.columns,
+        }
     }
 }
 
@@ -222,9 +577,14 @@ pub fn compute_cockpit_card_rects(
         return Vec::new();
     }
     let gap = 14.0f32;
+    let portrait = area.h > area.w;
     match mode {
         CockpitLayoutMode::Spatial => {
-            let cols = if count <= 2 {
+            let cols = if portrait {
+                // On a vertical monitor, stack up to four cards full-width (each stays a
+                // comfortable landscape tile); denser sets use two columns.
+                if count <= 4 { 1 } else { 2 }
+            } else if count <= 2 {
                 count
             } else if count <= 4 {
                 2
@@ -250,7 +610,8 @@ pub fn compute_cockpit_card_rects(
                 .collect()
         }
         CockpitLayoutMode::Focus => {
-            let fl = compute_focus_layout(area, count.saturating_sub(1), 0);
+            let aspects = vec![FOCUS_DEFAULT_ASPECT; count.saturating_sub(1)];
+            let fl = compute_focus_layout(area, &aspects, 0);
             let mut rects = Vec::with_capacity(1 + fl.side_rects.len());
             rects.push(fl.hero_rect);
             rects.extend(fl.side_rects);
@@ -258,10 +619,17 @@ pub fn compute_cockpit_card_rects(
         }
         CockpitLayoutMode::Strip => {
             let n = count.min(3);
-            let col_w = ((area.w - gap * (n as f32 - 1.0)) / n as f32).floor();
-            (0..n)
-                .map(|i| RectF::new(area.x + i as f32 * (col_w + gap), area.y, col_w, area.h))
-                .collect()
+            if portrait {
+                let row_h = ((area.h - gap * (n as f32 - 1.0)) / n as f32).floor();
+                (0..n)
+                    .map(|i| RectF::new(area.x, area.y + i as f32 * (row_h + gap), area.w, row_h))
+                    .collect()
+            } else {
+                let col_w = ((area.w - gap * (n as f32 - 1.0)) / n as f32).floor();
+                (0..n)
+                    .map(|i| RectF::new(area.x + i as f32 * (col_w + gap), area.y, col_w, area.h))
+                    .collect()
+            }
         }
     }
 }
@@ -293,6 +661,19 @@ pub fn sync_frozen_window_order(session_order: &mut Vec<isize>, live_hwnds: &[is
     }
 }
 
+/// Stable confinement-map owner id for a secondary monitor (primary Stage Wall uses 0).
+fn stage_owner_for_monitor(monitor: ScreenRect) -> usize {
+    let x = (monitor.left as i64 as u64) & 0xffff_ffff;
+    let y = (monitor.top as i64 as u64) & 0xffff_ffff;
+    (((x << 32) | y).wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize) | 1
+}
+
+fn rect_center_on_monitor(rect: ScreenRect, monitor: ScreenRect) -> bool {
+    let cx = rect.left + rect.width() / 2;
+    let cy = rect.top + rect.height() / 2;
+    cx >= monitor.left && cx < monitor.right && cy >= monitor.top && cy < monitor.bottom
+}
+
 /// Full-Screen Cosmic Starry Multi-Window Live-Interactive Cockpit ("台前驾驶舱"):
 /// - **Zero Clutter, Full Real-Window Viewport**: Pure starry cosmic HUD + `空间 / 聚焦 / 连排`
 ///   with live interactive real windows (`真窗` & `全真窗`) filling each card edge-to-edge.
@@ -307,8 +688,20 @@ pub struct StageWallView {
     pub open: bool,
     needs_front: bool,
     needs_z_sync: bool,
+    screen_left: i32,
+    screen_top: i32,
     screen_w: i32,
     screen_h: i32,
+    secondary: bool,
+    filter_to_monitor: bool,
+    stage_owner: usize,
+    transfer_target: Option<ScreenRect>,
+    /// Window just handed to this cockpit: surface it immediately instead of leaving it
+    /// below the frozen rail/page viewport where the user might think nothing arrived.
+    pending_reveal_hwnd: Option<isize>,
+    /// Windows explicitly sent to another cockpit; hidden here until the OS snapshot shows
+    /// them centred on the target monitor (prevents the source wall grabbing them back).
+    handoff_out: HashSet<isize>,
     pub layout_mode: CockpitLayoutMode,
     pub theme_mode: StageThemeMode,
     agent_only: bool,
@@ -325,13 +718,15 @@ pub struct StageWallView {
     uipi_fallback_hwnds: HashSet<isize>,
     /// Strip-mode cards the user explicitly toggled off (`真窗中 ×` / minimize)
     strip_suppressed_hwnds: HashSet<isize>,
-    /// Running background tray-hidden IM / chat windows (WeChat / Weixin / QQ / TIM / DingTalk / Feishu)
-    tray_hidden_windows: Vec<WindowInfo>,
-    /// Both hidden HWNDs and tray-only placeholders need client-owned activation.
-    tray_wake_paths: HashMap<isize, String>,
-    pending_wake_group: Option<&'static str>,
-    last_tray_scan_sig: u64,
-    last_tray_scan_at: Option<Instant>,
+    /// Background-resident chat entries rendered as top-bar wake icons only.
+    background_chat_apps: Vec<BackgroundChatApp>,
+    /// Logical screen rects of the top-bar background wake icons from the last render.
+    bg_icon_hits: Vec<(RectF, String)>,
+    last_bg_chat_scan_sig: u64,
+    last_bg_chat_scan_at: Option<Instant>,
+    /// Tray item whose native hover popup is currently forwarded from a Stage Wall top icon.
+    hover_tray_item: Option<TrayAppItem>,
+    hover_tray_pulse_at: Option<Instant>,
     requested_icons: HashSet<String>,
     pending_activate_hwnd: Option<isize>,
     search_query: String,
@@ -340,6 +735,10 @@ pub struct StageWallView {
     selected_hwnd: isize,
     focused_hero_hwnd: isize,
     focus_rail_offset: usize,
+    focus_template: Option<FocusLayoutTemplate>,
+    focus_double_columns: bool,
+    focus_hero_right: bool,
+    focus_hero_bottom: bool,
     pinned_order: Vec<isize>,
     /// Session-frozen window order so clicking real windows never re-sorts or swaps columns!
     session_order: Vec<isize>,
@@ -355,6 +754,56 @@ pub struct StageWallView {
     pub dirty: bool,
 }
 
+/// Builds the ordered top-bar background wake list in v1.7.2's chat-app order.
+/// Entries with a visible real window are dropped; only chat apps are eligible,
+/// every other tray-resident application is ignored.
+fn merge_background_chat_apps(
+    visible_windows: &[WindowInfo],
+    hidden_apps: Vec<BackgroundChatApp>,
+    tray_items: &[TrayAppItem],
+) -> Vec<BackgroundChatApp> {
+    let visible_groups: HashSet<&'static str> = visible_windows
+        .iter()
+        .filter_map(|w| stage_tray_wake_chat(&w.exe_path).map(|(group, _)| group))
+        .collect();
+    let mut seen: HashSet<&'static str> = HashSet::new();
+    let mut out: Vec<BackgroundChatApp> = Vec::new();
+
+    for app in hidden_apps {
+        let Some((group, app_name)) = stage_tray_wake_chat(&app.exe_path) else {
+            continue;
+        };
+        if visible_groups.contains(group) || !seen.insert(group) {
+            continue;
+        }
+        out.push(BackgroundChatApp {
+            group,
+            app_name,
+            exe_path: app.exe_path,
+        });
+    }
+    // Fallback via live tray items for clients that destroy their HWND on close-to-tray
+    // (e.g. QQ NT / Weixin 4.0).
+    for item in tray_items {
+        if item.is_system || item.exe_path.is_empty() {
+            continue;
+        }
+        let Some((group, app_name)) = stage_tray_wake_chat(&item.exe_path) else {
+            continue;
+        };
+        if visible_groups.contains(group) || !seen.insert(group) {
+            continue;
+        }
+        out.push(BackgroundChatApp {
+            group,
+            app_name,
+            exe_path: item.exe_path.clone(),
+        });
+    }
+    out.sort_by_key(|app| stage_tray_wake_rank(app.group));
+    out
+}
+
 impl Drop for StageWallView {
     fn drop(&mut self) {
         self.restore_all_real_windows();
@@ -363,11 +812,32 @@ impl Drop for StageWallView {
 
 impl StageWallView {
     pub fn new(screen_w: i32, screen_h: i32) -> anyhow::Result<Self> {
+        Self::new_at(screen_w, screen_h, None)
+    }
+
+    /// Creates a Stage Wall cockpit bound to a secondary monitor's physical rectangle.
+    pub fn new_for_monitor(monitor: ScreenRect) -> anyhow::Result<Self> {
+        Self::new_at(
+            monitor.width().max(640),
+            monitor.height().max(480),
+            Some(monitor),
+        )
+    }
+
+    fn new_at(screen_w: i32, screen_h: i32, monitor: Option<ScreenRect>) -> anyhow::Result<Self> {
+        let secondary = monitor.is_some();
+        let (x, y) = monitor.map_or((0, 0), |m| {
+            (m.left + m.width() / 2, m.top + m.height() / 2)
+        });
         let mut win = ComposedWindow::new(
-            "MacDesk Stage Wall Cockpit",
+            if secondary {
+                "MacDesk Stage Wall Cockpit (Secondary)"
+            } else {
+                "MacDesk Stage Wall Cockpit"
+            },
             WindowSpec {
-                x: 0,
-                y: 0,
+                x,
+                y,
                 width: screen_w,
                 height: screen_h,
                 topmost: true,
@@ -378,14 +848,30 @@ impl StageWallView {
         )?;
         // Single-buffered DCompSurface cuts Stage Wall RAM/VRAM in half (no double 4K/1080p backbuffers!)
         win.set_single_buffered(true);
+        let (screen_left, screen_top) = monitor.map_or((0, 0), |m| (m.left, m.top));
+        if let Some(m) = monitor {
+            win.refresh_dpi_scale();
+            let dpi = win.dpi_scale.max(0.5);
+            let lw = (screen_w as f32 / dpi).round() as i32;
+            let lh = (screen_h as f32 / dpi).round() as i32;
+            win.set_bounds(m.left, m.top, lw, lh);
+        }
         Ok(Self {
             dwm_thumbs: DwmThumbManager::default(),
             win,
             open: false,
             needs_front: false,
             needs_z_sync: false,
+            screen_left,
+            screen_top,
             screen_w,
             screen_h,
+            secondary,
+            filter_to_monitor: secondary,
+            stage_owner: monitor.map_or(0, stage_owner_for_monitor),
+            transfer_target: None,
+            pending_reveal_hwnd: None,
+            handoff_out: HashSet::new(),
             layout_mode: CockpitLayoutMode::Spatial,
             theme_mode: StageThemeMode::Dusk,
             agent_only: false,
@@ -397,11 +883,12 @@ impl StageWallView {
             mounted_order: Vec::new(),
             uipi_fallback_hwnds: HashSet::new(),
             strip_suppressed_hwnds: HashSet::new(),
-            tray_hidden_windows: Vec::new(),
-            tray_wake_paths: HashMap::new(),
-            pending_wake_group: None,
-            last_tray_scan_sig: 0,
-            last_tray_scan_at: None,
+            background_chat_apps: Vec::new(),
+            bg_icon_hits: Vec::new(),
+            last_bg_chat_scan_sig: 0,
+            last_bg_chat_scan_at: None,
+            hover_tray_item: None,
+            hover_tray_pulse_at: None,
             requested_icons: HashSet::new(),
             pending_activate_hwnd: None,
             search_query: String::new(),
@@ -410,6 +897,10 @@ impl StageWallView {
             selected_hwnd: 0,
             focused_hero_hwnd: 0,
             focus_rail_offset: 0,
+            focus_template: None,
+            focus_double_columns: false,
+            focus_hero_right: false,
+            focus_hero_bottom: false,
             pinned_order: Vec::new(),
             session_order: Vec::new(),
             cropped_hwnds: HashSet::new(),
@@ -436,35 +927,144 @@ impl StageWallView {
         if self.open {
             self.close();
         } else {
-            self.layout_mode = match cfg.stage_wall.default_mode.as_str() {
-                "focus" => CockpitLayoutMode::Focus,
-                "strip" => CockpitLayoutMode::Strip,
-                _ => CockpitLayoutMode::Spatial,
-            };
-            self.open = true;
-            self.needs_front = true;
-            self.needs_z_sync = true;
-            self.scroll_offset = 0;
-            self.focus_rail_offset = 0;
-            self.search_focused = false;
-            self.ime_preedit.clear();
-            self.search_query.clear();
-            self.manual_real_hwnds.clear();
-            self.uipi_fallback_hwnds.clear();
-            self.strip_suppressed_hwnds.clear();
-            self.tray_hidden_windows.clear();
-            self.tray_wake_paths.clear();
-            self.pending_wake_group = None;
-            self.last_tray_scan_sig = 0;
-            self.last_tray_scan_at = None;
-            self.session_order.clear();
-            self.pending_activate_hwnd = None;
-            self.hover_pos = None;
-            self.last_hover_sig = None;
-            self.hover_repaint_due = None;
-            self.win.set_no_raise_on_click(false);
+            self.open_with_config(cfg);
+        }
+    }
+
+    pub fn open_with_config(&mut self, cfg: &MacDeskConfig) {
+        self.focus_double_columns = cfg.stage_wall.focus_columns == "double";
+        self.focus_hero_right = cfg.stage_wall.focus_hero_side == "right";
+        self.focus_hero_bottom = cfg.stage_wall.focus_hero_vertical == "bottom";
+        self.layout_mode = match cfg.stage_wall.default_mode.as_str() {
+            "focus" => CockpitLayoutMode::Focus,
+            "strip" => CockpitLayoutMode::Strip,
+            _ => CockpitLayoutMode::Spatial,
+        };
+        self.open = true;
+        self.needs_front = true;
+        self.needs_z_sync = true;
+        self.scroll_offset = 0;
+        self.focus_rail_offset = 0;
+        self.focus_template = None;
+        self.search_focused = false;
+        self.ime_preedit.clear();
+        self.search_query.clear();
+        self.manual_real_hwnds.clear();
+        self.uipi_fallback_hwnds.clear();
+        self.strip_suppressed_hwnds.clear();
+        self.background_chat_apps.clear();
+        self.bg_icon_hits.clear();
+        self.last_bg_chat_scan_sig = 0;
+        self.last_bg_chat_scan_at = None;
+        self.session_order.clear();
+        self.handoff_out.clear();
+        self.pending_reveal_hwnd = None;
+        self.pending_activate_hwnd = None;
+        self.hover_pos = None;
+        self.last_hover_sig = None;
+        self.hover_repaint_due = None;
+        self.win.set_no_raise_on_click(false);
+        self.dirty = true;
+    }
+
+    pub fn monitor_rect(&self) -> ScreenRect {
+        ScreenRect {
+            left: self.screen_left,
+            top: self.screen_top,
+            right: self.screen_left + self.screen_w,
+            bottom: self.screen_top + self.screen_h,
+        }
+    }
+
+    /// Primary Stage Wall shows every desktop window unless secondary Stage Walls are enabled;
+    /// each secondary wall only manages windows whose center lies on its own monitor.
+    pub fn set_filter_to_monitor(&mut self, enabled: bool) {
+        if self.secondary || self.filter_to_monitor == enabled {
+            return;
+        }
+        self.filter_to_monitor = enabled;
+        self.session_order.clear();
+        self.focus_template = None;
+        self.focus_rail_offset = 0;
+        self.dirty = true;
+    }
+
+    /// Sets the peer monitor for the card-header transfer button. Only the main and the first
+    /// secondary cockpit participate today, so there is never an ambiguous destination.
+    pub fn set_transfer_target(&mut self, target: Option<ScreenRect>) {
+        let target = target.filter(|monitor| *monitor != self.monitor_rect());
+        if self.transfer_target != target {
+            self.transfer_target = target;
             self.dirty = true;
         }
+    }
+
+    pub fn reveal_incoming_window(&mut self, hwnd: isize) {
+        self.pending_reveal_hwnd = Some(hwnd);
+        self.dirty = true;
+    }
+
+    /// Clears the tentative source-side suppression when the OS-level monitor move failed.
+    pub fn cancel_transfer_handoff(&mut self, hwnd: isize) {
+        if self.handoff_out.remove(&hwnd) {
+            self.dirty = true;
+        }
+    }
+
+    /// Releases one window from this cockpit so it can be moved to another monitor by the
+    /// controller. Restores the pre-cockpit placement first (so Windows has a real normal rect),
+    /// forgets its source-side snapshot, and suppresses re-adoption until the snapshot places
+    /// the window inside the destination monitor.
+    pub fn release_window_for_transfer(&mut self, hwnd: isize) -> bool {
+        let owned = self.original_snapshots.contains_key(&hwnd)
+            || self.mounted_rects.contains_key(&hwnd)
+            || self.session_order.contains(&hwnd);
+        if !owned {
+            return false;
+        }
+        remove_stage_confined_slot(self.stage_owner, hwnd);
+        if let Some(snapshot) = self.original_snapshots.remove(&hwnd) {
+            restore_real_window_snapshot(snapshot);
+        }
+        self.mounted_rects.remove(&hwnd);
+        self.mounted_order.retain(|&h| h != hwnd);
+        self.manual_real_hwnds.retain(|&h| h != hwnd);
+        self.pinned_order.retain(|&h| h != hwnd);
+        self.strip_suppressed_hwnds.remove(&hwnd);
+        self.uipi_fallback_hwnds.remove(&hwnd);
+        self.cropped_hwnds.remove(&hwnd);
+        self.session_order.retain(|&h| h != hwnd);
+        if self.selected_hwnd == hwnd {
+            self.selected_hwnd = 0;
+        }
+        if self.focused_hero_hwnd == hwnd {
+            self.focused_hero_hwnd = 0;
+        }
+        if self.pending_activate_hwnd == Some(hwnd) {
+            self.pending_activate_hwnd = None;
+        }
+        self.handoff_out.insert(hwnd);
+        self.focus_template = None;
+        self.focus_rail_offset = 0;
+        self.scroll_offset = 0;
+        self.needs_z_sync = true;
+        self.sync_click_raise_guard();
+        self.dirty = true;
+        true
+    }
+
+    fn refresh_handoffs(&mut self, snap: &AppSnapshot) {
+        if self.handoff_out.is_empty() {
+            return;
+        }
+        let monitor = self.monitor_rect();
+        self.handoff_out.retain(|hwnd| {
+            let Some(win) = snap.windows.iter().find(|w| w.hwnd == *hwnd) else {
+                return false;
+            };
+            win.rect
+                .is_some_and(|rect| rect_center_on_monitor(rect, monitor))
+        });
     }
 
     pub fn tick(&mut self) {
@@ -482,9 +1082,21 @@ impl StageWallView {
         if !self.open {
             return None;
         }
-        let due = self.hover_repaint_due?;
-        let rem = due.saturating_duration_since(Instant::now()).as_millis() as u32;
-        Some(rem.clamp(12, 80))
+        let mut rem: Option<u32> = self.hover_repaint_due.map(|due| {
+            due.saturating_duration_since(Instant::now()).as_millis() as u32
+        });
+        // Legacy tray callbacks (e.g. QQ) need a continuous WM_MOUSEMOVE stream while
+        // the top-bar background icon is hovered, just like the MenuBar's pinned tray icon.
+        if let Some(item) = &self.hover_tray_item {
+            if item.u_version != 4 {
+                if let Some(last) = self.hover_tray_pulse_at {
+                    let due = last + Duration::from_millis(33);
+                    let pulse_rem = due.saturating_duration_since(Instant::now()).as_millis() as u32;
+                    rem = Some(rem.map_or(pulse_rem, |current| current.min(pulse_rem)));
+                }
+            }
+        }
+        rem.map(|value| value.clamp(12, 80))
     }
 
     pub fn wants_icon(&self, path: &str) -> bool {
@@ -492,147 +1104,157 @@ impl StageWallView {
             .iter()
             .any(|p| p.eq_ignore_ascii_case(path))
             || self
-                .tray_hidden_windows
+                .background_chat_apps
                 .iter()
-                .any(|w| w.exe_path.eq_ignore_ascii_case(path))
-            || self
-                .tray_wake_paths
-                .values()
-                .any(|p| p.eq_ignore_ascii_case(path))
+                .any(|app| app.exe_path.eq_ignore_ascii_case(path))
     }
 
-    fn compute_tray_scan_sig(snap: &AppSnapshot) -> u64 {
-        let mut sig = (snap.windows.len() as u64).wrapping_mul(1_000_003)
-            ^ (snap.tray_items.len() as u64).wrapping_mul(97);
+    fn compute_bg_chat_scan_sig(snap: &AppSnapshot) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
         for w in &snap.windows {
-            sig ^= (w.hwnd as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            (w.hwnd, w.pid, w.exe_path.to_ascii_lowercase()).hash(&mut hasher);
         }
-        sig.max(1)
+        for item in &snap.tray_items {
+            (item.is_system, item.pid, item.exe_path.to_ascii_lowercase()).hash(&mut hasher);
+        }
+        hasher.finish().max(1)
     }
 
-    /// Refreshes background tray-hidden IM / chat windows (WeChat / Weixin / QQ / TIM / DingTalk / Feishu)
-    /// and fulfills any pending tray-wake handoff when the newly woken real window appears!
-    fn refresh_tray_chat_windows(&mut self, snap: &AppSnapshot, force: bool) {
-        if let Some(wake_grp) = self.pending_wake_group {
-            if let Some(woken) = snap.windows.iter().find(|w| {
-                tray_chat_group_for_exe_path(&w.exe_path) == Some(wake_grp)
-                    && is_live_app_window(w.hwnd, w.pid)
-            }) {
-                let h = woken.hwnd;
-                self.pending_wake_group = None;
-                self.selected_hwnd = h;
-                if self.layout_mode == CockpitLayoutMode::Focus {
-                    self.focused_hero_hwnd = h;
-                } else if self.layout_mode == CockpitLayoutMode::Spatial && !self.all_real_spatial {
-                    self.manual_real_hwnds.clear();
-                    self.manual_real_hwnds.push(h);
-                }
-                self.pending_activate_hwnd = Some(h);
-                self.needs_z_sync = true;
+    /// Refreshes the top-bar background wake icons. Only background-resident chat apps
+    /// (hidden main window or live tray item with no visible window) qualify.
+    fn refresh_background_chat_apps(&mut self, snap: &AppSnapshot, force: bool) {
+        if self.secondary {
+            if !self.background_chat_apps.is_empty() {
+                self.background_chat_apps.clear();
+                self.bg_icon_hits.clear();
             }
+            return;
         }
-
-        let sig = Self::compute_tray_scan_sig(snap);
+        let sig = Self::compute_bg_chat_scan_sig(snap);
         if !force
-            && (self.last_tray_scan_sig == sig
-                || self
-                    .last_tray_scan_at
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(4)))
+            && self.last_bg_chat_scan_sig == sig
+            && self
+                .last_bg_chat_scan_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(4))
         {
             return;
         }
-        self.last_tray_scan_sig = sig;
-        self.last_tray_scan_at = Some(Instant::now());
-
-        // Keep any currently mounted tray-hidden window visible (it's already in snap.windows once shown)
-        self.tray_hidden_windows = scan_tray_hidden_stage_windows(&snap.windows);
+        self.last_bg_chat_scan_sig = sig;
+        self.last_bg_chat_scan_at = Some(Instant::now());
+        let hidden = scan_background_tray_chat_apps(&snap.windows);
+        self.background_chat_apps =
+            merge_background_chat_apps(&snap.windows, hidden, &snap.tray_items);
     }
 
-    /// Merges visible desktop windows + tray-hidden chat windows + tray-wake fallback entries
-    /// (zero duplicates per app group) so WeChat / QQ / DingTalk / Feishu ALWAYS appear in Stage Wall!
-    fn combined_windows(&mut self, snap: &AppSnapshot) -> Vec<WindowInfo> {
-        let mut out: Vec<WindowInfo> = Vec::with_capacity(snap.windows.len() + 4);
-        let mut seen_hwnds: HashSet<isize> = HashSet::with_capacity(snap.windows.len() + 4);
-        let mut present_groups: HashSet<&'static str> = HashSet::new();
-        self.tray_wake_paths.clear();
-
-        for w in &snap.windows {
-            if seen_hwnds.insert(w.hwnd) {
-                if let Some(g) = tray_chat_group_for_exe_path(&w.exe_path) {
-                    present_groups.insert(g);
-                    if !is_live_app_window(w.hwnd, w.pid) {
-                        self.tray_wake_paths.insert(w.hwnd, w.exe_path.clone());
-                    }
-                }
-                out.push(w.clone());
+    /// Forwards hover enter/pulse/leave from Stage Wall's top-bar background icons to the
+    /// owning app's tray icon, so hovering e.g. QQ shows the same native hover panel as the
+    /// Windows taskbar / MenuBar pinned tray icon. Call once per main-loop iteration.
+    pub fn sync_tray_hover(&mut self, snap: &AppSnapshot, actions: &mut Vec<AppAction>) {
+        let desired: Option<TrayAppItem> = if self.open {
+            self.hover_pos
+                .and_then(|(hx, hy)| {
+                    self.bg_icon_hits
+                        .iter()
+                        .find(|(rect, _)| rect.contains(hx, hy))
+                        .map(|(_, exe)| exe.clone())
+                })
+                .and_then(|exe| {
+                    snap.tray_items
+                        .iter()
+                        .find(|item| {
+                            !item.is_system
+                                && item.hwnd != 0
+                                && item.callback_msg != 0
+                                && !item.exe_path.is_empty()
+                                && item.exe_path.eq_ignore_ascii_case(&exe)
+                        })
+                        .cloned()
+                })
+        } else {
+            None
+        };
+        let same = match (&self.hover_tray_item, &desired) {
+            (Some(old), Some(new)) => {
+                old.id == new.id
+                    && old.hwnd == new.hwnd
+                    && old.uid == new.uid
+                    && old.callback_msg == new.callback_msg
             }
-        }
-
-        for w in &self.tray_hidden_windows {
-            let grp = tray_chat_group_for_exe_path(&w.exe_path);
-            if grp.is_some_and(|g| present_groups.contains(g)) {
-                continue;
-            }
-            if seen_hwnds.insert(w.hwnd) {
-                if let Some(g) = grp {
-                    present_groups.insert(g);
-                    self.tray_wake_paths.insert(w.hwnd, w.exe_path.clone());
-                }
-                out.push(w.clone());
-            }
-        }
-
-        // Fallback via live system tray items if an IM app (e.g. QQ NT / Weixin 4.0) destroyed its HWND on close-to-tray
-        let mut synth_idx = 1isize;
-        for item in &snap.tray_items {
-            if item.is_system || item.exe_path.is_empty() {
-                continue;
-            }
-            let Some(grp) = tray_chat_group_for_exe_path(&item.exe_path) else {
-                continue;
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            let Some(active) = &self.hover_tray_item else {
+                return;
             };
-            if !present_groups.insert(grp) {
-                continue;
+            if active.u_version == 4 {
+                return;
             }
-            let sh = -synth_idx;
-            synth_idx += 1;
-            self.tray_wake_paths.insert(sh, item.exe_path.clone());
-            let app_name = match grp {
-                "wechat" => "微信".into(),
-                "qq" => "QQ".into(),
-                "tim" => "TIM".into(),
-                "dingtalk" => "钉钉".into(),
-                "feishu" => "飞书".into(),
-                "wxwork" => "企业微信".into(),
-                "telegram" => "Telegram".into(),
-                "discord" => "Discord".into(),
-                "slack" => "Slack".into(),
-                _ => item.title.clone(),
-            };
-            out.push(WindowInfo {
-                hwnd: sh,
-                pid: item.pid,
-                title: "后台托盘运行中".into(),
-                exe_path: item.exe_path.clone(),
-                app_name,
-                minimized: true,
-                maximized: false,
-                rect: None,
-                is_active: false,
+            if let Some(last) = self.hover_tray_pulse_at {
+                if last.elapsed() < Duration::from_millis(33) {
+                    return;
+                }
+            }
+            if let Some(item) = desired {
+                actions.push(AppAction::TrayHoverPulse { item });
+                self.hover_tray_pulse_at = Some(Instant::now());
+            }
+            return;
+        }
+        self.hover_tray_pulse_at = None;
+        if let Some(old) = self.hover_tray_item.take() {
+            actions.push(AppAction::TrayHover {
+                item: old,
+                entered: false,
             });
         }
-
-        out
+        if let Some(new) = desired {
+            actions.push(AppAction::TrayHover {
+                item: new.clone(),
+                entered: true,
+            });
+            self.hover_tray_item = Some(new);
+            self.hover_tray_pulse_at = Some(Instant::now());
+        }
     }
 
-    fn trigger_tray_wake(&mut self, hwnd: isize, actions: &mut Vec<AppAction>) -> bool {
-        if let Some(exe_path) = self.tray_wake_paths.get(&hwnd).cloned() {
-            self.pending_wake_group = tray_chat_group_for_exe_path(&exe_path);
-            actions.push(AppAction::LaunchPath(exe_path));
-            self.dirty = true;
+    /// Stage Wall lists real desktop windows only. Background tray-only apps (hidden
+    /// HWNDs or tray icons without a window) stay in the system tray and never become cards.
+    fn window_on_this_monitor(&self, win: &WindowInfo) -> bool {
+        if !self.filter_to_monitor {
             return true;
         }
-        false
+        let monitor = self.monitor_rect();
+        if let Some(rect) = win.rect {
+            if rect_center_on_monitor(rect, monitor) {
+                return true;
+            }
+        }
+        if win.minimized {
+            // Minimized windows are parked off-screen; their restore placement is the only
+            // trustworthy monitor owner. Only fall back to the primary wall when Windows
+            // cannot supply a restore rectangle at all.
+            if let Some(restore_rect) = window_restore_rect(win.hwnd) {
+                return rect_center_on_monitor(restore_rect, monitor);
+            }
+            return !self.secondary;
+        }
+        win.rect.is_none() && !self.secondary
+    }
+
+    fn combined_windows(&self, snap: &AppSnapshot) -> Vec<WindowInfo> {
+        let mut seen_hwnds: HashSet<isize> = HashSet::with_capacity(snap.windows.len());
+        snap.windows
+            .iter()
+            .filter(|w| {
+                w.hwnd != self.win.hwnd_isize()
+                    && !self.handoff_out.contains(&w.hwnd)
+                    && self.window_on_this_monitor(w)
+                    && seen_hwnds.insert(w.hwnd)
+            })
+            .cloned()
+            .collect()
     }
 
     fn sync_session_order(&mut self, windows: &[WindowInfo]) {
@@ -647,7 +1269,7 @@ impl StageWallView {
 
     fn restore_all_real_windows(&mut self) {
         // Clear confinement FIRST so restoring originally-maximized desktop windows is never clamped!
-        clear_stage_confined_slots();
+        clear_stage_confined_slots(self.stage_owner);
         self.mounted_rects.clear();
         self.mounted_order.clear();
         self.manual_real_hwnds.clear();
@@ -659,7 +1281,7 @@ impl StageWallView {
     }
 
     fn restore_single_real_window(&mut self, hwnd: isize) {
-        remove_stage_confined_slot(hwnd);
+        remove_stage_confined_slot(self.stage_owner, hwnd);
         self.mounted_rects.remove(&hwnd);
         self.mounted_order.retain(|&h| h != hwnd);
         self.manual_real_hwnds.retain(|&h| h != hwnd);
@@ -673,13 +1295,16 @@ impl StageWallView {
         self.restore_all_real_windows();
         self.dwm_thumbs.clear();
         self.session_order.clear();
+        self.handoff_out.clear();
+        self.pending_reveal_hwnd = None;
+        self.transfer_target = None;
         self.strip_suppressed_hwnds.clear();
-        self.tray_hidden_windows.clear();
-        self.tray_wake_paths.clear();
-        self.pending_wake_group = None;
-        self.last_tray_scan_sig = 0;
-        self.last_tray_scan_at = None;
+        self.background_chat_apps.clear();
+        self.bg_icon_hits.clear();
+        self.last_bg_chat_scan_sig = 0;
+        self.last_bg_chat_scan_at = None;
         self.focus_rail_offset = 0;
+        self.focus_template = None;
         self.open = false;
         self.search_focused = false;
         self.ime_preedit.clear();
@@ -696,7 +1321,7 @@ impl StageWallView {
         self.screen_w = screen_w;
         self.screen_h = screen_h;
         if self.open {
-            clear_stage_confined_slots();
+            clear_stage_confined_slots(self.stage_owner);
             self.mounted_rects.clear();
             self.needs_z_sync = true;
             self.dirty = true;
@@ -805,6 +1430,108 @@ impl StageWallView {
         }
     }
 
+    /// Returns the Focus layout for the current frozen window order. Existing template geometry
+    /// stays frozen; new windows only occupy free slots or become scrollable overflow.
+    fn ensure_focus_template(
+        &mut self,
+        side_windows: &[&WindowInfo],
+        hero_aspect: f32,
+        area: RectF,
+    ) {
+        if side_windows.is_empty() {
+            self.focus_template = None;
+            return;
+        }
+        let need_rebuild = self
+            .focus_template
+            .as_ref()
+            .is_none_or(|template| !template.matches_area(area));
+        if need_rebuild {
+            let aspects: Vec<f32> = side_windows
+                .iter()
+                .map(|win| focus_window_aspect(win))
+                .collect();
+            let requested = if self.focus_double_columns { 0 } else { 1 };
+            self.focus_template = FocusLayoutTemplate::build(
+                area,
+                &aspects,
+                requested,
+                hero_aspect,
+                self.focus_hero_right,
+                self.focus_hero_bottom,
+            );
+            return;
+        }
+        // In "double" mode a single-column layout is promoted to two columns only after the
+        // actual window count exceeds the single-column length; after that, overflow scrolls.
+        if self.focus_double_columns {
+            let should_promote = self
+                .focus_template
+                .as_ref()
+                .is_some_and(|t| t.columns == 1 && side_windows.len() > t.capacity);
+            if should_promote {
+                let aspects: Vec<f32> = side_windows
+                    .iter()
+                    .map(|win| focus_window_aspect(win))
+                    .collect();
+                if let Some(double) = FocusLayoutTemplate::build(
+                    area,
+                    &aspects,
+                    2,
+                    hero_aspect,
+                    self.focus_hero_right,
+                    self.focus_hero_bottom,
+                ) {
+                    if double.columns == 2 {
+                        self.focus_template = Some(double);
+                    }
+                }
+            }
+        }
+    }
+
+    fn focus_layout_for(&mut self, ordered: &[&WindowInfo], area: RectF) -> FocusLayout {
+        let remaining_count = ordered.len().saturating_sub(1);
+        if remaining_count == 0 {
+            self.focus_template = None;
+            return compute_focus_layout(area, &[], self.focus_rail_offset);
+        }
+        let hero_aspect = ordered.first().map_or(FOCUS_DEFAULT_ASPECT, |w| focus_window_aspect(w));
+        self.ensure_focus_template(&ordered[1..], hero_aspect, area);
+        match self.focus_template.as_ref() {
+            Some(template) => template.layout(remaining_count, self.focus_rail_offset),
+            None => compute_focus_layout(area, &[], self.focus_rail_offset),
+        }
+    }
+
+    /// Scrolls the Focus rail by one row (one card in a single column, two in the two-column
+    /// overflow layout). Returns true when the offset changed.
+    fn focus_scroll_by(&mut self, ordered: &[&WindowInfo], area: RectF, forward: bool) -> bool {
+        let fl = self.focus_layout_for(ordered, area);
+        let step = fl.columns.max(1);
+        let shown = fl.side_rects.len();
+        if shown == 0 || shown >= fl.rail_total {
+            return false;
+        }
+        let current = fl.rail_offset;
+        let next = if forward {
+            if current + shown >= fl.rail_total {
+                return false;
+            }
+            (current + step).min(fl.rail_total - shown)
+        } else {
+            if current == 0 {
+                return false;
+            }
+            current.saturating_sub(step)
+        };
+        if next == self.focus_rail_offset {
+            return false;
+        }
+        self.focus_rail_offset = next;
+        true
+    }
+
     /// Synchronizes live mounted real windows cleanly with ZERO multi-window flicker:
     /// - Restores any window no longer in `desired` back to its exact desktop `WINDOWPLACEMENT`
     /// - Mounts/repositions ONLY windows whose target rect changed (never spams `SetWindowPos`!)
@@ -851,7 +1578,7 @@ impl StageWallView {
             let want_activate = activate_target == Some(hwnd);
             if rect_changed {
                 // Temporarily release any previous slot confinement before moving to the new slot
-                remove_stage_confined_slot(hwnd);
+                remove_stage_confined_slot(self.stage_owner, hwnd);
                 if mount_real_window_in_stage(hwnd, target, want_activate) {
                     self.mounted_rects.insert(hwnd, target);
                     next_order.push(hwnd);
@@ -873,14 +1600,15 @@ impl StageWallView {
         let order_changed = next_order != self.mounted_order;
         self.mounted_order = next_order;
 
-        if !self.mounted_order.is_empty() && (any_changed || order_changed || self.needs_z_sync) {
-            self.needs_z_sync = false;
+        // Keep this invariant on every render, not only when geometry changed: clicking or
+        // activating the cockpit can put its own topmost surface back above the embedded real
+        // hero, leaving the hero's rectangle looking completely blank until another click.
+        self.needs_z_sync = false;
+        if !self.mounted_order.is_empty() {
             sync_stage_below_real_windows(self.win.hwnd_isize(), &self.mounted_order);
-        } else {
-            self.needs_z_sync = false;
         }
         if any_changed || order_changed {
-            set_stage_confined_slots(&self.mounted_rects);
+            set_stage_confined_slots(self.stage_owner, &self.mounted_rects);
         }
         self.sync_click_raise_guard();
         any_uipi_fallback
@@ -891,15 +1619,28 @@ impl StageWallView {
             let _ = self.win.drain_events();
             return;
         }
+        self.refresh_handoffs(snap);
         let events = self.win.drain_events();
         if events.is_empty() {
             return;
+        }
+        if !self.mounted_order.is_empty()
+            && events.iter().any(|e| {
+                matches!(
+                    e,
+                    WindowEvent::PointerDown { .. } | WindowEvent::PointerUp { .. }
+                )
+            })
+        {
+            // A pointer activation may raise the cockpit surface above its mounted real
+            // windows. Force a repaint so reconcile restores the backdrop below them.
+            self.needs_z_sync = true;
+            self.dirty = true;
         }
         let has_non_move = events
             .iter()
             .any(|e| !matches!(e, WindowEvent::PointerMove { .. } | WindowEvent::PointerLeave));
         let all_windows = if has_non_move {
-            self.refresh_tray_chat_windows(snap, false);
             let aw = self.combined_windows(snap);
             self.sync_session_order(&aw);
             aw
@@ -910,6 +1651,12 @@ impl StageWallView {
         let log_w = (self.screen_w as f32 / dpi).round();
         let log_h = (self.screen_h as f32 / dpi).round();
         let focus_area = RectF::new(16.0, 103.0, log_w - 32.0, (log_h - 117.0).max(220.0));
+        let focus_ctx_before = (
+            self.layout_mode,
+            self.search_query.clone(),
+            self.agent_only,
+            self.focused_hero_hwnd,
+        );
 
         for ev in events {
             match ev {
@@ -961,20 +1708,18 @@ impl StageWallView {
                             self.search_focused = false;
                             self.layout_mode = CockpitLayoutMode::Focus;
                             self.focus_rail_offset = 0;
-                            if !self.trigger_tray_wake(h, actions) {
-                                self.focused_hero_hwnd = h;
-                                self.selected_hwnd = h;
-                                self.pending_activate_hwnd = Some(h);
-                                self.needs_z_sync = true;
-                                self.dirty = true;
-                            }
+                            self.focused_hero_hwnd = h;
+                            self.selected_hwnd = h;
+                            self.pending_activate_hwnd = Some(h);
+                            self.needs_z_sync = true;
+                            self.dirty = true;
                         }
                     }
                 }
                 WindowEvent::KeyDown { vk: 0x25 } if !self.search_focused => {
                     if self.layout_mode == CockpitLayoutMode::Focus {
-                        if self.focus_rail_offset > 0 {
-                            self.focus_rail_offset -= 1;
+                        let ordered = self.ordered_windows(&all_windows);
+                        if self.focus_scroll_by(&ordered, focus_area, false) {
                             self.dirty = true;
                         }
                     } else if self.scroll_offset > 0 {
@@ -984,15 +1729,13 @@ impl StageWallView {
                     }
                 }
                 WindowEvent::KeyDown { vk: 0x27 } if !self.search_focused => {
-                    let count = self.ordered_windows(&all_windows).len();
                     if self.layout_mode == CockpitLayoutMode::Focus {
-                        let rem = count.saturating_sub(1);
-                        let fl = compute_focus_layout(focus_area, rem, self.focus_rail_offset);
-                        if self.focus_rail_offset + fl.side_rects.len() < rem {
-                            self.focus_rail_offset += 1;
+                        let ordered = self.ordered_windows(&all_windows);
+                        if self.focus_scroll_by(&ordered, focus_area, true) {
                             self.dirty = true;
                         }
                     } else {
+                        let count = self.ordered_windows(&all_windows).len();
                         let ps = self.page_size(log_w);
                         if self.scroll_offset + ps < count {
                             self.scroll_offset += 1;
@@ -1004,18 +1747,16 @@ impl StageWallView {
                 WindowEvent::KeyDown { vk: 0x26 }
                     if !self.search_focused && self.layout_mode == CockpitLayoutMode::Focus =>
                 {
-                    if self.focus_rail_offset > 0 {
-                        self.focus_rail_offset -= 1;
+                    let ordered = self.ordered_windows(&all_windows);
+                    if self.focus_scroll_by(&ordered, focus_area, false) {
                         self.dirty = true;
                     }
                 }
                 WindowEvent::KeyDown { vk: 0x28 }
                     if !self.search_focused && self.layout_mode == CockpitLayoutMode::Focus =>
                 {
-                    let rem = self.ordered_windows(&all_windows).len().saturating_sub(1);
-                    let fl = compute_focus_layout(focus_area, rem, self.focus_rail_offset);
-                    if self.focus_rail_offset + fl.side_rects.len() < rem {
-                        self.focus_rail_offset += 1;
+                    let ordered = self.ordered_windows(&all_windows);
+                    if self.focus_scroll_by(&ordered, focus_area, true) {
                         self.dirty = true;
                     }
                 }
@@ -1057,13 +1798,9 @@ impl StageWallView {
                     let count = self.ordered_windows(&all_windows).len();
                     if self.layout_mode == CockpitLayoutMode::Focus {
                         // Scroll ONLY the right column of remaining windows; keep left Hero locked!
-                        let rem = count.saturating_sub(1);
-                        let fl = compute_focus_layout(focus_area, rem, self.focus_rail_offset);
-                        if delta < 0 && self.focus_rail_offset + fl.side_rects.len() < rem {
-                            self.focus_rail_offset += 1;
-                            self.dirty = true;
-                        } else if delta > 0 && self.focus_rail_offset > 0 {
-                            self.focus_rail_offset -= 1;
+                        let ordered = self.ordered_windows(&all_windows);
+                        let forward = delta < 0;
+                        if self.focus_scroll_by(&ordered, focus_area, forward) {
                             self.dirty = true;
                         }
                     } else {
@@ -1124,14 +1861,12 @@ impl StageWallView {
                     if let Some(hwnd) = target {
                         self.layout_mode = CockpitLayoutMode::Focus;
                         self.focus_rail_offset = 0;
-                        if !self.trigger_tray_wake(hwnd, actions) {
-                            self.focused_hero_hwnd = hwnd;
-                            self.selected_hwnd = hwnd;
-                            self.pending_activate_hwnd = Some(hwnd);
-                            self.scroll_offset = 0;
-                            self.needs_z_sync = true;
-                            self.dirty = true;
-                        }
+                        self.focused_hero_hwnd = hwnd;
+                        self.selected_hwnd = hwnd;
+                        self.pending_activate_hwnd = Some(hwnd);
+                        self.scroll_offset = 0;
+                        self.needs_z_sync = true;
+                        self.dirty = true;
                     }
                 }
                 WindowEvent::PointerDown {
@@ -1241,16 +1976,14 @@ impl StageWallView {
                                 }
                             }
                             CockpitHit::FocusRailUp => {
-                                if self.focus_rail_offset > 0 {
-                                    self.focus_rail_offset -= 1;
+                                let ordered = self.ordered_windows(&all_windows);
+                                if self.focus_scroll_by(&ordered, focus_area, false) {
                                     self.dirty = true;
                                 }
                             }
                             CockpitHit::FocusRailDown => {
-                                let rem = self.ordered_windows(&all_windows).len().saturating_sub(1);
-                                let fl = compute_focus_layout(focus_area, rem, self.focus_rail_offset);
-                                if self.focus_rail_offset + fl.side_rects.len() < rem {
-                                    self.focus_rail_offset += 1;
+                                let ordered = self.ordered_windows(&all_windows);
+                                if self.focus_scroll_by(&ordered, focus_area, true) {
                                     self.dirty = true;
                                 }
                             }
@@ -1265,8 +1998,12 @@ impl StageWallView {
                                 return;
                             }
                             CockpitHit::RefreshAll => {
-                                self.refresh_tray_chat_windows(snap, true);
+                                self.refresh_background_chat_apps(snap, true);
                                 actions.push(AppAction::RefreshAll);
+                                self.dirty = true;
+                            }
+                            CockpitHit::WakeTrayApp(path) => {
+                                actions.push(AppAction::LaunchPath(path));
                                 self.dirty = true;
                             }
                             CockpitHit::CardClose(h) => {
@@ -1291,14 +2028,12 @@ impl StageWallView {
                                 self.layout_mode = CockpitLayoutMode::Focus;
                                 self.strip_suppressed_hwnds.clear();
                                 self.focus_rail_offset = 0;
-                                if !self.trigger_tray_wake(h, actions) {
-                                    self.focused_hero_hwnd = h;
-                                    self.selected_hwnd = h;
-                                    self.pending_activate_hwnd = Some(h);
-                                    self.scroll_offset = 0;
-                                    self.needs_z_sync = true;
-                                    self.dirty = true;
-                                }
+                                self.focused_hero_hwnd = h;
+                                self.selected_hwnd = h;
+                                self.pending_activate_hwnd = Some(h);
+                                self.scroll_offset = 0;
+                                self.needs_z_sync = true;
+                                self.dirty = true;
                             }
                             CockpitHit::CardTogglePin(h) => {
                                 self.toggle_pin_hwnd(h);
@@ -1311,9 +2046,6 @@ impl StageWallView {
                             }
                             CockpitHit::CardToggleReal(h) => {
                                 if self.native_paths.contains_key(&h) { continue; }
-                                if self.trigger_tray_wake(h, actions) {
-                                    continue;
-                                }
                                 self.selected_hwnd = h;
                                 self.uipi_fallback_hwnds.remove(&h);
                                 match self.layout_mode {
@@ -1357,14 +2089,9 @@ impl StageWallView {
                                 self.dirty = true;
                             }
                             CockpitHit::CardSelectViewport(h) => {
-                                if let Some(path) = self.native_paths.get(&h).cloned() {
+                                if self.native_paths.contains_key(&h) {
                                     self.close();
-                                    actions.push(if snap.windows.iter().any(|window| window.hwnd == h) {
-                                        AppAction::FocusWindow(h)
-                                    } else { AppAction::LaunchPath(path) });
-                                    continue;
-                                }
-                                if self.trigger_tray_wake(h, actions) {
+                                    actions.push(AppAction::FocusWindow(h));
                                     continue;
                                 }
                                 self.selected_hwnd = h;
@@ -1394,6 +2121,16 @@ impl StageWallView {
                                 }
                                 self.needs_z_sync = true;
                                 self.dirty = true;
+                            }
+                            CockpitHit::CardTransfer(h) => {
+                                if h > 0 {
+                                    if let Some(target) = self.transfer_target {
+                                        actions.push(AppAction::TransferStageWindow {
+                                            hwnd: h,
+                                            target,
+                                        });
+                                    }
+                                }
                             }
                         }
                     } else {
@@ -1427,6 +2164,17 @@ impl StageWallView {
                 _ => {}
             }
         }
+        let focus_ctx_after = (
+            self.layout_mode,
+            self.search_query.clone(),
+            self.agent_only,
+            self.focused_hero_hwnd,
+        );
+        // Explicit user actions (filter/search/mode/hero switch) rebuild the template.
+        // Ordinary new-window discovery must NOT rebuild it (that would move the hero).
+        if focus_ctx_after != focus_ctx_before {
+            self.focus_template = None;
+        }
     }
 
     pub fn render(
@@ -1444,10 +2192,14 @@ impl StageWallView {
             return;
         }
 
+        if self.secondary {
+            // Secondary monitors can change DPI/scale without rebuilding the cockpit.
+            self.win.refresh_dpi_scale();
+        }
         let dpi = self.win.dpi_scale.max(0.5);
         let lw = (self.screen_w as f32 / dpi).round() as i32;
         let lh = (self.screen_h as f32 / dpi).round() as i32;
-        self.win.set_bounds(0, 0, lw, lh);
+        self.win.set_bounds(self.screen_left, self.screen_top, lw, lh);
         if self.needs_front {
             self.needs_front = false;
             self.needs_z_sync = true;
@@ -1459,14 +2211,27 @@ impl StageWallView {
         let w = lw as f32;
         let h = lh as f32;
         let pal = StagePalette::for_mode(self.theme_mode);
+        let focus_double = cfg.stage_wall.focus_columns == "double";
+        let focus_hero_right = cfg.stage_wall.focus_hero_side == "right";
+        let focus_hero_bottom = cfg.stage_wall.focus_hero_vertical == "bottom";
+        if focus_double != self.focus_double_columns
+            || focus_hero_right != self.focus_hero_right
+            || focus_hero_bottom != self.focus_hero_bottom
+        {
+            self.focus_double_columns = focus_double;
+            self.focus_hero_right = focus_hero_right;
+            self.focus_hero_bottom = focus_hero_bottom;
+            self.focus_template = None;
+        }
         let now = Local::now();
         let clock_txt = now.format("%H:%M").to_string();
 
-        self.refresh_tray_chat_windows(snap, false);
+        self.refresh_background_chat_apps(snap, false);
+        self.refresh_handoffs(snap);
         let all_windows = self.combined_windows(snap);
         self.sync_session_order(&all_windows);
 
-        // Ensure icons for tray-hidden WeChat / QQ / IM apps are cached in GPU!
+        // Ensure app icons for real windows and background chat wake icons are cached.
         let mut missing_icons: Vec<String> = Vec::new();
         for win in &all_windows {
             if !win.exe_path.is_empty()
@@ -1474,6 +2239,14 @@ impl StageWallView {
                 && self.requested_icons.insert(win.exe_path.clone())
             {
                 missing_icons.push(win.exe_path.clone());
+            }
+        }
+        for app in &self.background_chat_apps {
+            if !app.exe_path.is_empty()
+                && gpu.get_cached_bitmap(&app.exe_path).is_none()
+                && self.requested_icons.insert(app.exe_path.clone())
+            {
+                missing_icons.push(app.exe_path.clone());
             }
         }
         if !missing_icons.is_empty() {
@@ -1486,13 +2259,35 @@ impl StageWallView {
         if self.scroll_offset > total_wins.saturating_sub(ps) {
             self.scroll_offset = total_wins.saturating_sub(ps);
         }
+        if let Some(reveal) = self.pending_reveal_hwnd {
+            if all_windows.iter().any(|win| win.hwnd == reveal) {
+                self.selected_hwnd = reveal;
+                match self.layout_mode {
+                    CockpitLayoutMode::Focus => {
+                        // Make the transferred window the main interactive window on the
+                        // destination cockpit so a full frozen rail can never hide it.
+                        self.focused_hero_hwnd = reveal;
+                        self.focus_template = None;
+                        self.focus_rail_offset = 0;
+                    }
+                    _ => {
+                        if let Some(idx) = ordered.iter().position(|win| win.hwnd == reveal) {
+                            self.scroll_offset = (idx / ps.max(1)) * ps.max(1);
+                        }
+                    }
+                }
+                self.pending_reveal_hwnd = None;
+            } else if !snap.windows.iter().any(|win| win.hwnd == reveal) {
+                self.pending_reveal_hwnd = None;
+            }
+        }
         if self.layout_mode == CockpitLayoutMode::Focus
             && (self.focused_hero_hwnd == 0
                 || !ordered.iter().any(|win| win.hwnd == self.focused_hero_hwnd))
         {
             self.focused_hero_hwnd = ordered
                 .iter()
-                .find(|win| win.hwnd > 0 && !self.tray_wake_paths.contains_key(&win.hwnd))
+                .find(|win| win.hwnd > 0)
                 .or_else(|| ordered.first())
                 .map(|win| win.hwnd)
                 .unwrap_or(0);
@@ -1539,6 +2334,9 @@ impl StageWallView {
             w - 32.0,
             (h - (sub_y + sub_h + 24.0)).max(220.0),
         );
+        if self.layout_mode != CockpitLayoutMode::Focus {
+            self.focus_template = None;
+        }
 
         let (visible, card_rects, focus_layout_opt): (
             Vec<&WindowInfo>,
@@ -1550,7 +2348,19 @@ impl StageWallView {
             } else {
                 let hero = ordered[0];
                 let remaining = &ordered[1..];
-                let fl = compute_focus_layout(area, remaining.len(), self.focus_rail_offset);
+                let fl = if remaining.is_empty() {
+                    self.focus_template = None;
+                    compute_focus_layout(area, &[], self.focus_rail_offset)
+                } else {
+                    let hero_aspect = focus_window_aspect(hero);
+                    self.ensure_focus_template(remaining, hero_aspect, area);
+                    match self.focus_template.as_ref() {
+                        Some(template) => {
+                            template.layout(remaining.len(), self.focus_rail_offset)
+                        }
+                        None => compute_focus_layout(area, &[], self.focus_rail_offset),
+                    }
+                };
                 self.focus_rail_offset = fl.rail_offset;
                 let mut vis = Vec::with_capacity(1 + fl.side_rects.len());
                 let mut rects = Vec::with_capacity(1 + fl.side_rects.len());
@@ -1623,7 +2433,7 @@ impl StageWallView {
         }).map(|window| (window.hwnd, window.exe_path.clone())).collect();
         // Even in Focus mode, wait for the client to show its own input-ready window.
         desired_real_ids.retain(|hwnd| {
-            !self.native_paths.contains_key(hwnd) && !self.tray_wake_paths.contains_key(hwnd)
+            !self.native_paths.contains_key(hwnd)
         });
         let all_real_active = !desired_real_ids.is_empty()
             && (self.all_real_spatial
@@ -1639,9 +2449,12 @@ impl StageWallView {
         let mut ime_caret: Option<(f32, f32, f32)> = None;
         let selected_hwnd = self.selected_hwnd;
         let pinned_set: HashSet<isize> = self.pinned_order.iter().copied().collect();
-        let tray_hidden_set: HashSet<_> = self.tray_wake_paths.keys().copied().collect();
         let hover_pos = self.hover_pos;
         let cropped = self.cropped_hwnds.clone();
+        let bg_chat_apps = self.background_chat_apps.clone();
+        let transfer_enabled = self.transfer_target.is_some();
+        let transfer_label = if self.secondary { "→主屏" } else { "→副屏" };
+        let mut bg_chat_rects: Vec<(RectF, String)> = Vec::new();
         let scroll_off = self.scroll_offset;
         let total_pages = if layout_mode == CockpitLayoutMode::Focus {
             1
@@ -1971,6 +2784,74 @@ impl StageWallView {
                 hits.push((r, CockpitHit::SetLayout(mode)));
             }
 
+            // 2b. Background Tray Wake Icons: chat apps in v1.7.2's tray-wake scope, only
+            // while tray-resident. Kept out of the window-card list; clicking wakes the real
+            // window and hovering forwards to the app's native tray hover popup.
+            if !bg_chat_apps.is_empty() {
+                let btn = 34.0f32;
+                let gap = 6.0f32;
+                let n = bg_chat_apps.len() as f32;
+                let cluster_w = n * btn + (n - 1.0) * gap;
+                let telemetry_right = if w >= 1220.0 {
+                    px + 158.0
+                } else if w >= 1060.0 {
+                    px
+                } else {
+                    290.0
+                };
+                let start_x = seg_r.x - 14.0 - cluster_w;
+                if start_x >= telemetry_right + 12.0 {
+                    for (i, app) in bg_chat_apps.iter().enumerate() {
+                        let r = RectF::new(
+                            start_x + i as f32 * (btn + gap),
+                            hud_top + 6.0,
+                            btn,
+                            btn,
+                        );
+                        let hov = hover_pos.is_some_and(|(hx, hy)| r.contains(hx, hy));
+                        c.fill_circle(
+                            r.cx(),
+                            r.cy(),
+                            btn * 0.5,
+                            if hov { pal.gold_soft } else { pal.pill_bg },
+                        );
+                        c.stroke_circle(
+                            r.cx(),
+                            r.cy(),
+                            btn * 0.5,
+                            if hov { pal.gold } else { pal.pill_rim },
+                            if hov { 1.2 } else { 1.0 },
+                        );
+                        let icon_sz = 22.0f32;
+                        if let Some(bmp) = gpu.get_cached_bitmap(&app.exe_path) {
+                            c.draw_bitmap(
+                                &bmp,
+                                RectF::new(
+                                    r.cx() - icon_sz * 0.5,
+                                    r.cy() - icon_sz * 0.5,
+                                    icon_sz,
+                                    icon_sz,
+                                ),
+                                1.0,
+                            );
+                        } else {
+                            c.draw_text(
+                                app.app_name,
+                                r,
+                                10.5,
+                                TextWeight::Bold,
+                                if hov { pal.gold } else { pal.text },
+                                TextAlign::Center,
+                            );
+                        }
+                        // Small gold tray-running status dot.
+                        c.fill_circle(r.right() - 5.5, r.bottom() - 5.5, 2.4, pal.gold);
+                        hits.push((r, CockpitHit::WakeTrayApp(app.exe_path.clone())));
+                        bg_chat_rects.push((r, app.exe_path.clone()));
+                    }
+                }
+            }
+
             // 3. Top Row 2: Ultra-Clean Sub-Bar (`全真窗互动` + Search | Pager + `自动排布`)
             let real_cnt = desired_real_ids.len();
             let all_real_r = RectF::new(16.0, sub_y, 138.0, sub_h);
@@ -2137,16 +3018,22 @@ impl StageWallView {
                         c.fill_rounded_rect(rh, 12.0, pal.pill_bg);
                         c.stroke_rounded_rect(rh, 12.0, pal.pill_rim, 0.9);
                         let shown_n = fl.side_rects.len();
+                        let scrolling = fl.rail_total > shown_n;
                         let lbl = format!("剩余窗口 ({})", fl.rail_total);
+                        let lbl_w = if scrolling {
+                            (rh.w - 10.0 - 8.0 - 50.0 - 6.0).max(48.0)
+                        } else {
+                            (rh.w - 20.0).min(118.0)
+                        };
                         c.draw_text(
                             &lbl,
-                            RectF::new(rh.x + 10.0, rh.y, 118.0, rh.h),
+                            RectF::new(rh.x + 10.0, rh.y, lbl_w, rh.h),
                             10.6,
                             TextWeight::SemiBold,
                             pal.text,
                             TextAlign::Left,
                         );
-                        if fl.rail_total > shown_n {
+                        if scrolling {
                             let down_r = RectF::new(rh.right() - 26.0, rh.y + 2.0, 22.0, rh.h - 4.0);
                             let up_r = RectF::new(down_r.x - 24.0, rh.y + 2.0, 22.0, rh.h - 4.0);
                             let can_up = fl.rail_offset > 0;
@@ -2179,23 +3066,31 @@ impl StageWallView {
                                 fl.rail_offset + shown_n,
                                 fl.rail_total
                             );
-                            c.draw_text(
-                                &range_txt,
-                                RectF::new(rh.x + 124.0, rh.y, (up_r.x - rh.x - 130.0).max(40.0), rh.h),
-                                9.8,
-                                TextWeight::Medium,
-                                pal.muted,
-                                TextAlign::Right,
-                            );
-                        } else {
-                            c.draw_text(
-                                "点击切换主窗",
-                                RectF::new(rh.x + 120.0, rh.y, (rh.w - 130.0).max(60.0), rh.h),
-                                9.8,
-                                TextWeight::Normal,
-                                pal.muted.with_alpha(0.75),
-                                TextAlign::Right,
-                            );
+                            let range_x = rh.x + 10.0 + lbl_w + 6.0;
+                            let range_w = up_r.x - range_x - 6.0;
+                            if range_w >= 36.0 {
+                                c.draw_text(
+                                    &range_txt,
+                                    RectF::new(range_x, rh.y, range_w, rh.h),
+                                    9.8,
+                                    TextWeight::Medium,
+                                    pal.muted,
+                                    TextAlign::Right,
+                                );
+                            }
+                        } else if rh.w >= 190.0 {
+                            let hint_x = rh.x + 10.0 + lbl_w + 6.0;
+                            let hint_w = rh.right() - 10.0 - hint_x;
+                            if hint_w >= 50.0 {
+                                c.draw_text(
+                                    "点击切换主窗",
+                                    RectF::new(hint_x, rh.y, hint_w, rh.h),
+                                    9.8,
+                                    TextWeight::Normal,
+                                    pal.muted.with_alpha(0.75),
+                                    TextAlign::Right,
+                                );
+                            }
                         }
                     }
                 }
@@ -2208,8 +3103,6 @@ impl StageWallView {
                     let is_hov = hover_pos.is_some_and(|(hx, hy)| card.contains(hx, hy));
                     let is_cropped = cropped.contains(&win.hwnd);
                     let is_focus_side = layout_mode == CockpitLayoutMode::Focus && idx > 0;
-                    let is_tray_parked = !is_real
-                        && (win.hwnd < 0 || tray_hidden_set.contains(&win.hwnd));
 
                     let (border_col, border_w) = if is_real {
                         (pal.gold, 1.8)
@@ -2235,7 +3128,11 @@ impl StageWallView {
                     c.fill_rounded_rect(card, 15.0, pal.card_bg);
                     c.stroke_rounded_rect(card, 15.0, border_col, border_w);
 
-                    let hdr_h = if is_focus_side { 28.0f32 } else { 34.0f32 };
+                    let hdr_h = if is_focus_side {
+                        FOCUS_SIDE_HEADER_H
+                    } else {
+                        34.0f32
+                    };
                     let hdr = RectF::new(card.x + 1.0, card.y + 1.0, card.w - 2.0, hdr_h);
                     card_headers.push((hdr, win.hwnd));
                     c.fill_rounded_rect(hdr, 13.0, pal.card_hdr);
@@ -2255,7 +3152,7 @@ impl StageWallView {
                             if is_hov { pal.gold } else { pal.gold_soft },
                         );
                         c.draw_text(
-                            if is_tray_parked { "唤出" } else { "主窗" },
+                            "主窗",
                             act_r,
                             9.4,
                             TextWeight::Bold,
@@ -2281,6 +3178,33 @@ impl StageWallView {
                         );
                         hits.push((pin_btn, CockpitHit::CardTogglePin(win.hwnd)));
                         ctrl_left = pin_btn.x - 6.0;
+                        if transfer_enabled {
+                            let transfer_btn = RectF::new(
+                                ctrl_left - 46.0,
+                                hdr.cy() - 9.0,
+                                46.0,
+                                18.0,
+                            );
+                            c.fill_rounded_rect(
+                                transfer_btn,
+                                9.0,
+                                if is_hov {
+                                    pal.ice.with_alpha(0.34)
+                                } else {
+                                    pal.ice_soft
+                                },
+                            );
+                            c.draw_text(
+                                transfer_label,
+                                transfer_btn,
+                                8.8,
+                                TextWeight::Bold,
+                                pal.ice,
+                                TextAlign::Center,
+                            );
+                            hits.push((transfer_btn, CockpitHit::CardTransfer(win.hwnd)));
+                            ctrl_left = transfer_btn.x - 6.0;
+                        }
                     } else {
                         // Full Card Header: Traffic lights + [自定景框] [★] [真窗 / 真窗中 × / 唤出真窗]
                         let b_red = RectF::new(hdr.x + 11.0, hdr.cy() - 5.0, 10.0, 10.0);
@@ -2296,8 +3220,6 @@ impl StageWallView {
 
                         let real_btn_w = if is_real {
                             68.0
-                        } else if is_tray_parked {
-                            62.0
                         } else {
                             48.0
                         };
@@ -2325,8 +3247,6 @@ impl StageWallView {
                                 "原生打开"
                             } else if is_real {
                                 "真窗中 ×"
-                            } else if is_tray_parked {
-                                "唤出真窗"
                             } else {
                                 "真窗"
                             },
@@ -2358,7 +3278,35 @@ impl StageWallView {
                         hits.push((pin_btn, CockpitHit::CardTogglePin(win.hwnd)));
                         ctrl_left = pin_btn.x - 6.0;
 
-                        if !is_real && !native_only && !is_tray_parked && card.w >= 320.0 {
+                        if transfer_enabled && card.w >= 300.0 {
+                            let transfer_btn = RectF::new(
+                                ctrl_left - 46.0,
+                                hdr.cy() - 10.5,
+                                46.0,
+                                21.0,
+                            );
+                            c.fill_rounded_rect(
+                                transfer_btn,
+                                10.5,
+                                if is_hov {
+                                    pal.ice.with_alpha(0.34)
+                                } else {
+                                    pal.ice_soft
+                                },
+                            );
+                            c.draw_text(
+                                transfer_label,
+                                transfer_btn,
+                                9.4,
+                                TextWeight::Bold,
+                                pal.ice,
+                                TextAlign::Center,
+                            );
+                            hits.push((transfer_btn, CockpitHit::CardTransfer(win.hwnd)));
+                            ctrl_left = transfer_btn.x - 6.0;
+                        }
+
+                        if !is_real && !native_only && card.w >= 320.0 {
                             let crop_btn = RectF::new(ctrl_left - 54.0, hdr.cy() - 10.5, 54.0, 21.0);
                             c.fill_rounded_rect(
                                 crop_btn,
@@ -2390,8 +3338,7 @@ impl StageWallView {
                     }
                     let unread = extract_unread_badge(&win.title);
                     let badge_space = if unread > 0 { 24.0 } else { 0.0 };
-                    let tray_tag_w = if is_tray_parked && !is_focus_side { 36.0 } else { 0.0 };
-                    let title_w = (ctrl_left - ix - 14.0 - badge_space - tray_tag_w).max(28.0);
+                    let title_w = (ctrl_left - ix - 14.0 - badge_space).max(28.0);
                     c.draw_text_ex(
                         &win.app_name,
                         RectF::new(ix, hdr.y, title_w, hdr.h),
@@ -2403,20 +3350,13 @@ impl StageWallView {
                         true,
                     );
                     let dot_x = (ix + (win.app_name.chars().count() as f32 * 8.0 + 8.0).min(title_w))
-                        .min(ctrl_left - 8.0 - badge_space - tray_tag_w);
+                        .min(ctrl_left - 8.0 - badge_space);
                     let dot_col = if is_real {
                         pal.gold
-                    } else if is_tray_parked {
-                        pal.yellow
                     } else {
                         pal.green
                     };
                     c.fill_circle(dot_x, hdr.cy(), 2.8, dot_col);
-                    if tray_tag_w > 0.0 {
-                        let tr = RectF::new(ctrl_left - tray_tag_w - badge_space, hdr.cy() - 8.0, 32.0, 16.0);
-                        c.fill_rounded_rect(tr, 8.0, pal.gold_soft);
-                        c.draw_text("托盘", tr, 8.8, TextWeight::SemiBold, pal.gold, TextAlign::Center);
-                    }
                     if unread > 0 {
                         let ur = RectF::new(ctrl_left - 22.0, hdr.cy() - 8.0, 20.0, 16.0);
                         c.fill_rounded_rect(ur, 8.0, pal.red);
@@ -2431,7 +3371,11 @@ impl StageWallView {
                     }
 
                     // Full-Height Real Window / DWM Live Preview / Tray Wake Viewport
-                    let vp_pad = if is_focus_side { 5.0 } else { 6.0 };
+                    let vp_pad = if is_focus_side {
+                        FOCUS_SIDE_VP_PAD
+                    } else {
+                        6.0
+                    };
                     let vp = RectF::new(
                         card.x + vp_pad,
                         hdr.bottom() + vp_pad,
@@ -2452,49 +3396,15 @@ impl StageWallView {
                         desired_mounts.push((
                             win.hwnd,
                             ScreenRect {
-                                left: (mount_vp.x * dpi).round() as i32,
-                                top: (mount_vp.y * dpi).round() as i32,
-                                right: (mount_vp.right() * dpi).round() as i32,
-                                bottom: (mount_vp.bottom() * dpi).round() as i32,
+                                left: self.screen_left + (mount_vp.x * dpi).round() as i32,
+                                top: self.screen_top + (mount_vp.y * dpi).round() as i32,
+                                right: self.screen_left + (mount_vp.right() * dpi).round() as i32,
+                                bottom: self.screen_top + (mount_vp.bottom() * dpi).round() as i32,
                             },
                         ));
                     } else if native_only {
                         c.draw_text("原生窗口 · 点击打开", vp.inset(8.0, 8.0), 12.0,
                             TextWeight::Medium, pal.muted, TextAlign::Center);
-                    } else if is_tray_parked {
-                        // Sleek in-card tray wake view (since Windows DWM cannot render SW_HIDE thumbnails)
-                        let compact_vp = vp.h < 108.0;
-                        let big_ic = if compact_vp { 26.0 } else { 42.0 };
-                        if let Some(bmp) = gpu.get_cached_bitmap(&win.exe_path) {
-                            let iy = if compact_vp {
-                                vp.cy() - big_ic * 0.5 - 10.0
-                            } else {
-                                vp.cy() - big_ic * 0.5 - 18.0
-                            };
-                            c.draw_bitmap(&bmp, RectF::new(vp.cx() - big_ic * 0.5, iy, big_ic, big_ic), 1.0);
-                        }
-                        let hint_y = if compact_vp { vp.cy() + 6.0 } else { vp.cy() + 12.0 };
-                        c.draw_text(
-                            "后台托盘运行中",
-                            RectF::new(vp.x + 8.0, hint_y, vp.w - 16.0, 16.0),
-                            if compact_vp { 10.0 } else { 11.2 },
-                            TextWeight::Medium,
-                            pal.muted,
-                            TextAlign::Center,
-                        );
-                        if !compact_vp {
-                            let pill_w = 132.0f32.min(vp.w - 20.0);
-                            let pr = RectF::new(vp.cx() - pill_w * 0.5, hint_y + 22.0, pill_w, 22.0);
-                            c.fill_rounded_rect(pr, 11.0, if is_hov { pal.gold } else { pal.gold_soft });
-                            c.draw_text(
-                                "点击唤出真窗互动",
-                                pr,
-                                10.2,
-                                TextWeight::SemiBold,
-                                if is_hov { pal.on_gold } else { pal.gold },
-                                TextAlign::Center,
-                            );
-                        }
                     } else {
                         let src_crop = if is_cropped {
                             Some((0.18, 0.08, 0.98, 0.94))
@@ -2531,6 +3441,7 @@ impl StageWallView {
         let needs_fallback_repaint = self.reconcile_real_windows(&desired_mounts);
 
         self.hits = hits;
+        self.bg_icon_hits = bg_chat_rects;
         self.card_viewports = card_viewports;
         self.card_headers = card_headers;
         self.last_hover_paint_at = Instant::now();
@@ -2544,31 +3455,161 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hidden_chat_card_waits_for_client_activation_even_with_a_real_hwnd() -> anyhow::Result<()> {
-        let mut view = StageWallView::new(1280, 720)?;
-        let hwnd = view.win.hwnd_isize();
-        let chat = WindowInfo {
-            hwnd,
-            pid: std::process::id(),
-            exe_path: "Weixin.exe".into(),
+    fn stage_wall_lists_only_real_desktop_windows() -> anyhow::Result<()> {
+        let view = StageWallView::new(1280, 720)?;
+        let real = WindowInfo {
+            hwnd: 0x1234,
+            pid: 42,
+            title: "文档".into(),
+            exe_path: r"C:\Apps\Editor.exe".into(),
+            app_name: "Editor".into(),
             ..Default::default()
         };
         let mut snap = AppSnapshot::default();
-        view.tray_hidden_windows.push(chat.clone());
-        let mut actions = Vec::new();
-        assert_eq!(view.combined_windows(&snap).len(), 1);
-        assert!(view.trigger_tray_wake(hwnd, &mut actions));
-        assert!(matches!(&actions[..], [AppAction::LaunchPath(path)] if path == "Weixin.exe"));
-        assert_eq!(view.pending_wake_group, Some("wechat"));
+        snap.windows.push(real.clone());
+        // The desktop scan should never yield duplicates, but the card list must stay unique.
+        snap.windows.push(real.clone());
+        // Hidden-to-tray chat apps (QQ / Discord / WeChat) only expose tray icons or SW_HIDE HWNDs;
+        // they must not be turned into Stage Wall window cards.
+        snap.tray_items.push(macdesk_core::state::TrayAppItem {
+            exe_path: r"C:\Apps\Discord.exe".into(),
+            title: "Discord".into(),
+            ..Default::default()
+        });
+        snap.tray_items.push(macdesk_core::state::TrayAppItem {
+            exe_path: r"C:\Apps\QQ.exe".into(),
+            title: "QQ".into(),
+            ..Default::default()
+        });
+        let listed = view.combined_windows(&snap);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].hwnd, real.hwnd);
+        Ok(())
+    }
 
-        // The foreground scan can still refer to the hidden HWND for a frame.
-        snap.windows.push(chat);
-        assert_eq!(view.combined_windows(&snap).len(), 1);
-        assert!(view.tray_wake_paths.contains_key(&hwnd));
-        view.win.show();
-        assert_eq!(view.combined_windows(&snap).len(), 1);
-        assert!(!view.trigger_tray_wake(hwnd, &mut actions));
-        assert_eq!(actions.len(), 1);
+    #[test]
+    fn top_bar_wake_icons_cover_background_chat_apps_in_v172_scope() {
+        let tray_item = |exe: &str, title: &str| TrayAppItem {
+            exe_path: exe.into(),
+            title: title.into(),
+            ..Default::default()
+        };
+        let hidden = vec![BackgroundChatApp {
+            group: "wechat",
+            app_name: "微信",
+            exe_path: r"C:\Apps\Weixin.exe".into(),
+        }];
+        let tray = vec![
+            tray_item(r"C:\Apps\Weixin.exe", "微信"),
+            tray_item(r"C:\Apps\QQ.exe", "QQ"),
+            tray_item(r"C:\Apps\Discord.exe", "Discord"),
+            tray_item(r"C:\Apps\Steam.exe", "Steam"),
+        ];
+        // Hidden WeChat + tray WeChat collapse to one icon; QQ and Discord come from tray
+        // fallback in v1.7.2 chat order; Steam never qualifies.
+        let apps = merge_background_chat_apps(&[], hidden.clone(), &tray);
+        assert_eq!(apps.len(), 3);
+        assert_eq!(apps[0].group, "wechat");
+        assert_eq!(apps[0].app_name, "微信");
+        assert_eq!(apps[1].group, "qq");
+        assert_eq!(apps[1].app_name, "QQ");
+        assert_eq!(apps[2].group, "discord");
+        assert_eq!(apps[2].app_name, "Discord");
+        assert!(apps.iter().all(|app| app.exe_path != r"C:\Apps\Steam.exe"));
+
+        // A visible QQ window removes the top-bar QQ icon; WeChat and Discord stay background.
+        let visible_qq = vec![WindowInfo {
+            hwnd: 0x2001,
+            exe_path: r"C:\Apps\QQ.exe".into(),
+            title: "QQ".into(),
+            ..Default::default()
+        }];
+        let apps = merge_background_chat_apps(&visible_qq, hidden.clone(), &tray);
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0].group, "wechat");
+        assert_eq!(apps[1].group, "discord");
+
+        // Visible WeChat window removes the WeChat icon even if a hidden/stale entry still exists.
+        let visible_wechat = vec![WindowInfo {
+            hwnd: 0x2002,
+            exe_path: r"C:\Apps\Weixin.exe".into(),
+            title: "微信".into(),
+            ..Default::default()
+        }];
+        let apps = merge_background_chat_apps(&visible_wechat, hidden, &[]);
+        assert!(apps.is_empty());
+
+        // Visible Discord window removes the Discord icon; WeChat and QQ stay background.
+        let visible_discord = vec![WindowInfo {
+            hwnd: 0x2003,
+            exe_path: r"C:\Apps\Discord.exe".into(),
+            title: "Discord".into(),
+            ..Default::default()
+        }];
+        let apps = merge_background_chat_apps(&visible_discord, Vec::new(), &tray);
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0].group, "wechat");
+        assert_eq!(apps[1].group, "qq");
+        assert!(apps.iter().all(|app| app.group != "discord"));
+
+        // Nothing running in the background -> no top-bar icons at all.
+        let apps = merge_background_chat_apps(&visible_qq, Vec::new(), &[]);
+        assert!(apps.is_empty());
+    }
+
+    #[test]
+    fn stage_top_icon_hover_forwards_to_native_tray_hover() -> anyhow::Result<()> {
+        let mut view = StageWallView::new(1280, 720)?;
+        view.open = true;
+        view.hover_pos = Some((78.0, 30.0));
+        view.bg_icon_hits = vec![(
+            RectF::new(60.0, 12.0, 34.0, 34.0),
+            r"C:\Apps\QQ.exe".into(),
+        )];
+        let mut snap = AppSnapshot::default();
+        snap.tray_items.push(TrayAppItem {
+            id: "tray-qq".into(),
+            hwnd: 0x40080,
+            uid: 1,
+            callback_msg: 0x47d,
+            u_version: 0,
+            pid: 24200,
+            title: "QQ".into(),
+            exe_path: r"C:\Apps\QQ.exe".into(),
+            ..Default::default()
+        });
+        let mut actions = Vec::new();
+        view.sync_tray_hover(&snap, &mut actions);
+        assert!(matches!(
+            actions.as_slice(),
+            [AppAction::TrayHover { item, entered: true }] if item.title == "QQ"
+        ));
+        assert_eq!(
+            view.hover_tray_item.as_ref().map(|item| item.title.as_str()),
+            Some("QQ")
+        );
+
+        // Legacy tray callbacks (QQ) are pulsed while the pointer stays over the icon.
+        actions.clear();
+        view.sync_tray_hover(&snap, &mut actions);
+        assert!(actions.is_empty());
+        assert!(view.next_deadline_ms().is_some());
+        view.hover_tray_pulse_at = Some(Instant::now() - Duration::from_millis(50));
+        view.sync_tray_hover(&snap, &mut actions);
+        assert!(matches!(
+            actions.as_slice(),
+            [AppAction::TrayHoverPulse { item }] if item.title == "QQ"
+        ));
+
+        // Leaving the icon ends the forwarded hover.
+        actions.clear();
+        view.hover_pos = None;
+        view.sync_tray_hover(&snap, &mut actions);
+        assert!(matches!(
+            actions.as_slice(),
+            [AppAction::TrayHover { item, entered: false }] if item.title == "QQ"
+        ));
+        assert!(view.hover_tray_item.is_none());
         Ok(())
     }
 
@@ -2635,11 +3676,12 @@ mod tests {
     #[test]
     fn focus_layout_pins_big_left_hero_and_stacks_remaining_windows_on_right() {
         let area = RectF::new(16.0, 100.0, 1888.0, 966.0);
-        // 1 hero + 6 remaining -> all 6 fit in right column at once on 1080p!
-        let fl6 = compute_focus_layout(area, 6, 0);
+        // 1 hero + 6 remaining -> all 6 fit in the right column at once on 1080p.
+        let fl6 = compute_focus_layout(area, &[FOCUS_DEFAULT_ASPECT; 6], 0);
         assert!(fl6.hero_rect.w >= area.w * 0.68);
         assert!((fl6.hero_rect.h - area.h).abs() < 0.5);
         assert_eq!(fl6.side_rects.len(), 6);
+        assert_eq!(fl6.columns, 1);
         assert!(fl6.rail_header_rect.is_some());
         for r in &fl6.side_rects {
             assert!(r.x > fl6.hero_rect.right());
@@ -2647,10 +3689,469 @@ mod tests {
             assert!(r.bottom() <= area.bottom() + 0.5);
         }
 
-        // 1 hero + 10 remaining -> right column shows max_visible_side & clamps scroll offset cleanly!
-        let fl10 = compute_focus_layout(area, 10, 99);
-        assert_eq!(fl10.rail_total, 10);
-        assert_eq!(fl10.side_rects.len(), fl10.max_visible_side);
-        assert_eq!(fl10.rail_offset + fl10.side_rects.len(), 10);
+        // 1 hero + 20 remaining -> two-column grid shows max_visible_side & clamps scroll offset.
+        let fl20 = compute_focus_layout(area, &[FOCUS_DEFAULT_ASPECT; 20], 99);
+        assert_eq!(fl20.rail_total, 20);
+        assert_eq!(fl20.columns, 2);
+        assert_eq!(fl20.side_rects.len(), fl20.max_visible_side);
+        assert_eq!(fl20.rail_offset + fl20.side_rects.len(), 20);
+        assert!(fl20.max_visible_side <= FOCUS_GRID_MAX_ROWS * 2);
+    }
+
+    #[test]
+    fn focus_rail_width_follows_content_aspect_and_hero_takes_the_rest() {
+        let area = RectF::new(16.0, 103.0, 2528.0, 1323.0);
+        let fl_land = compute_focus_layout(area, &[16.0 / 9.0, 16.0 / 9.0], 0);
+        let fl_port = compute_focus_layout(area, &[0.6, 0.6], 0);
+        let fl_wide = compute_focus_layout(area, &[2.6, 2.6], 0);
+
+        assert_eq!(fl_land.columns, 1);
+        let rail_land = fl_land.side_rects[0].w;
+        // The old fixed 30% rail was ~755px wide on this 2560x1440 logical workspace.
+        assert!(rail_land < 500.0, "landscape rail should shrink, got {rail_land}");
+        let header = fl_land.rail_header_rect.unwrap();
+        assert!((header.w - rail_land).abs() < 0.5);
+
+        // Narrow content hits the readable minimum width, while ultrawide content gets
+        // a wider rail instead of black side bars.
+        assert!(fl_port.side_rects[0].w >= FOCUS_MIN_CARD_W - 0.5);
+        assert!(fl_wide.side_rects[0].w > rail_land);
+
+        for fl in [&fl_land, &fl_port, &fl_wide] {
+            let side = fl.side_rects[0];
+            assert!((side.x - (fl.hero_rect.right() + 14.0)).abs() < 0.5);
+            assert!(side.right() <= area.right() + 0.5);
+            assert!(fl.hero_rect.w + 14.0 + side.w <= area.w + 0.5);
+            assert!(fl.hero_rect.w >= area.w * 0.55);
+        }
+
+        // In the common 16:9 case the live-preview viewport itself is 16:9, so DWM's
+        // aspect-fit thumbnail fills the card instead of leaving wide side bars.
+        let r = fl_land.side_rects[0];
+        let vp_w = r.w - 2.0 * FOCUS_SIDE_VP_PAD;
+        let vp_h = r.h - FOCUS_SIDE_HEADER_H - 2.0 * FOCUS_SIDE_VP_PAD;
+        let ratio = vp_w / vp_h;
+        assert!(
+            (ratio - 16.0 / 9.0).abs() < 0.03,
+            "viewport aspect {ratio} should match the 16:9 source"
+        );
+    }
+
+    #[test]
+    fn focus_layout_switches_to_two_columns_and_scrolls_by_rows() {
+        let area = RectF::new(16.0, 103.0, 2528.0, 1323.0);
+        let seven = vec![16.0 / 9.0; 7];
+        let fl7 = compute_focus_layout(area, &seven, 0);
+        assert_eq!(fl7.columns, 1);
+        assert_eq!(fl7.side_rects.len(), 7);
+
+        let eight = vec![16.0 / 9.0; 8];
+        let fl8 = compute_focus_layout(area, &eight, 0);
+        assert_eq!(fl8.columns, 2);
+        assert_eq!(fl8.side_rects.len(), 8);
+
+        let sixteen = vec![16.0 / 9.0; 16];
+        let fl = compute_focus_layout(area, &sixteen, 0);
+        assert_eq!(fl.columns, 2);
+        assert_eq!(fl.max_visible_side, 14);
+        assert_eq!(fl.side_rects.len(), 14);
+        assert_eq!(fl.rail_total, 16);
+        let mut xs: Vec<f32> = fl.side_rects.iter().map(|r| r.x).collect();
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        xs.dedup();
+        assert_eq!(xs.len(), 2, "expected exactly two columns");
+        for r in &fl.side_rects {
+            let vp_w = r.w - 2.0 * FOCUS_SIDE_VP_PAD;
+            let vp_h = r.h - FOCUS_SIDE_HEADER_H - 2.0 * FOCUS_SIDE_VP_PAD;
+            let ratio = vp_w / vp_h;
+            assert!(
+                (ratio - 16.0 / 9.0).abs() < 0.05,
+                "viewport aspect {ratio} should match the 16:9 source"
+            );
+            assert!(r.right() <= area.right() + 0.5);
+            assert!(r.bottom() <= area.bottom() + 0.5);
+        }
+
+        // The offset clamps to the last full page, and scrolling advances by one row.
+        let end = compute_focus_layout(area, &sixteen, 999);
+        assert_eq!(end.rail_offset, 2);
+        assert_eq!(end.rail_offset + end.side_rects.len(), 16);
+    }
+
+    #[test]
+    fn focus_layout_stays_inside_workspace_for_small_screens_and_extreme_aspects() {
+        let areas = [
+            RectF::new(16.0, 103.0, 2528.0, 1323.0),
+            RectF::new(16.0, 103.0, 1888.0, 966.0),
+            RectF::new(16.0, 103.0, 1248.0, 603.0),
+            RectF::new(16.0, 103.0, 1000.0, 500.0),
+            RectF::new(16.0, 103.0, 760.0, 420.0),
+        ];
+        let aspect_values = [0.35f32, 0.6, 1.0, 1.333, 1.777, 2.4, 5.0];
+        for area in areas {
+            for aspect in aspect_values {
+                for n in 0..=24usize {
+                    let aspects = vec![aspect; n];
+                    for offset in [0usize, 1, 3, 99] {
+                        let fl = compute_focus_layout(area, &aspects, offset);
+                        if n == 0 {
+                            assert!(fl.side_rects.is_empty());
+                            assert_eq!(fl.rail_offset, 0);
+                            assert!((fl.hero_rect.w - area.w).abs() < 0.5);
+                            continue;
+                        }
+                        assert!(fl.hero_rect.w > 0.0);
+                        assert!((fl.hero_rect.h - area.h).abs() < 0.5);
+                        assert!(fl.hero_rect.x >= area.x - 0.5);
+                        let header = fl.rail_header_rect.expect("rail header present");
+                        assert!(
+                            header.right() <= area.right() + 0.6,
+                            "header overflows: area={area:?} aspect={aspect} n={n}"
+                        );
+                        assert!(!fl.side_rects.is_empty());
+                        assert!(fl.side_rects.len() <= fl.max_visible_side);
+                        assert!(fl.side_rects.len() <= n);
+                        assert!(
+                            fl.rail_offset + fl.side_rects.len() <= n,
+                            "offset {}+{} exceeds {n}",
+                            fl.rail_offset,
+                            fl.side_rects.len()
+                        );
+                        for (i, a) in fl.side_rects.iter().enumerate() {
+                            assert!(
+                                a.x >= area.x - 0.5
+                                    && a.right() <= area.right() + 0.6
+                                    && a.y >= area.y - 0.5
+                                    && a.bottom() <= area.bottom() + 0.6,
+                                "card out of bounds: area={area:?} aspect={aspect} n={n} rect={a:?}"
+                            );
+                            assert!(a.w >= 1.0 && a.h >= 1.0);
+                            for b in fl.side_rects.iter().skip(i + 1) {
+                                let overlaps = a.x < b.right() - 1.0
+                                    && a.right() > b.x + 1.0
+                                    && a.y < b.bottom() - 1.0
+                                    && a.bottom() > b.y + 1.0;
+                                assert!(!overlaps, "overlap: {a:?} vs {b:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn assert_same_rect(a: RectF, b: RectF) {
+        assert!(
+            (a.x - b.x).abs() < 0.01
+                && (a.y - b.y).abs() < 0.01
+                && (a.w - b.w).abs() < 0.01
+                && (a.h - b.h).abs() < 0.01,
+            "rect changed: {a:?} vs {b:?}"
+        );
+    }
+
+    #[test]
+    fn focus_template_keeps_hero_and_existing_cards_fixed_when_new_windows_arrive() {
+        let area = RectF::new(16.0, 103.0, 2528.0, 1323.0);
+        let template =
+            FocusLayoutTemplate::build(area, &[16.0 / 9.0; 3], 1, FOCUS_DEFAULT_ASPECT, false, false)
+                .expect("focus template");
+        // With fewer than five total windows (<=3 side windows), the single-column template
+        // keeps free slots so opening another window never resizes/moves existing cards.
+        assert!(template.capacity >= 4);
+        let before = template.layout(3, 0);
+        let with_new = template.layout(4, 0);
+        assert_eq!(with_new.side_rects.len(), 4);
+        assert_same_rect(before.hero_rect, with_new.hero_rect);
+        for i in 0..3 {
+            assert_same_rect(before.side_rects[i], with_new.side_rects[i]);
+        }
+        assert_same_rect(with_new.rail_header_rect.unwrap(), before.rail_header_rect.unwrap());
+
+        // Once the visible slots are full, further windows stay scrollable without moving
+        // the hero or any of the visible cards.
+        let overflow = template.layout(template.capacity + 1, 0);
+        assert_eq!(overflow.rail_total, template.capacity + 1);
+        assert_eq!(overflow.side_rects.len(), template.capacity);
+        assert_same_rect(overflow.hero_rect, before.hero_rect);
+        let full = template.layout(template.capacity, 0);
+        for i in 0..template.capacity {
+            assert_same_rect(full.side_rects[i], overflow.side_rects[i]);
+        }
+        let scrolled = template.layout(template.capacity + 1, 99);
+        assert_eq!(scrolled.rail_offset, 1);
+        assert_eq!(scrolled.rail_offset + scrolled.side_rects.len(), template.capacity + 1);
+        assert_same_rect(scrolled.hero_rect, before.hero_rect);
+    }
+
+    #[test]
+    fn focus_two_column_template_freezes_geometry_for_appended_windows() {
+        let area = RectF::new(16.0, 103.0, 2528.0, 1323.0);
+        let template =
+            FocusLayoutTemplate::build(area, &[16.0 / 9.0; 8], 2, FOCUS_DEFAULT_ASPECT, false, false)
+                .expect("focus template");
+        assert_eq!(template.columns, 2);
+        assert_eq!(template.capacity, 8);
+        let eight = template.layout(8, 0);
+        let ten = template.layout(10, 0);
+        assert_eq!(ten.rail_total, 10);
+        assert_eq!(ten.side_rects.len(), 8);
+        assert_same_rect(eight.hero_rect, ten.hero_rect);
+        for i in 0..8 {
+            assert_same_rect(eight.side_rects[i], ten.side_rects[i]);
+        }
+        let scrolled = template.layout(10, 99);
+        assert_eq!(scrolled.rail_offset, 2);
+        assert_eq!(scrolled.rail_offset + scrolled.side_rects.len(), 10);
+        assert_same_rect(scrolled.hero_rect, eight.hero_rect);
+        assert!(template.matches_area(area));
+        assert!(!template.matches_area(RectF::new(16.0, 103.0, 2400.0, 1323.0)));
+    }
+
+    #[test]
+    fn focus_single_mode_stays_single_and_scrolls_after_capacity() {
+        let area = RectF::new(16.0, 103.0, 2528.0, 1323.0);
+        let template =
+            FocusLayoutTemplate::build(area, &[16.0 / 9.0; 20], 1, FOCUS_DEFAULT_ASPECT, false, false)
+                .expect("focus template");
+        assert_eq!(template.columns, 1);
+        let full = template.layout(20, 0);
+        assert_eq!(full.side_rects.len(), template.capacity);
+        assert_eq!(full.rail_total, 20);
+        let scrolled = template.layout(20, 99);
+        assert_eq!(scrolled.rail_offset, 20 - template.capacity);
+        assert_eq!(scrolled.rail_offset + scrolled.side_rects.len(), 20);
+        assert_same_rect(full.hero_rect, scrolled.hero_rect);
+    }
+
+    #[test]
+    fn focus_double_mode_promotes_after_single_length_then_scrolls() {
+        let area = RectF::new(16.0, 103.0, 2528.0, 1323.0);
+        let windows: Vec<WindowInfo> = (0..9)
+            .map(|i| WindowInfo {
+                hwnd: 100 + i,
+                rect: Some(ScreenRect {
+                    left: 0,
+                    top: 0,
+                    right: 1600,
+                    bottom: 900,
+                }),
+                ..Default::default()
+            })
+            .collect();
+        let refs: Vec<&WindowInfo> = windows.iter().collect();
+        let mut view = StageWallView::new(1280, 720).expect("stage wall test view");
+        view.focus_double_columns = true;
+
+        view.ensure_focus_template(&refs[1..4], FOCUS_DEFAULT_ASPECT, area);
+        let single = view.focus_template.as_ref().expect("single template");
+        assert_eq!(single.columns, 1);
+        let single_cap = single.capacity;
+        assert!(single_cap >= 4);
+
+        // Still within single-column length: remain single, no geometry change.
+        view.ensure_focus_template(&refs[1..=single_cap], FOCUS_DEFAULT_ASPECT, area);
+        assert_eq!(view.focus_template.as_ref().unwrap().columns, 1);
+
+        // Exceeding the single-column length promotes to two columns.
+        let side_after_promote = single_cap + 1;
+        view.ensure_focus_template(&refs[1..=side_after_promote], FOCUS_DEFAULT_ASPECT, area);
+        let double = view.focus_template.as_ref().expect("double template");
+        assert_eq!(double.columns, 2);
+        let double_cap = double.capacity;
+        assert!(double_cap > single_cap);
+        let double_full = double.layout(double_cap, 0);
+        let double_overflow = double.layout(double_cap + 1, 99);
+        assert_eq!(double_overflow.side_rects.len(), double_cap);
+        assert_eq!(double_overflow.rail_offset, 1);
+        assert_same_rect(double_full.hero_rect, double_overflow.hero_rect);
+    }
+
+    #[test]
+    fn focus_hero_can_be_pinned_to_the_right_with_mirrored_rail() {
+        let area = RectF::new(16.0, 103.0, 2528.0, 1323.0);
+        let aspects = [16.0 / 9.0; 3];
+        let left = compute_focus_layout_full(
+            area,
+            &aspects,
+            0,
+            1,
+            false,
+            false,
+            FOCUS_DEFAULT_ASPECT,
+        );
+        let right = compute_focus_layout_full(
+            area,
+            &aspects,
+            0,
+            1,
+            true,
+            false,
+            FOCUS_DEFAULT_ASPECT,
+        );
+        assert!((left.hero_rect.x - area.x).abs() < 0.5);
+        assert!(left.side_rects[0].x > left.hero_rect.right());
+        assert!((right.hero_rect.right() - area.right()).abs() < 0.5);
+        assert!((right.side_rects[0].x - area.x).abs() < 0.5);
+        for card in &right.side_rects {
+            assert!(card.right() + 13.5 <= right.hero_rect.x);
+        }
+        let header = right.rail_header_rect.expect("rail header");
+        assert!((header.x - area.x).abs() < 0.5);
+        assert!((header.w - right.side_rects[0].w).abs() < 0.5);
+        assert!((left.hero_rect.w - right.hero_rect.w).abs() < 0.5);
+        assert_same_rect(left.hero_rect, RectF::new(area.x, area.y, right.hero_rect.w, area.h));
+    }
+
+    #[test]
+    fn focus_layout_switches_to_top_hero_and_two_column_grid_on_portrait_workspace() {
+        // Portrait secondary monitor: 2160x3840 physical @150% => 1408x2450 logical workspace.
+        let area = RectF::new(16.0, 103.0, 1408.0, 2450.0);
+        let template =
+            FocusLayoutTemplate::build(area, &[16.0 / 9.0; 4], 0, 16.0 / 9.0, false, false)
+                .expect("portrait template");
+        let layout = template.layout(4, 0);
+        assert_eq!(layout.columns, 2);
+        assert_eq!(template.hero_rect.y, area.y);
+        assert!((template.hero_rect.w - area.w).abs() < 0.5);
+        assert!(template.hero_rect.h < area.h * 0.62);
+        let header = layout.rail_header_rect.expect("rail header");
+        assert!(header.y > template.hero_rect.bottom());
+        assert!((header.w - area.w).abs() < 0.5);
+        assert_eq!(layout.side_rects.len(), 4);
+        // Two columns, rows below the hero, strictly inside the portrait workspace.
+        assert!((layout.side_rects[0].x - area.x).abs() < 0.5);
+        assert!(layout.side_rects[1].x > layout.side_rects[0].x);
+        assert!(layout.side_rects[2].y > layout.side_rects[0].y);
+        for card in &layout.side_rects {
+            assert!(card.y >= header.bottom());
+            assert!(card.right() <= area.right() + 0.5, "card overflows right: {card:?}");
+            assert!(card.bottom() <= area.bottom() + 0.6, "card overflows bottom: {card:?}");
+        }
+        // Further windows beyond the grid capacity stay reachable through row scrolling.
+        let many = template.layout(template.capacity + 1, 0);
+        assert_eq!(many.side_rects.len(), template.capacity);
+        assert_eq!(many.rail_total, template.capacity + 1);
+        let scrolled = template.layout(template.capacity + 1, 99);
+        assert_eq!(scrolled.rail_offset, 1);
+        assert_same_rect(scrolled.hero_rect, layout.hero_rect);
+    }
+
+    #[test]
+    fn portrait_focus_can_put_hero_below_the_card_grid() {
+        let area = RectF::new(16.0, 103.0, 1408.0, 2450.0);
+        let top =
+            FocusLayoutTemplate::build(area, &[16.0 / 9.0; 4], 0, 16.0 / 9.0, false, false)
+                .expect("top hero template");
+        let bottom =
+            FocusLayoutTemplate::build(area, &[16.0 / 9.0; 4], 0, 16.0 / 9.0, false, true)
+                .expect("bottom hero template");
+        assert_eq!(bottom.columns, 2);
+        assert_eq!(bottom.capacity, top.capacity);
+        assert!((bottom.hero_rect.w - top.hero_rect.w).abs() < 0.5);
+        assert!((bottom.hero_rect.h - top.hero_rect.h).abs() < 0.5);
+        assert!((bottom.hero_rect.bottom() - area.bottom()).abs() < 0.5);
+        assert!((bottom.rail_header_rect.y - area.y).abs() < 0.5);
+        assert!(bottom.rail_header_rect.bottom() < bottom.hero_rect.y);
+        let layout = bottom.layout(4, 0);
+        for card in &layout.side_rects {
+            assert!(card.y >= bottom.rail_header_rect.bottom());
+            assert!(card.bottom() + 13.5 <= bottom.hero_rect.y);
+            assert!(card.right() <= area.right() + 0.5);
+            assert!(card.bottom() <= area.bottom() + 0.5);
+        }
+        // Scrolling stays inside the upper grid and never pushes the bottom hero.
+        let overflow = bottom.layout(bottom.capacity + 1, 0);
+        let scrolled = bottom.layout(bottom.capacity + 1, 99);
+        assert_eq!(overflow.side_rects.len(), bottom.capacity);
+        assert_eq!(scrolled.rail_offset, 1);
+        assert_same_rect(scrolled.hero_rect, bottom.hero_rect);
+        assert!(scrolled
+            .side_rects
+            .iter()
+            .all(|card| card.bottom() <= bottom.hero_rect.y - 13.5));
+    }
+
+    #[test]
+    fn portrait_cockpit_layouts_stay_inside_workspace_for_all_modes() {
+        let area = RectF::new(16.0, 103.0, 1408.0, 2450.0);
+        for (mode, n) in [
+            (CockpitLayoutMode::Spatial, 4),
+            (CockpitLayoutMode::Spatial, 6),
+            (CockpitLayoutMode::Focus, 4),
+            (CockpitLayoutMode::Strip, 3),
+        ] {
+            let rects = compute_cockpit_card_rects(mode, area, n);
+            assert_eq!(rects.len(), n);
+            for (i, a) in rects.iter().enumerate() {
+                assert!(a.x >= area.x - 0.5 && a.right() <= area.right() + 0.5, "{mode:?} {a:?}");
+                assert!(a.y >= area.y - 0.5 && a.bottom() <= area.bottom() + 0.5, "{mode:?} {a:?}");
+                for b in rects.iter().skip(i + 1) {
+                    let overlaps = a.x < b.right() - 1.0
+                        && a.right() > b.x + 1.0
+                        && a.y < b.bottom() - 1.0
+                        && a.bottom() > b.y + 1.0;
+                    assert!(!overlaps, "portrait overlap in {mode:?}: {a:?} vs {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_transfer_handoff_hides_source_until_snapshot_center_moves_to_peer() {
+        let mut view = StageWallView::new(1920, 1080).expect("stage wall test view");
+        view.open = true;
+        view.filter_to_monitor = true;
+        let hwnd = 4242;
+        view.session_order = vec![hwnd];
+        view.selected_hwnd = hwnd;
+
+        let peer = ScreenRect {
+            left: 1920,
+            top: 0,
+            right: 3200,
+            bottom: 1200,
+        };
+        view.set_transfer_target(Some(peer));
+        assert!(view.transfer_target.is_some());
+        view.set_transfer_target(Some(view.monitor_rect()));
+        assert!(view.transfer_target.is_none());
+        view.set_transfer_target(Some(peer));
+
+        assert!(view.release_window_for_transfer(hwnd));
+        assert!(view.handoff_out.contains(&hwnd));
+        assert!(view.session_order.is_empty());
+        assert_eq!(view.selected_hwnd, 0);
+        assert!(!view.release_window_for_transfer(hwnd));
+
+        let mut snap = AppSnapshot::default();
+        snap.windows.push(WindowInfo {
+            hwnd,
+            title: "transferred test window".into(),
+            rect: Some(ScreenRect {
+                left: 400,
+                top: 200,
+                right: 1200,
+                bottom: 900,
+            }),
+            ..Default::default()
+        });
+        // The source snapshot may lag behind the OS move. The source wall must not grab the
+        // window back while the published snapshot still places it here.
+        view.refresh_handoffs(&snap);
+        assert!(view.handoff_out.contains(&hwnd));
+        assert!(view.combined_windows(&snap).is_empty());
+
+        // Once the snapshot centers it on the peer monitor, the source releases its handoff;
+        // geometry-based ownership now leaves the window only on the peer wall.
+        snap.windows[0].rect = Some(ScreenRect {
+            left: 2400,
+            top: 200,
+            right: 3200,
+            bottom: 900,
+        });
+        view.refresh_handoffs(&snap);
+        assert!(!view.handoff_out.contains(&hwnd));
+        assert!(view.combined_windows(&snap).is_empty());
     }
 }

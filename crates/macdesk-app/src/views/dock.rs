@@ -11,7 +11,7 @@ use macdesk_gfx::canvas::{GlassCanvas, RectF};
 use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
 use macdesk_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
 use macdesk_gfx::theme::{Color, Theme};
-use macdesk_win32::icons::resolve_shortcut;
+use macdesk_win32::icons::{resolve_shortcut, shortcut_app_user_model_id};
 use macdesk_win32::windows::{
     is_any_mouse_button_down, is_live_app_window, is_process_foreground, is_window_foreground,
     is_window_minimized,
@@ -30,6 +30,40 @@ struct DragPinState {
 struct LayoutEntry {
     entry: DockAppEntry,
     rect: RectF,
+}
+
+fn normalized_exe_path(path: &str) -> String {
+    path.trim()
+        .trim_matches('"')
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+}
+
+/// True when a running window belongs to the app pinned by `pin_exe_low` / `pin_target_low`
+/// (the pinned executable path and, for a `.lnk`, its resolved target) or announces the same
+/// `System.AppUserModel.ID`. The window's own `System.AppUserModel.RelaunchCommand` executable
+/// is checked too, so helper-hosted windows (e.g. Steam's `steamwebhelper.exe` declaring
+/// `steam.exe`) match through the same generic Windows identity rather than a per-app list.
+fn dock_pin_matches_window(
+    pin_exe_low: &str,
+    pin_target_low: &str,
+    pin_aumid_low: &str,
+    window: &WindowInfo,
+) -> bool {
+    if pin_exe_low.is_empty() && pin_target_low.is_empty() && pin_aumid_low.is_empty() {
+        return false;
+    }
+    let matches_exe = |candidate: &str| {
+        let candidate = normalized_exe_path(candidate);
+        !candidate.is_empty()
+            && (candidate == pin_exe_low
+                || (!pin_target_low.is_empty() && candidate == pin_target_low))
+    };
+    if matches_exe(&window.exe_path) || matches_exe(&window.relaunch_exe) {
+        return true;
+    }
+    let aumid = window.app_user_model_id.trim();
+    !pin_aumid_low.is_empty() && !aumid.is_empty() && aumid.eq_ignore_ascii_case(pin_aumid_low)
 }
 
 fn preferred_dock_window<'a>(
@@ -1141,19 +1175,24 @@ impl DockView {
         }
 
         let mut matched_exes = std::collections::HashSet::new();
+        let mut matched_hwnds = std::collections::HashSet::new();
         for pin in &cfg.pins {
-            let low = pin.path.trim().to_ascii_lowercase();
+            let low = normalized_exe_path(&pin.path);
             // A shortcut pin launches its resolved target .exe, so its running window reports
             // the target path rather than the .lnk path. Match both; otherwise Firefox / QQ /
-            // Steam-style pins never show a running indicator and their windows appear a
+            // shortcut pins never show a running indicator and their windows appear a
             // second time (with a separate icon) in the running section.
-            let target = if low.ends_with(".lnk") {
-                resolve_shortcut(&pin.path)
-                    .map(|res| res.target_path.trim().to_ascii_lowercase())
+            let (target, pin_aumid) = if low.ends_with(".lnk") {
+                let target = resolve_shortcut(&pin.path)
+                    .map(|res| normalized_exe_path(&res.target_path))
                     .filter(|t| !t.is_empty())
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                let aumid = shortcut_app_user_model_id(&pin.path)
+                    .trim()
+                    .to_ascii_lowercase();
+                (target, aumid)
             } else {
-                String::new()
+                (String::new(), String::new())
             };
             if !low.is_empty() {
                 matched_exes.insert(low.clone());
@@ -1164,13 +1203,12 @@ impl DockView {
             let wins: Vec<_> = snap
                 .windows
                 .iter()
-                .filter(|w| {
-                    !low.is_empty()
-                        && (w.exe_path.eq_ignore_ascii_case(&low)
-                            || (!target.is_empty() && w.exe_path.eq_ignore_ascii_case(&target)))
-                })
+                .filter(|w| dock_pin_matches_window(&low, &target, &pin_aumid, w))
                 .cloned()
                 .collect();
+            for window in &wins {
+                matched_hwnds.insert(window.hwnd);
+            }
             entries.push(DockAppEntry {
                 uid: pin.id.clone(),
                 name: pin.name.clone(),
@@ -1195,13 +1233,29 @@ impl DockView {
             // key -> (display name, exe path, icon key, windows)
             let mut by_exe: HashMap<String, (String, String, String, Vec<_>)> = HashMap::new();
             for w in &snap.windows {
-                let low = w.exe_path.trim().to_ascii_lowercase();
+                let low = normalized_exe_path(&w.exe_path);
                 if !low.is_empty()
-                    && (low.ends_with("explorer.exe") || matched_exes.contains(&low))
+                    && (low.ends_with("explorer.exe")
+                        || matched_exes.contains(&low)
+                        || matched_hwnds.contains(&w.hwnd))
                 {
                     continue;
                 }
+                // Windows' declared relaunch executable is the canonical app exe. For helper
+                // windows (e.g. steamwebhelper.exe -> steam.exe) this keeps both windows in
+                // one running entry and gives pin/open-in-folder the real app path.
+                let relaunch = normalized_exe_path(&w.relaunch_exe);
+                let canonical_low = if !low.is_empty() && !relaunch.is_empty() {
+                    relaunch.clone()
+                } else {
+                    low.clone()
+                };
                 let stem = std::path::Path::new(&low)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                let canonical_stem = std::path::Path::new(&canonical_low)
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
@@ -1209,6 +1263,8 @@ impl DockView {
                 let app_key = w.app_name.trim().to_ascii_lowercase();
                 if (!low.is_empty() && hidden_set.contains(&low))
                     || (!stem.is_empty() && hidden_set.contains(&stem))
+                    || (!canonical_low.is_empty() && hidden_set.contains(&canonical_low))
+                    || (!canonical_stem.is_empty() && hidden_set.contains(&canonical_stem))
                     || (low.is_empty() && !app_key.is_empty() && hidden_set.contains(&app_key))
                 {
                     continue;
@@ -1217,12 +1273,27 @@ impl DockView {
                 // so Settings, Calculator, Photos, Store each get their own Dock slot & icon!
                 // Windows without a readable exe path (e.g. elevated clients) are grouped by
                 // PID instead of being dropped; their live window icon is used as the key.
-                let (group_key, icon_key) = if low.is_empty() {
-                    (format!("pid:{}", w.pid), format!("hwnd:{}", w.hwnd))
+                let (group_key, launch_exe, icon_key) = if low.is_empty() {
+                    (
+                        format!("pid:{}", w.pid),
+                        w.exe_path.clone(),
+                        format!("hwnd:{}", w.hwnd),
+                    )
                 } else if low.ends_with("applicationframehost.exe") {
-                    (format!("uwp:{app_key}"), format!("hwnd:{}", w.hwnd))
+                    (
+                        format!("uwp:{app_key}"),
+                        w.exe_path.clone(),
+                        format!("hwnd:{}", w.hwnd),
+                    )
+                } else if !relaunch.is_empty() {
+                    let declared_exe = w.relaunch_exe.trim().trim_matches('"').to_string();
+                    (
+                        canonical_low.clone(),
+                        declared_exe.clone(),
+                        declared_exe,
+                    )
                 } else {
-                    (low.clone(), w.exe_path.clone())
+                    (low.clone(), w.exe_path.clone(), w.exe_path.clone())
                 };
                 let display_name = if !w.app_name.trim().is_empty() {
                     w.app_name.clone()
@@ -1233,7 +1304,7 @@ impl DockView {
                 };
                 by_exe
                     .entry(group_key)
-                    .or_insert_with(|| (display_name, w.exe_path.clone(), icon_key, Vec::new()))
+                    .or_insert_with(|| (display_name, launch_exe, icon_key, Vec::new()))
                     .3
                     .push(w.clone());
             }
@@ -1365,6 +1436,8 @@ impl DockView {
             w.title.hash(&mut h);
             w.app_name.hash(&mut h);
             w.exe_path.hash(&mut h);
+            w.relaunch_exe.hash(&mut h);
+            w.app_user_model_id.hash(&mut h);
             w.is_active.hash(&mut h);
             w.minimized.hash(&mut h);
         }
@@ -2208,22 +2281,235 @@ mod tests {
         }];
         let mut dock = DockView::new(1280, 720, &cfg)?;
         let mut snap = AppSnapshot::default();
-        snap.windows = vec![WindowInfo {
-            hwnd: 9003,
-            pid: 4322,
-            exe_path: resolved.target_path.clone(),
-            app_name: "Steam".into(),
-            title: "Steam".into(),
-            ..Default::default()
-        }];
+        snap.windows = vec![
+            WindowInfo {
+                hwnd: 9003,
+                pid: 4322,
+                exe_path: resolved.target_path.clone(),
+                app_name: "Steam".into(),
+                title: "Steam".into(),
+                ..Default::default()
+            },
+            WindowInfo {
+                hwnd: 9004,
+                pid: 4323,
+                exe_path: r"C:\Program Files (x86)\Steam\bin\cef\cef.win64\steamwebhelper.exe".into(),
+                app_name: "Steam".into(),
+                title: "Steam".into(),
+                relaunch_exe: resolved.target_path.clone(),
+                app_user_model_id: "Valve.Steam.Client".into(),
+                ..Default::default()
+            },
+        ];
         let entries = dock.build_entries(&cfg, &cfg.dock, &snap);
         let pin = entries.iter().find(|e| e.uid == "pin-steam").expect("pinned entry");
         assert!(pin.running, "shortcut pin must recognise the resolved exe window as running");
-        assert_eq!(pin.windows.len(), 1);
+        assert_eq!(pin.windows.len(), 2, "Steam's helper-hosted window belongs to the pin too");
         assert!(
             entries.iter().all(|e| !e.uid.starts_with("run:")),
             "the same window must not appear again in the running section"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn windows_declared_relaunch_exe_merges_helper_windows_into_pin() -> anyhow::Result<()> {
+        let mut cfg = MacDeskConfig::default();
+        cfg.pins = vec![macdesk_core::config::DockPin {
+            id: "pin-steam".into(),
+            name: "Steam".into(),
+            path: r"C:\Program Files (x86)\Steam\steam.exe".into(),
+            ..Default::default()
+        }];
+        let mut dock = DockView::new(1280, 720, &cfg)?;
+        let mut snap = AppSnapshot::default();
+        snap.windows = vec![
+            WindowInfo {
+                hwnd: 9004,
+                pid: 4323,
+                exe_path: r"C:\Program Files (x86)\Steam\bin\cef\cef.win64\steamwebhelper.exe".into(),
+                app_name: "Steam".into(),
+                title: "Steam".into(),
+                relaunch_exe: r"C:\Program Files (x86)\Steam\steam.exe".into(),
+                app_user_model_id: "Valve.Steam.Client".into(),
+                is_active: true,
+                ..Default::default()
+            },
+            WindowInfo {
+                hwnd: 9005,
+                pid: 4324,
+                exe_path: r"C:\Program Files (x86)\Steam\bin\cef\cef.win64\steamwebhelper.exe".into(),
+                app_name: "Steam".into(),
+                title: "Steam 设置".into(),
+                relaunch_exe: r"C:\Program Files (x86)\Steam\steam.exe".into(),
+                app_user_model_id: "Valve.Steam.Client".into(),
+                ..Default::default()
+            },
+            WindowInfo {
+                hwnd: 9006,
+                pid: 4325,
+                exe_path: r"C:\Program Files (x86)\Steam\steam.exe".into(),
+                app_name: "Steam".into(),
+                title: "Steam 主窗口".into(),
+                ..Default::default()
+            },
+        ];
+        let entries = dock.build_entries(&cfg, &cfg.dock, &snap);
+        let pin = entries.iter().find(|e| e.uid == "pin-steam").expect("pin-steam");
+        assert!(
+            pin.running,
+            "a helper whose RelaunchCommand declares the pinned exe must light up the pinned icon"
+        );
+        assert!(pin.active);
+        assert_eq!(pin.windows.len(), 3, "all Steam main/helper windows belong to the pin");
+        assert!(
+            entries.iter().all(|e| !e.uid.starts_with("run:")),
+            "helper windows must not create a second unpinned Dock icon"
+        );
+
+        // Without the pin, the same declared identity must still form ONE running entry.
+        cfg.pins.clear();
+        let entries = dock.build_entries(&cfg, &cfg.dock, &snap);
+        let running: Vec<_> = entries.iter().filter(|e| e.uid.starts_with("run:")).collect();
+        assert_eq!(running.len(), 1, "main + helper windows of one app share one running entry");
+        assert_eq!(running[0].name, "Steam");
+        assert_eq!(running[0].windows.len(), 3);
+        assert_eq!(running[0].exe_path, r"C:\Program Files (x86)\Steam\steam.exe");
+        Ok(())
+    }
+
+    #[test]
+    fn windows_app_user_model_id_matches_pin_generically() {
+        let helper = WindowInfo {
+            exe_path: r"C:\Apps\Contoso\contoso_helper.exe".into(),
+            app_user_model_id: "Contoso.Main.App".into(),
+            ..Default::default()
+        };
+        // Neither exe path matches the pin; only the Windows-declared AppUserModel.ID does.
+        assert!(dock_pin_matches_window(
+            r"c:\apps\contoso\contoso.lnk",
+            "",
+            "contoso.main.app",
+            &helper
+        ));
+        assert!(!dock_pin_matches_window(
+            r"c:\apps\contoso\contoso.lnk",
+            "",
+            "other.vendor.app",
+            &helper
+        ));
+        assert!(!dock_pin_matches_window(
+            r"c:\apps\contoso\contoso.lnk",
+            "",
+            "",
+            &WindowInfo {
+                exe_path: r"C:\Apps\Contoso\contoso_helper.exe".into(),
+                ..Default::default()
+            }
+        ));
+    }
+
+    #[test]
+    fn helper_exe_name_alone_does_not_merge_without_windows_identity() -> anyhow::Result<()> {
+        let mut cfg = MacDeskConfig::default();
+        cfg.pins = vec![macdesk_core::config::DockPin {
+            id: "pin-steam".into(),
+            name: "Steam".into(),
+            path: r"C:\Program Files (x86)\Steam\steam.exe".into(),
+            ..Default::default()
+        }];
+        let mut dock = DockView::new(1280, 720, &cfg)?;
+        let mut snap = AppSnapshot::default();
+        snap.windows = vec![WindowInfo {
+            hwnd: 9020,
+            pid: 4340,
+            exe_path: r"C:\Program Files (x86)\Steam\bin\cef\cef.win64\steamwebhelper.exe".into(),
+            app_name: "Steamwebhelper".into(),
+            title: "Steam".into(),
+            ..Default::default()
+        }];
+        let entries = dock.build_entries(&cfg, &cfg.dock, &snap);
+        let pin = entries.iter().find(|e| e.uid == "pin-steam").expect("pin-steam");
+        assert!(
+            !pin.running && pin.windows.is_empty(),
+            "without Windows AppUserModel declarations only exact exe paths may match"
+        );
+        let running: Vec<_> = entries.iter().filter(|e| e.uid.starts_with("run:")).collect();
+        assert_eq!(running.len(), 1);
+        assert!(running[0].uid.to_ascii_lowercase().contains("steamwebhelper.exe"));
+        Ok(())
+    }
+
+    #[test]
+    fn windows_declared_identity_never_merges_unrelated_windows() -> anyhow::Result<()> {
+        let mut cfg = MacDeskConfig::default();
+        cfg.pins = vec![
+            macdesk_core::config::DockPin {
+                id: "pin-steam".into(),
+                name: "Steam".into(),
+                path: r"C:\Program Files (x86)\Steam\steam.exe".into(),
+                ..Default::default()
+            },
+            macdesk_core::config::DockPin {
+                id: "pin-notes".into(),
+                name: "Notes".into(),
+                path: r"C:\Apps\Notes.exe".into(),
+                ..Default::default()
+            },
+        ];
+        let mut dock = DockView::new(1280, 720, &cfg)?;
+        let mut snap = AppSnapshot::default();
+        snap.windows = vec![
+            WindowInfo {
+                hwnd: 9010,
+                pid: 4330,
+                exe_path: r"C:\Program Files (x86)\Steam\steam.exe".into(),
+                title: "Steam".into(),
+                ..Default::default()
+            },
+            WindowInfo {
+                hwnd: 9011,
+                pid: 4331,
+                exe_path: r"C:\Program Files (x86)\Steam\bin\cef\cef.win64\steamwebhelper.exe".into(),
+                title: "Steam".into(),
+                relaunch_exe: r"C:\Program Files (x86)\Steam\steam.exe".into(),
+                app_user_model_id: "Valve.Steam.Client".into(),
+                ..Default::default()
+            },
+            WindowInfo {
+                hwnd: 9012,
+                pid: 4332,
+                exe_path: r"C:\SteamLibrary\steamapps\common\SteamWorld\SteamWorldDig.exe".into(),
+                title: "SteamWorld Dig".into(),
+                ..Default::default()
+            },
+            WindowInfo {
+                hwnd: 9013,
+                pid: 4333,
+                exe_path: r"C:\Program Files (x86)\Steam\steamservice.exe".into(),
+                title: "Steam Service".into(),
+                ..Default::default()
+            },
+        ];
+        let entries = dock.build_entries(&cfg, &cfg.dock, &snap);
+        let steam = entries.iter().find(|e| e.uid == "pin-steam").expect("pin-steam");
+        assert!(steam.running);
+        assert_eq!(
+            steam.windows.len(),
+            2,
+            "only the helper declaring steam.exe belongs to the Steam pin"
+        );
+        let notes = entries.iter().find(|e| e.uid == "pin-notes").expect("pin-notes");
+        assert!(!notes.running, "an unrelated pin must not absorb Steam's helper window");
+        assert!(notes.windows.is_empty());
+        let running: Vec<_> = entries
+            .iter()
+            .filter(|e| e.uid.starts_with("run:"))
+            .map(|e| e.uid.to_ascii_lowercase())
+            .collect();
+        assert_eq!(running.len(), 2, "unrelated apps must keep their own Dock icons");
+        assert!(running.iter().any(|uid| uid.contains("steamworlddig.exe")));
+        assert!(running.iter().any(|uid| uid.contains("steamservice.exe")));
         Ok(())
     }
 }

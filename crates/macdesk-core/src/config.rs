@@ -516,6 +516,15 @@ pub struct StageWallConfig {
     pub hotkey: String,
     pub default_mode: String, // spatial | focus | strip
     pub columns: u32,
+    /// Focus right-rail growth: "single" = one frozen column then scroll;
+    /// "double" = promote to two columns after exceeding the single-column length.
+    pub focus_columns: String,
+    /// Focus hero position on landscape workspace: "left" | "right".
+    pub focus_hero_side: String,
+    /// Focus hero position on portrait workspace: "top" | "bottom".
+    pub focus_hero_vertical: String,
+    /// Also open the Stage Wall cockpit on secondary monitors (orientation-aware).
+    pub secondary_enabled: bool,
     pub show_in_menu_bar: bool,
     pub show_proxy_in_menu_bar: bool,
     pub proxy_controller_url: String,
@@ -529,6 +538,10 @@ impl Default for StageWallConfig {
             hotkey: "Alt+Space".into(),
             default_mode: "spatial".into(),
             columns: 4,
+            focus_columns: "single".into(),
+            focus_hero_side: "left".into(),
+            focus_hero_vertical: "top".into(),
+            secondary_enabled: false,
             show_in_menu_bar: true,
             show_proxy_in_menu_bar: true,
             proxy_controller_url: String::new(),

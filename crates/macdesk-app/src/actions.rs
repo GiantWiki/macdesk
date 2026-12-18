@@ -32,6 +32,11 @@ pub enum AppAction {
     ToggleLaunchpad,
     ToggleSwitcher,
     ToggleStageWall,
+    /// Explicit user-initiated cross-monitor move of a Stage Wall card.
+    TransferStageWindow {
+        hwnd: isize,
+        target: macdesk_core::dock_metrics::ScreenRect,
+    },
     StartColorPicker,
     StartScreenshot,
     ShowDockPreview {
