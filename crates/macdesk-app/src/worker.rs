@@ -1548,7 +1548,7 @@ impl BackgroundRuntime {
                                 }
                                 WorkerCommand::HoverTrayItem { item, entered } => {
                                     let ok = macdesk_win32::traybridge::hover_tray_item(&item, entered);
-                                    log_c.info("tray", format!("hover entered={entered} ok={ok} title={} pid={} hwnd=0x{:x} uid={} cb=0x{:x} uver={}", item.title, item.pid, item.hwnd, item.uid, item.callback_msg, item.u_version));
+                                    log_c.debug("tray", format!("hover entered={entered} ok={ok} title={} pid={} hwnd=0x{:x} uid={} cb=0x{:x} uver={}", item.title, item.pid, item.hwnd, item.uid, item.callback_msg, item.u_version));
                                 }
                                 WorkerCommand::PulseTrayHover { item } => {
                                     let _ = macdesk_win32::traybridge::pulse_tray_hover(&item);
