@@ -38,6 +38,8 @@ pub struct MacDeskConfig {
     pub glass_opacity: u8,   // 20..=100 (glass surface body opacity)
     pub icon_style: String,  // macos | win11 (system Dock icons & labels)
     pub solid_settings: bool, // keep Settings window calm & opaque regardless of Dock glass opacity
+    pub settings_win_w: i32, // last user-chosen logical width of the Settings window
+    pub settings_win_h: i32, // last user-chosen logical height of the Settings window
     pub brand_style: String, // clean | classic
     pub renderer: String,    // warp | hw | low-memory
     pub launch_at_login: bool,
@@ -76,6 +78,8 @@ impl Default for MacDeskConfig {
             glass_opacity: 76,
             icon_style: "macos".into(),
             solid_settings: true,
+            settings_win_w: 960,
+            settings_win_h: 720,
             brand_style: "clean".into(),
             renderer: "warp".into(),
             launch_at_login: false,
@@ -176,6 +180,8 @@ pub struct DockConfig {
     pub bottom_offset: f32,
     pub bounce: bool,
     pub show_preview: bool,
+    /// Keep a last visible frame for minimized apps so Dock hover previews stay informative.
+    pub minimized_preview: bool,
     pub show_tooltip: bool,
     pub opacity: u8,
     pub hide_mode: String,          // never | dodge | always
@@ -212,6 +218,7 @@ impl Default for DockConfig {
             bottom_offset: 6.0,
             bounce: true,
             show_preview: true,
+            minimized_preview: true,
             show_tooltip: true,
             opacity: 76,
             hide_mode: "never".into(),

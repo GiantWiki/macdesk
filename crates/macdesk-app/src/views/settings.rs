@@ -40,6 +40,25 @@ struct SliderHit {
     max: f32,
 }
 
+/// State captured when the user starts dragging a window edge to resize Settings.
+#[derive(Clone, Copy)]
+struct ResizeDrag {
+    start_gx: i32,
+    start_gy: i32,
+    start_x: i32,
+    start_y: i32,
+    start_w_px: i32,
+    start_h_px: i32,
+    left: bool,
+    right: bool,
+    top: bool,
+    bottom: bool,
+    min_w_px: i32,
+    min_h_px: i32,
+    max_w_px: i32,
+    max_h_px: i32,
+}
+
 /// Full Native Direct2D + DirectWrite Liquid Glass Preferences Window (zero WebView / zero Electron!):
 /// Sidebar tabs covering Appearance, Wallpaper, Dock, Displays, MenuBar, Dynamic Island,
 /// Widgets, Stage Wall & AI Quota, Shortcuts & Hot Corners, and Live Diagnostics.
@@ -53,10 +72,21 @@ pub struct SettingsView {
     needs_front: bool,
     maximized: bool,
     content_scale: f32,
-    wall_scroll: f32,
-    wall_max_scroll: f32,
     quick_scroll: f32,
     quick_max_scroll: f32,
+    /// Index range in `hits` produced by the scrollable quick-settings form.
+    /// Chrome hits (sidebar tabs, title buttons, search) sit outside this range and
+    /// must never be clipped by the form viewport.
+    quick_hit_range: std::ops::Range<usize>,
+    /// User-chosen logical size of the normal (non-maximized) window.
+    normal_size: (i32, i32),
+    resizing: Option<ResizeDrag>,
+    /// Grab offset inside the quick-settings scroll thumb while it is being dragged.
+    quick_scroll_drag: Option<f32>,
+    /// (track top, track height, thumb height) from the last painted quick-settings scrollbar.
+    quick_scroll_track: Option<(f32, f32, f32)>,
+    wall_scroll: f32,
+    wall_max_scroll: f32,
     log_scroll: f32,
     log_max_scroll: f32,
     ai_scroll: usize,
@@ -81,6 +111,8 @@ impl SettingsView {
     const AI_PROVIDER_ROWS: usize = 6;
     const W: i32 = 960;
     const H: i32 = 720;
+    const MIN_W: i32 = 860;
+    const MIN_H: i32 = 640;
     const TAB_COUNT: usize = 13;
 
     fn tab_labels() -> [&'static str; Self::TAB_COUNT] {
@@ -139,10 +171,15 @@ impl SettingsView {
             needs_front: false,
             maximized: false,
             content_scale: 1.0,
-            wall_scroll: 0.0,
-            wall_max_scroll: 0.0,
             quick_scroll: 0.0,
             quick_max_scroll: 0.0,
+            quick_hit_range: 0..0,
+            normal_size: (Self::W, Self::H),
+            resizing: None,
+            quick_scroll_drag: None,
+            quick_scroll_track: None,
+            wall_scroll: 0.0,
+            wall_max_scroll: 0.0,
             log_scroll: 0.0,
             log_max_scroll: 0.0,
             ai_scroll: 0,
@@ -174,10 +211,10 @@ impl SettingsView {
         self.search_preedit.clear();
         self.search_selected = 0;
         self.search_focused = false;
-        self.quick_scroll = 0.0;
         self.open = true;
         self.minimized = false;
         self.needs_front = true;
+        self.quick_scroll = 0.0;
         self.fit_monitor(false);
         self.last_hover_sig = None;
         self.dirty = true;
@@ -201,11 +238,13 @@ impl SettingsView {
     pub fn minimize(&mut self) {
         self.stop_recording();
         self.minimized = true;
-        if self.dragging_window || self.dragging_slider.is_some() {
+        if self.dragging_window || self.dragging_slider.is_some() || self.resizing.is_some() {
             self.win.release_capture();
         }
         self.dragging_window = false;
         self.dragging_slider = None;
+        self.quick_scroll_drag = None;
+        self.resizing = None;
         self.hover_pos = None;
         self.last_hover_sig = None;
         self.win.hide_and_release();
@@ -217,11 +256,13 @@ impl SettingsView {
         self.open = false;
         self.minimized = false;
         self.needs_front = false;
-        if self.dragging_window || self.dragging_slider.is_some() {
+        if self.dragging_window || self.dragging_slider.is_some() || self.resizing.is_some() {
             self.win.release_capture();
         }
         self.dragging_window = false;
         self.dragging_slider = None;
+        self.quick_scroll_drag = None;
+        self.resizing = None;
         self.hover_pos = None;
         self.last_hover_sig = None;
         self.win.hide_and_release();
@@ -232,19 +273,77 @@ impl SettingsView {
         self.fit_monitor(false);
     }
 
+    /// Restores the last size the user dragged the Settings window to.
+    pub fn restore_window_size(&mut self, cfg: &MacDeskConfig) {
+        let (w, h) = (cfg.settings_win_w, cfg.settings_win_h);
+        self.normal_size = (
+            if w >= Self::MIN_W { w } else { Self::W },
+            if h >= Self::MIN_H { h } else { Self::H },
+        );
+        self.maximized = false;
+        self.fit_monitor(true);
+    }
+
+    /// Visible viewport of the scrollable quick-settings page, in window logical coords.
+    /// Mirrors the `root` → sidebar → `content` → `workspace` geometry used by `render`.
+    fn quick_viewport(&self) -> RectF {
+        let root = RectF::new(
+            8.0,
+            8.0,
+            (self.win.width as f32 - 16.0).max(100.0),
+            (self.win.height as f32 - 16.0).max(100.0),
+        );
+        let content = RectF::new(
+            root.x + 232.0 + 26.0,
+            root.y + 18.0,
+            root.w - 232.0 - 52.0,
+            root.h - 36.0,
+        );
+        RectF::new(
+            content.x,
+            content.y + 92.0,
+            content.w,
+            (content.bottom() - content.y - 92.0).max(100.0),
+        )
+    }
+
+    /// Maps the pointer (or thumb grab point) to a scroll offset for the quick-settings bar.
+    fn quick_scroll_from_drag(track: (f32, f32, f32), grab: f32, y: f32, max_scroll: f32) -> f32 {
+        let (top, height, thumb_h) = track;
+        let travel = (height - thumb_h).max(1.0);
+        ((y - grab - top) / travel).clamp(0.0, 1.0) * max_scroll.max(0.0)
+    }
+
+    /// Scroll range for the quick-settings page. `unscrolled_bottom` must be measured without
+    /// the current scroll offset, otherwise the range shrinks while scrolling and springs back.
+    fn quick_scroll_limit(unscrolled_bottom: f32, workspace_bottom: f32) -> f32 {
+        (unscrolled_bottom - workspace_bottom + 6.0).max(0.0)
+    }
+
+    /// The window is a borderless popup, so it lays itself out at its real logical
+    /// size (content_scale stays 1.0) and clamps to the current monitor's work area.
+    /// Maximizing fills the work area; restoring brings back `normal_size`.
     fn fit_monitor(&mut self, recenter: bool) {
         self.win.refresh_dpi_scale();
         let work = macdesk_win32::windows::window_monitor_work_area(self.win.hwnd_isize());
         let dpi = self.win.dpi_scale.max(0.5);
-        let fit = (work.width() as f32 / (Self::W as f32 * dpi))
-            .min(work.height() as f32 / (Self::H as f32 * dpi));
-        let fit = if self.maximized { fit } else { fit.min(1.0) };
-        let width = ((Self::W as f32 * fit).floor() as i32).max(16);
-        let height = ((Self::H as f32 * fit).floor() as i32).max(16);
-        self.content_scale = (width as f32 / Self::W as f32).min(height as f32 / Self::H as f32);
+        let work_lw = ((work.width() as f32) / dpi).floor() as i32;
+        let work_lh = ((work.height() as f32) / dpi).floor() as i32;
+        let max_w = work_lw.max(480);
+        let max_h = work_lh.max(480);
+        let min_w = Self::MIN_W.min(max_w);
+        let min_h = Self::MIN_H.min(max_h);
+        let (width, height) = if self.maximized {
+            (max_w, max_h)
+        } else {
+            (self.normal_size.0.clamp(min_w, max_w), self.normal_size.1.clamp(min_h, max_h))
+        };
+        self.content_scale = 1.0;
         let pw = (width as f32 * dpi).round() as i32;
         let ph = (height as f32 * dpi).round() as i32;
-        let (x, y) = if recenter || self.maximized {
+        let (x, y) = if self.maximized {
+            (work.left, work.top)
+        } else if recenter {
             (work.left + (work.width() - pw) / 2, work.top + (work.height() - ph) / 2)
         } else {
             (self.win.x.clamp(work.left, (work.right - pw).max(work.left)),
@@ -253,6 +352,18 @@ impl SettingsView {
         self.win.set_bounds(x, y, width, height);
         if self.open && !self.minimized {
             self.dirty = true;
+        }
+    }
+
+    /// Persists the current logical size as the user's preferred (restored) size.
+    fn remember_current_size(&mut self, cfg: &mut MacDeskConfig, actions: &mut Vec<AppAction>) {
+        let w = self.win.width.max(Self::MIN_W);
+        let h = self.win.height.max(Self::MIN_H);
+        self.normal_size = (w, h);
+        if cfg.settings_win_w != w || cfg.settings_win_h != h {
+            cfg.settings_win_w = w;
+            cfg.settings_win_h = h;
+            actions.push(AppAction::SaveConfig);
         }
     }
 
@@ -325,8 +436,8 @@ impl SettingsView {
                                     self.search_preedit.clear();
                                     self.search_selected = 0;
                                     self.search_focused = false;
-                                    self.wall_scroll = 0.0;
                                     self.quick_scroll = 0.0;
+                                    self.wall_scroll = 0.0;
                                     self.log_scroll = 0.0;
                                     self.dirty = true;
                                 }
@@ -374,8 +485,13 @@ impl SettingsView {
                     if self.dragging_slider.is_some() {
                         actions.push(AppAction::SaveConfig);
                     }
+                    if self.resizing.take().is_some() {
+                        self.remember_current_size(cfg, actions);
+                        self.dirty = true;
+                    }
                     self.dragging_window = false;
                     self.dragging_slider = None;
+                    self.quick_scroll_drag = None;
                 }
                 WindowEvent::Wheel { delta, .. } => {
                     if self.active_tab == 11 {
@@ -383,11 +499,11 @@ impl SettingsView {
                         self.dirty = true;
                     }
                     let step = -(delta as f32 / 120.0) * 56.0;
-                    if self.active_tab == 1 && self.wall_max_scroll > 0.0 {
-                        self.wall_scroll = (self.wall_scroll + step).clamp(0.0, self.wall_max_scroll);
-                        self.dirty = true;
-                    } else if self.active_tab == 0 && self.quick_max_scroll > 0.0 {
+                    if self.active_tab == 0 && self.quick_max_scroll > 0.0 {
                         self.quick_scroll = (self.quick_scroll + step).clamp(0.0, self.quick_max_scroll);
+                        self.dirty = true;
+                    } else if self.active_tab == 1 && self.wall_max_scroll > 0.0 {
+                        self.wall_scroll = (self.wall_scroll + step).clamp(0.0, self.wall_max_scroll);
                         self.dirty = true;
                     } else if self.active_tab == 9 && self.log_max_scroll > 0.0 {
                         self.log_scroll = (self.log_scroll + step).clamp(0.0, self.log_max_scroll);
@@ -397,7 +513,50 @@ impl SettingsView {
                 WindowEvent::PointerMove { x, y } => {
                     let (x, y) = (x / self.content_scale, y / self.content_scale);
                     self.hover_pos = Some((x, y));
-                    if self.dragging_window {
+                    if let Some(grab) = self.quick_scroll_drag {
+                        if let Some(track) = self.quick_scroll_track {
+                            let target = Self::quick_scroll_from_drag(track, grab, y, self.quick_max_scroll);
+                            if (target - self.quick_scroll).abs() > 0.01 {
+                                self.quick_scroll = target;
+                                self.dirty = true;
+                            }
+                        }
+                    } else if let Some(rd) = self.resizing {
+                        let (gx, gy) = macdesk_win32::windows::get_cursor_pos();
+                        let dx = gx - rd.start_gx;
+                        let dy = gy - rd.start_gy;
+                        let dpi = self.win.dpi_scale.max(0.5);
+                        let mut wpx = rd.start_w_px;
+                        let mut hpx = rd.start_h_px;
+                        let mut nx = rd.start_x;
+                        let mut ny = rd.start_y;
+                        if rd.right {
+                            wpx = (rd.start_w_px + dx).clamp(rd.min_w_px, rd.max_w_px);
+                        }
+                        if rd.left {
+                            wpx = (rd.start_w_px - dx).clamp(rd.min_w_px, rd.max_w_px);
+                            nx = rd.start_x + (rd.start_w_px - wpx);
+                        }
+                        if rd.bottom {
+                            hpx = (rd.start_h_px + dy).clamp(rd.min_h_px, rd.max_h_px);
+                        }
+                        if rd.top {
+                            hpx = (rd.start_h_px - dy).clamp(rd.min_h_px, rd.max_h_px);
+                            ny = rd.start_y + (rd.start_h_px - hpx);
+                        }
+                        let nw = (((wpx as f32) / dpi).round() as i32).max(Self::MIN_W);
+                        let nh = (((hpx as f32) / dpi).round() as i32).max(Self::MIN_H);
+                        if nw != self.win.width
+                            || nh != self.win.height
+                            || nx != self.win.x
+                            || ny != self.win.y
+                        {
+                            self.win.set_bounds(nx, ny, nw, nh);
+                            self.normal_size = (nw, nh);
+                            self.hover_pos = None;
+                            self.dirty = true;
+                        }
+                    } else if self.dragging_window {
                         let (gx, gy) = macdesk_win32::windows::get_cursor_pos();
                         let scale = self.win.dpi_scale * self.content_scale;
                         let nx = gx - (self.drag_offset.0 * scale).round() as i32;
@@ -423,10 +582,21 @@ impl SettingsView {
                             self.dirty = true;
                         }
                     } else {
+                        // Controls in the quick-settings form are laid out in scrolled
+                        // screen coordinates; only the visible viewport is interactive.
+                        let clip = (self.active_tab == 0).then(|| self.quick_viewport());
                         let hit_idx = self
                             .hits
                             .iter()
-                            .rposition(|(r, _)| r.contains(x, y))
+                            .enumerate()
+                            .rev()
+                            .find(|(idx, (r, _))| {
+                                r.contains(x, y)
+                                    && clip.map_or(true, |v| {
+                                        !self.quick_hit_range.contains(idx) || v.contains(x, y)
+                                    })
+                            })
+                            .map(|(idx, _)| idx)
                             .unwrap_or(usize::MAX);
                         let tl_hov = RectF::new(20.0, 20.0, 62.0, 18.0).contains(x, y);
                         let sig = Some((hit_idx, tl_hov));
@@ -450,8 +620,14 @@ impl SettingsView {
                     button: MouseButton::Left,
                     ..
                 } => {
-                    if self.dragging_window || self.dragging_slider.is_some() {
+                    let was_scrolling = self.quick_scroll_drag.take().is_some();
+                    let was_resizing = self.resizing.take().is_some();
+                    if was_scrolling || was_resizing || self.dragging_window || self.dragging_slider.is_some() {
                         self.win.release_capture();
+                    }
+                    if was_resizing {
+                        self.remember_current_size(cfg, actions);
+                        self.dirty = true;
                     }
                     if self.dragging_slider.is_some() {
                         actions.push(AppAction::SaveConfig);
@@ -470,11 +646,78 @@ impl SettingsView {
                         self.win.bring_to_front();
                     }
 
+                    // Window edge resize (the borderless popup has no native sizing frame).
+                    // The quick-settings scrollbar is grabbed from a wider invisible lane before
+                    // window resizing so the tiny painted thumb is easy to drag to the very end.
+                    if self.active_tab == 0 && self.quick_max_scroll > 0.0 {
+                        if let Some(track @ (top, height, thumb_h)) = self.quick_scroll_track {
+                            let lane = RectF::new(self.quick_viewport().right() - 10.0, top - 4.0, 18.0, height + 8.0);
+                            if lane.contains(x, y) {
+                                let travel = (height - thumb_h).max(1.0);
+                                let thumb_y = top + travel * (self.quick_scroll / self.quick_max_scroll).clamp(0.0, 1.0);
+                                let grab = if y >= thumb_y - 4.0 && y <= thumb_y + thumb_h + 4.0 {
+                                    y - thumb_y
+                                } else {
+                                    thumb_h * 0.5
+                                };
+                                self.quick_scroll = Self::quick_scroll_from_drag(track, grab, y, self.quick_max_scroll);
+                                self.quick_scroll_drag = Some(grab);
+                                self.win.set_capture();
+                                self.dirty = true;
+                                continue;
+                            }
+                        }
+                    }
+                    if !self.maximized {
+                        let lw = self.win.width as f32;
+                        let lh = self.win.height as f32;
+                        // The borderless popup's outer 8px is rounded/transparent and never
+                        // receives pointer messages on a layered window, so listen inside the
+                        // visible rim instead (x/y 8..16) rather than in the dead transparent band.
+                        let edge = 16.0f32;
+                        let on_l = x <= edge;
+                        let on_r = x >= lw - edge;
+                        let on_t = y <= edge;
+                        let on_b = y >= lh - edge;
+                        if on_l || on_r || on_t || on_b {
+                            let (gx, gy) = macdesk_win32::windows::get_cursor_pos();
+                            let work = macdesk_win32::windows::window_monitor_work_area(self.win.hwnd_isize());
+                            let dpi = self.win.dpi_scale.max(0.5);
+                            let s = |v: i32| ((v as f32) * dpi).round() as i32;
+                            self.resizing = Some(ResizeDrag {
+                                start_gx: gx,
+                                start_gy: gy,
+                                start_x: self.win.x,
+                                start_y: self.win.y,
+                                start_w_px: s(self.win.width),
+                                start_h_px: s(self.win.height),
+                                left: on_l,
+                                right: on_r,
+                                top: on_t,
+                                bottom: on_b,
+                                min_w_px: s(Self::MIN_W),
+                                min_h_px: s(Self::MIN_H),
+                                max_w_px: work.width().max(s(Self::MIN_W)),
+                                max_h_px: work.height().max(s(Self::MIN_H)),
+                            });
+                            self.win.set_capture();
+                            self.dragging_window = false;
+                            self.hover_pos = None;
+                            self.last_hover_sig = None;
+                            self.dirty = true;
+                            continue;
+                        }
+                    }
+
                     // Sliders
+                    let clip = (self.active_tab == 0).then(|| self.quick_viewport());
+                    let can_hit_slider = |rect: RectF| {
+                        rect.contains(x, y) && clip.map_or(true, |v| v.contains(x, y))
+                    };
                     if let Some(sh) = self
                         .sliders
                         .iter()
-                        .find(|s| s.rect.inset(-8.0, -7.0).contains(x, y))
+                        .find(|s| can_hit_slider(s.rect.inset(-8.0, -7.0)))
                     {
                         let key = sh.key;
                         let pct = slider_value_from_x(sh.rect, x) as f32 / 100.0;
@@ -486,8 +729,19 @@ impl SettingsView {
                         continue;
                     }
                     // Interactive hits
-                    if let Some((_, hit)) = self.hits.iter().rfind(|(r, _)| r.contains(x, y)).cloned()
-                    {
+                    let hit = self
+                        .hits
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find(|(idx, (r, _))| {
+                            r.contains(x, y)
+                                && clip.map_or(true, |v| {
+                                    !self.quick_hit_range.contains(idx) || v.contains(x, y)
+                                })
+                        })
+                        .map(|(_, (_, hit))| hit.clone());
+                    if let Some(hit) = hit {
                         match hit {
                             SettingHit::Tab(idx) => {
                                 self.stop_recording();
@@ -496,8 +750,9 @@ impl SettingsView {
                                 self.search_preedit.clear();
                                 self.search_selected = 0;
                                 self.search_focused = false;
-                                self.wall_scroll = 0.0;
                                 self.quick_scroll = 0.0;
+                                self.quick_scroll_drag = None;
+                                self.wall_scroll = 0.0;
                                 self.log_scroll = 0.0;
                                 self.last_hover_sig = None;
                                 self.dirty = true;
@@ -640,6 +895,7 @@ impl SettingsView {
             "dock.magnify" => cfg.dock.magnify = !cfg.dock.magnify,
             "dock.bounce" => cfg.dock.bounce = !cfg.dock.bounce,
             "dock.showPreview" => cfg.dock.show_preview = !cfg.dock.show_preview,
+            "dock.minimizedPreview" => cfg.dock.minimized_preview = !cfg.dock.minimized_preview,
             "dock.showTooltip" => cfg.dock.show_tooltip = !cfg.dock.show_tooltip,
             "dock.adaptiveBackdrop" => cfg.dock.adaptive_backdrop = !cfg.dock.adaptive_backdrop,
             "dock.showFinder" => cfg.dock.show_finder = !cfg.dock.show_finder,
@@ -812,8 +1068,12 @@ impl SettingsView {
         let ai_scroll = self.ai_scroll.min(snap.ai_quota.all_providers.len().saturating_sub(Self::AI_PROVIDER_ROWS));
         self.ai_scroll = ai_scroll;
         let hover_pos = self.hover_pos;
-        let wall_scroll = self.wall_scroll;
         let quick_scroll = self.quick_scroll;
+        let mut quick_max_scroll = 0.0f32;
+        let mut quick_hit_start = 0usize;
+        let mut quick_hit_end = 0usize;
+        let mut quick_scrollbar: Option<(f32, f32, f32)> = None;
+        let wall_scroll = self.wall_scroll;
         let log_scroll = self.log_scroll;
         let recording_hotkey = self.recording_hotkey;
         let hotkey_notice = self.hotkey_notice.as_deref();
@@ -822,15 +1082,16 @@ impl SettingsView {
         let search_selected = self.search_selected;
         let search_focused = self.search_focused;
         let mut wall_max_scroll = 0.0f32;
-        let mut quick_max_scroll = 0.0f32;
         let mut log_max_scroll = 0.0f32;
         let mut hits = Vec::new();
         let mut sliders = Vec::new();
 
         let content_scale = self.content_scale;
         let maximized = self.maximized;
+        let win_w = self.win.width as f32;
+        let win_h = self.win.height as f32;
         let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| c.draw_scaled(content_scale, |c| {
-            let root = RectF::new(8.0, 8.0, Self::W as f32 - 16.0, Self::H as f32 - 16.0);
+            let root = RectF::new(8.0, 8.0, (win_w - 16.0).max(100.0), (win_h - 16.0).max(100.0));
             c.draw_settings_backdrop(root, 22.0, theme, cfg.solid_settings);
             // The settings page has its own visual system. A quiet workspace keeps
             // dense controls readable while the dark rail makes navigation obvious.
@@ -1329,14 +1590,17 @@ impl SettingsView {
                 }
             }
 
-            let hits_before = hits.len();
-            let sliders_before = sliders.len();
+            // Everything pushed into `fb.hits` from here through the tab-0 branch belongs
+            // to the scrollable quick-settings form (fixed chrome was registered earlier).
+            quick_hit_start = hits.len();
             let mut fb = FormBuilder {
                 c,
                 content,
                 row_y: content.y + 92.0 - if active_tab == 0 { quick_scroll } else { 0.0 },
                 compact_spacing: 48.0,
                 theme,
+                // Form controls already use the scrolled `row_y`, so the pointer must be
+                // compared in the same screen-space coordinates (no extra offset).
                 hover_pos,
                 hits: &mut hits,
                 sliders: &mut sliders,
@@ -1347,6 +1611,7 @@ impl SettingsView {
             // hit regions remain based on the same logical layout, while the
             // paint pass cannot leak into the window's rounded bottom edge.
             c.push_clip(workspace.inset(1.0, 1.0));
+            quick_hit_end = quick_hit_start;
             match active_tab {
                 0 => {
                     let cur_preset = if cfg.icon_style == "win11" && cfg.glass_style == "mica" {
@@ -1428,7 +1693,7 @@ impl SettingsView {
                             "隐藏桌面图标 · 隐藏 Windows 底部栏 · Dock 与顶部栏智能避让",
                             AppAction::ApplyBeautifyPreset(BEAUTIFY_PRESET_ID.into()),
                             beautify_active,
-                            hover_pos.is_some_and(|(x, y)| card.contains(x, y)),
+                            fb.hover_pos.is_some_and(|(x, y)| card.contains(x, y)),
                             theme,
                             fb.hits,
                         );
@@ -1461,13 +1726,12 @@ impl SettingsView {
                         );
                         let wall = RectF::new(content.right() - 258.0, fb.row_y + 2.0, 118.0, 28.0);
                         let dock = RectF::new(content.right() - 128.0, fb.row_y + 2.0, 118.0, 28.0);
-                        draw_pill_button(c, wall, "壁纸设置", false, hover_pos.is_some_and(|(x, y)| wall.contains(x, y)), theme);
-                        draw_pill_button(c, dock, "程序坞设置", false, hover_pos.is_some_and(|(x, y)| dock.contains(x, y)), theme);
+                        draw_pill_button(c, wall, "壁纸设置", false, fb.hover_pos.is_some_and(|(x, y)| wall.contains(x, y)), theme);
+                        draw_pill_button(c, dock, "程序坞设置", false, fb.hover_pos.is_some_and(|(x, y)| dock.contains(x, y)), theme);
                         fb.hits.push((wall, SettingHit::Tab(1)));
                         fb.hits.push((dock, SettingHit::Tab(2)));
-                        // Advance past the hint row so the following cards never
-                        // paint on top of the "还想继续调整？" line and its buttons.
-                        fb.row_y += 44.0;
+                        // Reserve the hint row before the next card so the two never overlap.
+                        fb.row_y += 40.0;
                     fb.add_compact_choices("界面主题模式", &cfg.theme, "theme", &[("跟随系统", "auto"), ("浅色模式", "light"), ("深色模式", "dark")]);
                     fb.add_compact_choices(
                         "界面材质风格",
@@ -1498,36 +1762,21 @@ impl SettingsView {
                     draw_glass_slider(g_card.x + 22.0 + half, "面板不透明度", cfg.glass_opacity as f32, 20.0, 100.0, "glass.opacity", fb.sliders);
                     fb.row_y += 58.0;
 
-                    // Compact dual toggle card: Solid Settings Backdrop + Launch at Login
+                    // Opaque Settings backdrop toggle (launch-at-login lives once in the quick card above).
                     let sw_card = RectF::new(content.x, fb.row_y, content.w, 42.0);
                     draw_settings_card(c, sw_card, 12.0, theme, 1.0);
-                    let seg_w = (sw_card.w - 28.0) * 0.5;
-                    for (i, (lbl, on, key)) in [
-                        ("设置窗保持实底 (防透字)", cfg.solid_settings, "solidSettings"),
-                        ("开机自动启动", cfg.launch_at_login, "launchAtLogin"),
-                    ]
-                    .iter()
-                    .enumerate()
-                    {
-                        let sx = sw_card.x + 14.0 + i as f32 * (seg_w + 8.0);
-                        c.draw_text(lbl, RectF::new(sx, sw_card.y, seg_w - 50.0, sw_card.h), 12.2, TextWeight::SemiBold, theme.text, TextAlign::Left);
-                        let sw = RectF::new(sx + seg_w - 46.0, sw_card.cy() - 10.5, 38.0, 21.0);
-                        draw_mac_switch(c, sw, *on, theme);
-                        fb.hits.push((sw.inset(-6.0, -6.0), SettingHit::Toggle(key)));
-                    }
+                    let sw = RectF::new(sw_card.right() - 14.0 - 44.0, sw_card.cy() - 10.5, 38.0, 21.0);
+                    c.draw_text("设置窗保持实底 (防透字)", RectF::new(sw_card.x + 14.0, sw_card.y, sw_card.w - 80.0, sw_card.h), 12.2, TextWeight::SemiBold, theme.text, TextAlign::Left);
+                    draw_mac_switch(c, sw, cfg.solid_settings, theme);
+                    fb.hits.push((sw.inset(-6.0, -6.0), SettingHit::Toggle("solidSettings")));
                     fb.row_y += 48.0;
 
-                    // Combined Night Shift toggle + Warmth slider card
+                    // Night Shift warmth slider (the on/off switch lives once in the quick card above).
                     let ns_card = RectF::new(content.x, fb.row_y, content.w, 48.0);
                     draw_settings_card(c, ns_card, 12.0, theme, 1.0);
-                    let ns_left = (ns_card.w - 36.0) * 0.44;
-                    c.draw_text("护眼夜览 (Night Shift)", RectF::new(ns_card.x + 14.0, ns_card.y, ns_left - 48.0, ns_card.h), 12.2, TextWeight::SemiBold, theme.text, TextAlign::Left);
-                    let ns_sw = RectF::new(ns_card.x + 14.0 + ns_left - 44.0, ns_card.cy() - 10.5, 38.0, 21.0);
-                    draw_mac_switch(c, ns_sw, cfg.night_shift.enabled, theme);
-                    fb.hits.push((ns_sw.inset(-6.0, -6.0), SettingHit::Toggle("nightShift.enabled")));
-                    let ns_rx = ns_card.x + 24.0 + ns_left;
-                    let ns_rw = ns_card.right() - ns_rx - 14.0;
-                    c.draw_text("夜览暖色强度", RectF::new(ns_rx, ns_card.y + 4.0, ns_rw - 42.0, 16.0), 11.2, TextWeight::SemiBold, theme.text_muted, TextAlign::Left);
+                    let ns_rx = ns_card.x + 14.0;
+                    let ns_rw = ns_card.w - 28.0;
+                    c.draw_text("护眼夜览 · 暖色强度", RectF::new(ns_rx, ns_card.y + 4.0, ns_rw - 42.0, 16.0), 11.6, TextWeight::SemiBold, theme.text, TextAlign::Left);
                     c.draw_text(&format!("{}%", cfg.night_shift.warmth), RectF::new(ns_rx + ns_rw - 42.0, ns_card.y + 4.0, 42.0, 16.0), 11.2, TextWeight::Bold, theme.accent, TextAlign::Right);
                     let ns_tr = RectF::new(ns_rx, ns_card.y + 27.0, ns_rw, 12.0);
                     let ns_pct = ((cfg.night_shift.warmth as f32 - 10.0) / 80.0 * 100.0).clamp(0.0, 100.0);
@@ -1570,12 +1819,31 @@ impl SettingsView {
                             btn,
                             "以管理员身份重启",
                             true,
-                            hover_pos.is_some_and(|(x, y)| btn.contains(x, y)),
+                            fb.hover_pos.is_some_and(|(x, y)| btn.contains(x, y)),
                             theme,
                         );
                         fb.hits.push((btn, SettingHit::Action(AppAction::RestartAsAdmin)));
                     }
-                    fb.row_y += 54.0;
+                    // The quick-settings page scrolls when its cards exceed the workspace.
+                    // `fb.row_y` already had `quick_scroll` subtracted, so add it back here:
+                    // the maximum offset must be derived from the unscrolled content, otherwise
+                    // it shrinks every frame and the page rebounds toward the top.
+                    let content_bottom = fb.row_y + quick_scroll + 56.0;
+                    quick_max_scroll = Self::quick_scroll_limit(content_bottom, workspace.bottom());
+                    if quick_max_scroll > 0.5 {
+                        let track = RectF::new(workspace.right() - 8.0, workspace.y + 8.0, 4.0, workspace.h - 16.0);
+                        c.fill_rounded_rect(track, 2.0, theme.text_muted.with_alpha(0.18));
+                        let thumb_h = (track.h * (workspace.h / content_bottom).clamp(0.15, 1.0)).max(24.0).min(track.h);
+                        let ty = track.y + (track.h - thumb_h) * (quick_scroll / quick_max_scroll).clamp(0.0, 1.0);
+                        let dragging = self.quick_scroll_drag.is_some();
+                        c.fill_rounded_rect(
+                            RectF::new(track.x, ty, track.w, thumb_h),
+                            2.0,
+                            theme.accent.with_alpha(if dragging { 0.95 } else { 0.75 }),
+                        );
+                        quick_scrollbar = Some((track.y, track.h, thumb_h));
+                    }
+                    quick_hit_end = fb.hits.len();
                 }
                 1 => {
                     // ---- Wallpaper & Desktop Studio ----
@@ -1831,6 +2099,28 @@ impl SettingsView {
                         draw_mac_switch(c, sw, *on, theme);
                         fb.hits.push((sw.inset(-6.0, -6.0), SettingHit::Toggle(key)));
                     }
+                    fb.row_y += 53.0;
+                    let mp_card = RectF::new(content.x, fb.row_y, content.w, 46.0);
+                    draw_settings_card(c, mp_card, 13.0, theme, 1.0);
+                    c.draw_text(
+                        "最小化窗口截图预览",
+                        RectF::new(mp_card.x + 14.0, mp_card.y, mp_card.w - 80.0, 24.0),
+                        12.8,
+                        TextWeight::SemiBold,
+                        theme.text,
+                        TextAlign::Left,
+                    );
+                    c.draw_text(
+                        "悬停程序坞时显示最小化前最后一帧；关闭可减少截图开销",
+                        RectF::new(mp_card.x + 14.0, mp_card.y + 24.0, mp_card.w - 80.0, 18.0),
+                        11.0,
+                        TextWeight::Normal,
+                        theme.text_muted,
+                        TextAlign::Left,
+                    );
+                    let mp_sw = RectF::new(mp_card.right() - 52.0, mp_card.cy() - 10.5, 38.0, 21.0);
+                    draw_mac_switch(c, mp_sw, cfg.dock.minimized_preview, theme);
+                    fb.hits.push((mp_sw.inset(-8.0, -8.0), SettingHit::Toggle("dock.minimizedPreview")));
                     fb.row_y += 53.0;
 
                     // 2. Compact Choice Cards: Hover Effect / Hide Mode / Reveal Sensitivity
@@ -2970,49 +3260,6 @@ impl SettingsView {
                     }
                 }
             }
-            if active_tab == 0 {
-                // Quick Settings is taller than the workspace on small/scaled
-                // displays, so it scrolls like the wallpaper and log pages.
-                let content_total = (fb.row_y + quick_scroll) + 14.0 - workspace.y;
-                quick_max_scroll = (content_total - workspace.h).max(0.0);
-                // Keep hit targets / sliders inside the visible viewport so rows
-                // scrolled out of view can never intercept header or search clicks.
-                fn clip_rect(r: RectF, clip: RectF) -> Option<RectF> {
-                    let x0 = r.x.max(clip.x);
-                    let y0 = r.y.max(clip.y);
-                    let x1 = r.right().min(clip.right());
-                    let y1 = r.bottom().min(clip.bottom());
-                    if x1 - x0 > 1.0 && y1 - y0 > 1.0 {
-                        Some(RectF::new(x0, y0, x1 - x0, y1 - y0))
-                    } else {
-                        None
-                    }
-                }
-                let clip = workspace.inset(1.0, 1.0);
-                let page_hits = hits.split_off(hits_before);
-                for (rect, hit) in page_hits {
-                    if let Some(r) = clip_rect(rect, clip) {
-                        hits.push((r, hit));
-                    }
-                }
-                let page_sliders = sliders.split_off(sliders_before);
-                for slider in page_sliders {
-                    if let Some(r) = clip_rect(slider.rect, clip) {
-                        sliders.push(SliderHit { rect: r, ..slider });
-                    }
-                }
-                if quick_max_scroll > 1.0 {
-                    let view_h = workspace.h;
-                    let scroll = quick_scroll.min(quick_max_scroll);
-                    let sb_h = (view_h * (view_h / (view_h + quick_max_scroll))).clamp(28.0, view_h * 0.8);
-                    let sb_y = workspace.y + (scroll / quick_max_scroll) * (view_h - sb_h);
-                    c.fill_rounded_rect(
-                        RectF::new(workspace.right() - 9.0, sb_y, 4.0, sb_h),
-                        2.0,
-                        theme.accent.with_alpha(if theme.dark { 0.55 } else { 0.45 }),
-                    );
-                }
-            }
             c.pop_clip();
 
             // Paint the search menu last so it floats above whichever page is active.
@@ -3045,11 +3292,18 @@ impl SettingsView {
 
         self.hits = hits;
         self.sliders = sliders;
+        self.quick_hit_range = quick_hit_start..quick_hit_end;
+        self.quick_scroll_track = quick_scrollbar;
         self.wall_max_scroll = wall_max_scroll;
-        self.quick_max_scroll = quick_max_scroll;
-        self.quick_scroll = self.quick_scroll.min(quick_max_scroll);
         self.log_max_scroll = log_max_scroll;
-        self.dirty = false;
+        let clamped_quick = quick_scroll.clamp(0.0, quick_max_scroll);
+        if (clamped_quick - quick_scroll).abs() > 0.01 {
+            self.quick_scroll = clamped_quick;
+            self.dirty = true;
+        } else {
+            self.dirty = false;
+        }
+        self.quick_max_scroll = quick_max_scroll;
     }
 }
 
@@ -3062,6 +3316,38 @@ mod tests {
         assert_eq!(SettingsView::search_matches("AI"), vec![6, 11]);
         assert_eq!(SettingsView::search_matches("诊断"), vec![9]);
         assert!(SettingsView::search_matches("没有这个页面").is_empty());
+    }
+
+    #[test]
+    fn quick_scroll_limit_is_measured_from_unscrolled_content() {
+        let top = 8.0 + 18.0 + 92.0;
+        let workspace_bottom = 8.0 + 688.0 - 18.0;
+        let unscrolled_bottom = 1342.0;
+        let limit = SettingsView::quick_scroll_limit(unscrolled_bottom, workspace_bottom);
+        assert!(limit > 600.0);
+        // Even after applying the offset to row_y, adding it back yields the same range.
+        for scroll in [0.0, 56.0, 240.0, limit] {
+            let row_y_at_scroll = top - scroll + (unscrolled_bottom - top - 56.0);
+            let painted_bottom = row_y_at_scroll + scroll + 56.0;
+            assert!((painted_bottom - unscrolled_bottom).abs() < 0.01);
+            assert!((SettingsView::quick_scroll_limit(painted_bottom, workspace_bottom) - limit).abs() < 0.01);
+        }
+        assert_eq!(SettingsView::quick_scroll_limit(500.0, workspace_bottom), 0.0);
+    }
+
+    #[test]
+    fn quick_scrollbar_drag_reaches_top_and_bottom() {
+        let track = (126.0_f32, 536.0_f32, 120.0_f32);
+        let max_scroll = 640.0_f32;
+        let grab = 42.0_f32;
+        let travel = track.1 - track.2;
+        let top_thumb = track.0 + grab;
+        let bottom_thumb = track.0 + travel + grab;
+        assert_eq!(SettingsView::quick_scroll_from_drag(track, grab, top_thumb, max_scroll), 0.0);
+        assert!((SettingsView::quick_scroll_from_drag(track, grab, bottom_thumb, max_scroll) - max_scroll).abs() < 0.01);
+        // Dragging past either end clamps instead of overshooting or springing back.
+        assert_eq!(SettingsView::quick_scroll_from_drag(track, grab, 0.0, max_scroll), 0.0);
+        assert_eq!(SettingsView::quick_scroll_from_drag(track, grab, 2000.0, max_scroll), max_scroll);
     }
 
 }

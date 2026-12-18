@@ -42,6 +42,10 @@ const TB_GETBUTTONTEXTW: u32 = 0x044B;
 const TBSTATE_HIDDEN: u8 = 0x08;
 const NIS_HIDDEN: u32 = 0x0000_0001;
 const NIN_SELECT: u32 = 0x0400;
+const NIN_POPUPOPEN: u32 = 0x0406;
+const NIN_POPUPCLOSE: u32 = 0x0407;
+/// `WM_MOUSELEAVE` is not exported by the windows crate's WindowsAndMessaging module.
+const WM_MOUSELEAVE_EVENT: u32 = 0x02A3;
 
 #[repr(C, packed)]
 #[derive(Default, Clone, Copy)]
@@ -1584,6 +1588,95 @@ fn send_tray_click(
     }
 }
 
+/// Forwards pointer hover over a custom-drawn tray icon to the owning application,
+/// mirroring the notification-area messages the Windows shell sends for the same gesture.
+///
+/// - `NOTIFYICON_VERSION_4` icons receive `NIN_POPUPOPEN` / `NIN_POPUPCLOSE` (with cursor
+///   coordinates in `wParam` and the icon id + event in `lParam`), so applications that
+///   provide a rich hover popup (for example QQ) show it instead of a plain tooltip.
+/// - legacy (version 0 / 3) icons receive `WM_MOUSEMOVE` / `WM_MOUSELEAVE` through the
+///   classic callback convention (`wParam` = icon id, `lParam` = mouse message).
+///
+/// Returns `false` when the icon has no callable owner window (for example Win11
+/// XAML / UI Automation-only icons), in which case nothing is posted.
+pub fn hover_tray_item_at(item: &TrayAppItem, entered: bool, (x, y): (i32, i32)) -> bool {
+    let mut patched;
+    // Resolve against the live hook table first: the callback target may have changed
+    // since the tray snapshot was captured.
+    let item = if !item.is_system {
+        patched = item.clone();
+        crate::trayhook::enrich_item(&mut patched);
+        &patched
+    } else {
+        item
+    };
+    unsafe {
+        let hwnd = hwnd_from_isize(item.hwnd);
+        if item.callback_msg == 0
+            || hwnd.0.is_null()
+            || !IsWindow(Some(hwnd)).as_bool()
+            || (item.pid != 0 && !crate::windows::window_belongs_to_process(item.hwnd, item.pid))
+        {
+            return false;
+        }
+        if item.u_version == 4 {
+            let event = if entered { NIN_POPUPOPEN } else { NIN_POPUPCLOSE };
+            let wp = WPARAM(make_word_pair(x, y));
+            let lp = LPARAM(make_word_pair(event as i32, item.uid as i32) as isize);
+            PostMessageW(Some(hwnd), item.callback_msg, wp, lp).is_ok()
+        } else {
+            let event = if entered { WM_MOUSEMOVE } else { WM_MOUSELEAVE_EVENT };
+            PostMessageW(
+                Some(hwnd),
+                item.callback_msg,
+                WPARAM(item.uid as usize),
+                LPARAM(event as isize),
+            )
+            .is_ok()
+        }
+    }
+}
+
+/// Keeps a legacy (pre-v4) hover callback alive while the pointer stays over the icon.
+/// The Windows shell sends a continuous stream of `WM_MOUSEMOVE` messages during a
+/// hover; some applications (QQ) dismiss or skip their popup when only the initial move
+/// arrives. Version 4 callbacks are event-based and must not be pulsed.
+pub fn pulse_tray_hover(item: &TrayAppItem) -> bool {
+    let mut patched;
+    let item = if !item.is_system {
+        patched = item.clone();
+        crate::trayhook::enrich_item(&mut patched);
+        &patched
+    } else {
+        item
+    };
+    unsafe {
+        let hwnd = hwnd_from_isize(item.hwnd);
+        if item.callback_msg == 0
+            || hwnd.0.is_null()
+            || !IsWindow(Some(hwnd)).as_bool()
+            || (item.pid != 0 && !crate::windows::window_belongs_to_process(item.hwnd, item.pid))
+        {
+            return false;
+        }
+        if item.u_version == 4 {
+            return true;
+        }
+        PostMessageW(
+            Some(hwnd),
+            item.callback_msg,
+            WPARAM(item.uid as usize),
+            LPARAM(WM_MOUSEMOVE as isize),
+        )
+        .is_ok()
+    }
+}
+
+/// Same as [`hover_tray_item_at`] using the current cursor position as the hover point.
+pub fn hover_tray_item(item: &TrayAppItem, entered: bool) -> bool {
+    hover_tray_item_at(item, entered, crate::windows::get_cursor_pos())
+}
+
 /// Manages MacDesk's own system tray icon so users can always open Settings or Quit cleanly.
 pub struct OwnTrayIcon {
     hwnd: HWND,
@@ -1995,6 +2088,116 @@ mod tests {
                     "version {version}: double click must send WM_LBUTTONDBLCLK"
                 );
             }
+            let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), Some(module.into()));
+        }
+    }
+
+    #[test]
+    fn hover_forwarding_uses_version_specific_notification_messages() {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, PeekMessageW, RegisterClassW,
+            UnregisterClassW, MSG, PM_REMOVE, WM_APP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        };
+        unsafe extern "system" fn fixture_proc(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+        ) -> windows::Win32::Foundation::LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        unsafe {
+            let class_name = to_wide("MacDeskTrayHoverFixture");
+            let module = GetModuleHandleW(None).unwrap();
+            let atom = RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(fixture_proc),
+                hInstance: module.into(),
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            });
+            assert_ne!(atom, 0);
+            let hwnd = CreateWindowExW(
+                Default::default(),
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(class_name.as_ptr()),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create native hover fixture window");
+            struct WindowGuard(HWND);
+            impl Drop for WindowGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = DestroyWindow(self.0);
+                    }
+                }
+            }
+            let _guard = WindowGuard(hwnd);
+            let callback = WM_APP + 73;
+            let drain = |hwnd: HWND| -> Vec<(usize, isize)> {
+                let mut msg = MSG::default();
+                let mut out = Vec::new();
+                while PeekMessageW(&mut msg, Some(hwnd), callback, callback, PM_REMOVE).as_bool() {
+                    out.push((msg.wParam.0, msg.lParam.0));
+                }
+                out
+            };
+            // Version 4: wParam = cursor x/y, lParam = event | (uid << 16).
+            let v4 = TrayAppItem {
+                hwnd: hwnd_to_isize(hwnd),
+                uid: 42,
+                callback_msg: callback,
+                u_version: 4,
+                pid: GetCurrentProcessId(),
+                ..Default::default()
+            };
+            assert!(hover_tray_item_at(&v4, true, (1200, 8)));
+            assert!(hover_tray_item_at(&v4, false, (1300, 9)));
+            let events = drain(hwnd);
+            assert_eq!(events.len(), 2);
+            let (wp, lp) = events[0];
+            assert_eq!((wp & 0xffff) as u16 as i16, 1200);
+            assert_eq!((wp >> 16) as u16 as i16, 8);
+            assert_eq!((lp as u32) & 0xffff, NIN_POPUPOPEN);
+            assert_eq!((lp as u32) >> 16, 42);
+            let (wp, lp) = events[1];
+            assert_eq!((wp & 0xffff) as u16 as i16, 1300);
+            assert_eq!((wp >> 16) as u16 as i16, 9);
+            assert_eq!((lp as u32) & 0xffff, NIN_POPUPCLOSE);
+            assert_eq!((lp as u32) >> 16, 42);
+            // Version 4 icons must never receive repeated popup-open events.
+            assert!(pulse_tray_hover(&v4));
+            assert!(drain(hwnd).is_empty());
+            // Legacy versions: wParam = uid, lParam = mouse message.
+            for version in [0, 3] {
+                let legacy = TrayAppItem { u_version: version, ..v4.clone() };
+                assert!(hover_tray_item_at(&legacy, true, (10, 20)));
+                assert!(hover_tray_item_at(&legacy, false, (10, 20)));
+                let events = drain(hwnd);
+                assert_eq!(events.len(), 2);
+                assert_eq!(events[0], (42usize, WM_MOUSEMOVE as isize));
+                assert_eq!(events[1], (42usize, WM_MOUSELEAVE_EVENT as isize));
+                // While hovered, legacy icons receive repeated WM_MOUSEMOVE callbacks.
+                for _ in 0..3 {
+                    assert!(pulse_tray_hover(&legacy));
+                }
+                let pulses = drain(hwnd);
+                assert_eq!(pulses.len(), 3);
+                assert!(pulses.iter().all(|e| *e == (42usize, WM_MOUSEMOVE as isize)));
+            }
+            // UI Automation-only icons (no callback) must be rejected without posting.
+            let uia = TrayAppItem { callback_msg: 0, ..v4.clone() };
+            assert!(!hover_tray_item_at(&uia, true, (0, 0)));
+            assert!(!pulse_tray_hover(&uia));
+            assert!(drain(hwnd).is_empty());
             let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), Some(module.into()));
         }
     }

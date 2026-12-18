@@ -23,6 +23,7 @@ pub mod util;
 pub mod wallpapers;
 pub mod wallhaven;
 pub mod weather;
+pub mod window_preview;
 pub mod windows;
 pub mod winhttp;
 
