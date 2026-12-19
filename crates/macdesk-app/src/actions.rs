@@ -18,6 +18,9 @@ pub enum AppAction {
     },
     // Window & shell toggles
     OpenSettings(usize),
+    /// Open or raise Preferences without resetting the page: resumes whatever tab the
+    /// window was last showing (issue #26: the Dock entry always jumped back to page 1).
+    OpenSettingsLast,
     OpenDockMeters,
     ToggleControlCenter(f32),
     ToggleCalendar(f32),

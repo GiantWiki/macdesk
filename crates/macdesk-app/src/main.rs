@@ -824,7 +824,9 @@ fn run() -> anyhow::Result<()> {
             if settings.open {
                 settings.open_tab(settings.active_tab);
             } else {
-                open_settings(&mut settings, 0);
+                // A relaunch should land on the page the user was last on, not page 1.
+                let tab = settings.active_tab;
+                open_settings(&mut settings, tab);
             }
         }
 
@@ -2134,6 +2136,10 @@ fn run() -> anyhow::Result<()> {
             match act {
                 AppAction::DockOnMonitor { .. } => unreachable!("nested dock action"),
                 AppAction::OpenSettings(tab) => open_settings(&mut settings, tab),
+                AppAction::OpenSettingsLast => {
+                    let tab = settings.active_tab;
+                    open_settings(&mut settings, tab);
+                }
                 AppAction::OpenDockMeters => settings.open_dock_meters(),
                 AppAction::ToggleControlCenter(ax) => {
                     popovers.toggle_on_dock_monitor(ActivePopover::ControlCenter { anchor_x: ax }, dock_monitor);

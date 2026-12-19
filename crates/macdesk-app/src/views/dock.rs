@@ -635,7 +635,7 @@ impl DockView {
                 actions.push(AppAction::ToggleDownloadsPopover(anchor_x + self.win_log_x));
             }
             DockEntryKind::Trash => actions.push(AppAction::OpenRecycleBin),
-            DockEntryKind::Settings => actions.push(AppAction::OpenSettings(0)),
+            DockEntryKind::Settings => actions.push(AppAction::OpenSettingsLast),
             DockEntryKind::App => {
                 if windows.len() > 1 {
                     if foreground.is_none() {
@@ -1141,6 +1141,7 @@ impl DockView {
         }
 
         let mut matched_exes = std::collections::HashSet::new();
+        let mut matched_names: std::collections::HashSet<String> = std::collections::HashSet::new();
         for pin in &cfg.pins {
             let low = pin.path.trim().to_ascii_lowercase();
             // A shortcut pin launches its resolved target .exe, so its running window reports
@@ -1171,6 +1172,26 @@ impl DockView {
                 })
                 .cloned()
                 .collect();
+            // Store apps (Terminal / Calculator / Settings …) run inside a package or a
+            // launcher alias, so the pinned .lnk target never equals the running window's
+            // exe path. Matching by the app's own display name keeps the pin linked to its
+            // window: the Dock shows the running dot/icon and a click focuses that window
+            // instead of starting a second instance (issue #26, bug 3).
+            let pin_name = pin.name.trim().to_lowercase();
+            let wins = if wins.is_empty() && pin_name.chars().count() >= 2 {
+                let by_name: Vec<_> = snap
+                    .windows
+                    .iter()
+                    .filter(|w| w.app_name.trim().to_lowercase() == pin_name)
+                    .cloned()
+                    .collect();
+                if !by_name.is_empty() {
+                    matched_names.insert(pin_name.clone());
+                }
+                by_name
+            } else {
+                wins
+            };
             entries.push(DockAppEntry {
                 uid: pin.id.clone(),
                 name: pin.name.clone(),
@@ -1198,6 +1219,13 @@ impl DockView {
                 let low = w.exe_path.trim().to_ascii_lowercase();
                 if !low.is_empty()
                     && (low.ends_with("explorer.exe") || matched_exes.contains(&low))
+                {
+                    continue;
+                }
+                // A pin already owns this app by display name (store apps whose package path
+                // never matches the .lnk target) — don't list the same window twice.
+                if !matched_names.is_empty()
+                    && matched_names.contains(&w.app_name.trim().to_lowercase())
                 {
                     continue;
                 }

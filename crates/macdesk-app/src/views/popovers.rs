@@ -777,42 +777,7 @@ impl PopoverHost {
 
                     if let Some(hit) = self.hits.iter().find(|h| h.rect.contains(x, y)) {
                         let act = hit.action.clone();
-                        let should_close = matches!(
-                            act,
-                            AppAction::FocusWindow(_)
-                                | AppAction::LaunchPath(_)
-                                | AppAction::ShowInFolder(_)
-                                | AppAction::OpenSettings(_)
-                                | AppAction::OpenFinder
-                                | AppAction::OpenDownloadsFolder
-                                | AppAction::OpenRecycleBin
-                                | AppAction::EmptyRecycleBin
-                                | AppAction::OpenWidgetGallery
-                                | AppAction::OpenWidgetEditor(_)
-                                | AppAction::WidgetRemove(_)
-                                | AppAction::WidgetResetPosition
-                                | AppAction::WidgetToggleLock
-                                | AppAction::RefreshPeripherals
-                                | AppAction::OpenRelayEditor(_)
-                                | AppAction::ToggleLaunchpad
-                                | AppAction::ToggleStageWall
-                                | AppAction::ShowDesktop
-                                | AppAction::PowerAction(_)
-                                | AppAction::TrayClick { .. }
-                                | AppAction::OpenNativeTray
-                                | AppAction::UnpinDockItem(_)
-                                | AppAction::HideAppFromDock(_)
-                                | AppAction::PinFileToDock(_)
-                                | AppAction::PickCustomAppForDock
-                                | AppAction::RestoreRecommendedPins
-                                | AppAction::MinimizeAllWindows(_)
-                                | AppAction::CloseAllWindows(_)
-                                | AppAction::ToggleDockAutoHide
-                                | AppAction::ToggleAppCompatibility(_)
-                                | AppAction::CompleteOnboarding
-                                | AppAction::RestoreWindowsDefaults
-                                | AppAction::Quit
-                        );
+                        let should_close = action_closes_popover(&act);
                         let is_popover_switch = matches!(
                             act,
                             AppAction::ToggleControlCenter(_)
@@ -4211,9 +4176,92 @@ fn compute_popover_anchor_px(screen_w: i32, scale: f32, anchor_log_x: f32, log_w
     (ax_phys - pw / 2).clamp(margin, max_x)
 }
 
+/// Which context-menu / popover rows dismiss the popover the moment they are chosen.
+///
+/// A dock context-menu row that launches an external tool (任务管理器 / 终端 / 系统设置) must
+/// close the menu itself: leaving it to a focus change is racy, and on a busy machine the
+/// menu stayed on screen for seconds after the tool had already opened (issue #26, bug 4).
+fn action_closes_popover(act: &AppAction) -> bool {
+    matches!(
+        act,
+        AppAction::FocusWindow(_)
+            | AppAction::LaunchPath(_)
+            | AppAction::ShowInFolder(_)
+            | AppAction::OpenSettings(_)
+            | AppAction::OpenSettingsLast
+            | AppAction::LaunchSystemTool(_)
+            | AppAction::OpenFinder
+            | AppAction::OpenDownloadsFolder
+            | AppAction::OpenRecycleBin
+            | AppAction::EmptyRecycleBin
+            | AppAction::OpenWidgetGallery
+            | AppAction::OpenWidgetEditor(_)
+            | AppAction::WidgetRemove(_)
+            | AppAction::WidgetResetPosition
+            | AppAction::WidgetToggleLock
+            | AppAction::RefreshPeripherals
+            | AppAction::OpenRelayEditor(_)
+            | AppAction::ToggleLaunchpad
+            | AppAction::ToggleStageWall
+            | AppAction::ShowDesktop
+            | AppAction::PowerAction(_)
+            | AppAction::TrayClick { .. }
+            | AppAction::OpenNativeTray
+            | AppAction::UnpinDockItem(_)
+            | AppAction::HideAppFromDock(_)
+            | AppAction::PinFileToDock(_)
+            | AppAction::PickCustomAppForDock
+            | AppAction::PickFolderBoxForDock
+            | AppAction::RestoreRecommendedPins
+            | AppAction::MinimizeAllWindows(_)
+            | AppAction::CloseAllWindows(_)
+            | AppAction::ToggleDockAutoHide
+            | AppAction::ToggleDockSystemIcon(_)
+            | AppAction::ToggleFolderBox { .. }
+            | AppAction::RemoveDockBox(_)
+            | AppAction::ToggleTaskbarTemp
+            | AppAction::ToggleGlassStyle
+            | AppAction::ToggleAppCompatibility(_)
+            | AppAction::CompleteOnboarding
+            | AppAction::RestoreWindowsDefaults
+            | AppAction::Quit
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_context_rows_dismiss_the_menu_immediately() {
+        for act in [
+            AppAction::LaunchSystemTool("taskmgr"),
+            AppAction::LaunchSystemTool("terminal"),
+            AppAction::LaunchSystemTool("settings"),
+            AppAction::OpenSettingsLast,
+            AppAction::OpenSettings(0),
+            AppAction::OpenFinder,
+            AppAction::OpenRecycleBin,
+            AppAction::ToggleFolderBox {
+                title: "收纳盒".into(),
+                path: "C:\\Temp".into(),
+                anchor_x: 0.0,
+            },
+            AppAction::RemoveDockBox("box-1".into()),
+            AppAction::ToggleDockSystemIcon("trash"),
+            AppAction::ToggleTaskbarTemp,
+        ] {
+            assert!(action_closes_popover(&act), "{act:?} should close the popover");
+        }
+        // In-place toggles keep the panel open on purpose.
+        for act in [
+            AppAction::ToggleControlCenter(0.0),
+            AppAction::SetMasterVolume(40),
+            AppAction::CopyText("x".into()),
+        ] {
+            assert!(!action_closes_popover(&act), "{act:?} should keep the popover open");
+        }
+    }
 
     #[test]
     fn chromium_browser_windows_can_use_minimized_dwm_thumbnail_fallback() {
