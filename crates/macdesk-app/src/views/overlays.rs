@@ -435,27 +435,16 @@ impl OverlayHost {
     /// Byte caret of the focused field (`None` means "at the end").
     fn active_caret(&self) -> usize {
         match self.active_input_text() {
-            Some(text) => {
-                // Fields that don't draw a caret yet keep the append-only behaviour.
-                if !matches!(self.active, ActiveOverlay::Launchpad) {
-                    return text.len();
-                }
-                self.caret
-                    .map(|c| crate::text_caret::clamp_caret(&text, c))
-                    .unwrap_or(text.len())
-            }
+            Some(text) => self
+                .caret
+                .map(|c| crate::text_caret::clamp_caret(&text, c))
+                .unwrap_or(text.len()),
             None => 0,
         }
     }
 
     /// Moves the caret for ←/→/Home/End/↑/↓ inside the focused field.
     fn move_caret(&mut self, vk: u16) {
-        // Only the Launchpad fields draw a caret at the click position so far; everywhere else the
-        // caret would move invisibly, so those fields keep their old behaviour until they get the
-        // same treatment.
-        if !matches!(self.active, ActiveOverlay::Launchpad) {
-            return;
-        }
         let Some(text) = self.active_input_text() else {
             return;
         };
@@ -2406,7 +2395,14 @@ impl OverlayHost {
                 } else {
                     "点击输入标题..."
                 };
-                if let Some(pos) = c.draw_editable_text(
+                if f1_focused {
+                    resolve_caret(c, &ed_title, f1_box.inset(12.0, 0.0), 12.8, TextWeight::Medium, false, true);
+                }
+                let title_caret = caret_cell.get().map(|b| {
+                    let b = crate::text_caret::clamp_caret(&ed_title, b);
+                    ed_title[..b].encode_utf16().count()
+                });
+                if let Some(pos) = c.draw_editable_text_at(
                     &ed_title,
                     if f1_focused { &ime_preedit } else { "" },
                     f1_ph,
@@ -2420,6 +2416,7 @@ impl OverlayHost {
                     false,
                     true,
                     f1_focused && select_all,
+                    title_caret,
                 ) {
                     ime_caret = Some(pos);
                 }
@@ -2483,7 +2480,14 @@ impl OverlayHost {
                         if !valid_date { theme.danger } else if ed_focus_body { theme.accent } else { theme.glass_divider },
                         if ed_focus_body { 1.5 } else { 0.9 },
                     );
-                    if let Some(pos) = c.draw_editable_text(
+                    if ed_focus_body {
+                        resolve_caret(c, &ed_body, f2_box.inset(12.0, 0.0), 12.8, TextWeight::Medium, false, true);
+                    }
+                    let countdown_caret = caret_cell.get().map(|b| {
+                        let b = crate::text_caret::clamp_caret(&ed_body, b);
+                        ed_body[..b].encode_utf16().count()
+                    });
+                    if let Some(pos) = c.draw_editable_text_at(
                         &ed_body,
                         if ed_focus_body { &ime_preedit } else { "" },
                         "YYYY-MM-DD",
@@ -2497,6 +2501,7 @@ impl OverlayHost {
                         false,
                         true,
                         ed_focus_body && select_all,
+                        countdown_caret,
                     ) {
                         ime_caret = Some(pos);
                     }
@@ -2550,7 +2555,14 @@ impl OverlayHost {
                         if ed_focus_body { theme.accent } else { theme.glass_divider },
                         if ed_focus_body { 1.5 } else { 0.9 },
                     );
-                    if let Some(pos) = c.draw_editable_text(
+                    if ed_focus_body {
+                        resolve_caret(c, todo_input, inp_box.inset(12.0, 0.0), 12.4, TextWeight::Medium, false, true);
+                    }
+                    let todo_caret = caret_cell.get().map(|b| {
+                        let b = crate::text_caret::clamp_caret(todo_input, b);
+                        todo_input[..b].encode_utf16().count()
+                    });
+                    if let Some(pos) = c.draw_editable_text_at(
                         todo_input,
                         if ed_focus_body { &ime_preedit } else { "" },
                         if editing.is_some() { "输入待办内容" } else { "输入新的待办事项…" },
@@ -2564,6 +2576,7 @@ impl OverlayHost {
                         false,
                         true,
                         ed_focus_body && select_all,
+                        todo_caret,
                     ) {
                         ime_caret = Some(pos);
                     }
@@ -2744,7 +2757,14 @@ impl OverlayHost {
                         if ed_focus_body { theme.accent } else { theme.glass_divider },
                         if ed_focus_body { 1.5 } else { 0.9 },
                     );
-                    if let Some(pos) = c.draw_editable_text(
+                    if ed_focus_body {
+                        resolve_caret(c, &ed_body, f2_box.inset(12.0, 10.0), 12.2, TextWeight::Normal, true, false);
+                    }
+                    let note_caret = caret_cell.get().map(|b| {
+                        let b = crate::text_caret::clamp_caret(&ed_body, b);
+                        ed_body[..b].encode_utf16().count()
+                    });
+                    if let Some(pos) = c.draw_editable_text_at(
                         &ed_body,
                         if ed_focus_body { &ime_preedit } else { "" },
                         "点击此处自由输入便签内容...",
@@ -2758,6 +2778,7 @@ impl OverlayHost {
                         true,
                         false,
                         ed_focus_body && select_all,
+                        note_caret,
                     ) {
                         ime_caret = Some(pos);
                     }
@@ -2905,7 +2926,14 @@ impl OverlayHost {
                 let b0 = RectF::new(inner_x, y0 + 20.0, inner_w, 32.0);
                 c.fill_rounded_rect(b0, 10.0, theme.input_bg);
                 c.stroke_rounded_rect(b0, 10.0, if relay_focus == 0 { theme.accent } else { theme.glass_divider }, if relay_focus == 0 { 1.5 } else { 0.9 });
-                if let Some(pos) = c.draw_editable_text(
+                if relay_focus == 0 {
+                    resolve_caret(c, &relay_name, b0.inset(12.0, 0.0), 12.2, TextWeight::Medium, false, true);
+                }
+                let relay_name_caret = caret_cell.get().map(|b| {
+                    let b = crate::text_caret::clamp_caret(&relay_name, b);
+                    relay_name[..b].encode_utf16().count()
+                });
+                if let Some(pos) = c.draw_editable_text_at(
                     &relay_name,
                     if relay_focus == 0 { &ime_preedit } else { "" },
                     "例如：我的 New-API 中转",
@@ -2919,6 +2947,7 @@ impl OverlayHost {
                     false,
                     true,
                     relay_focus == 0 && select_all,
+                    relay_name_caret,
                 ) {
                     ime_caret = Some(pos);
                 }
@@ -2930,7 +2959,14 @@ impl OverlayHost {
                 let b1 = RectF::new(inner_x, y1 + 20.0, inner_w, 32.0);
                 c.fill_rounded_rect(b1, 10.0, theme.input_bg);
                 c.stroke_rounded_rect(b1, 10.0, if relay_focus == 1 { theme.accent } else { theme.glass_divider }, if relay_focus == 1 { 1.5 } else { 0.9 });
-                if let Some(pos) = c.draw_editable_text(
+                if relay_focus == 1 {
+                    resolve_caret(c, &relay_url, b1.inset(12.0, 0.0), 12.0, TextWeight::Medium, false, true);
+                }
+                let relay_url_caret = caret_cell.get().map(|b| {
+                    let b = crate::text_caret::clamp_caret(&relay_url, b);
+                    relay_url[..b].encode_utf16().count()
+                });
+                if let Some(pos) = c.draw_editable_text_at(
                     &relay_url,
                     if relay_focus == 1 { &ime_preedit } else { "" },
                     "https://api.example.com",
@@ -2944,6 +2980,7 @@ impl OverlayHost {
                     false,
                     true,
                     relay_focus == 1 && select_all,
+                    relay_url_caret,
                 ) {
                     ime_caret = Some(pos);
                 }
@@ -2971,7 +3008,14 @@ impl OverlayHost {
                         format!("{head}••••••••{tail}")
                     }
                 };
-                if let Some(pos) = c.draw_editable_text(
+                if relay_focus == 2 {
+                    resolve_caret(c, &key_committed, b2.inset(12.0, 0.0), 12.0, TextWeight::Medium, false, true);
+                }
+                let relay_key_caret = caret_cell.get().map(|b| {
+                    let b = crate::text_caret::clamp_caret(&key_committed, b);
+                    key_committed[..b].encode_utf16().count()
+                });
+                if let Some(pos) = c.draw_editable_text_at(
                     &key_committed,
                     if relay_focus == 2 { &ime_preedit } else { "" },
                     "sk-...",
@@ -2985,6 +3029,7 @@ impl OverlayHost {
                     false,
                     true,
                     relay_focus == 2 && select_all,
+                    relay_key_caret,
                 ) {
                     ime_caret = Some(pos);
                 }
