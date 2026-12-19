@@ -3861,7 +3861,10 @@ pub enum StageMountOutcome {
     /// cloaked, hidden by the client, or in the middle of a DWM animation). Keep the
     /// original snapshot and retry; this is very different from a UIPI refusal.
     Deferred,
-    /// Windows rejected the placement request (typically an elevated target).
+    /// Windows rejected the placement or could not keep the window in the topmost band
+    /// (typically an elevated target, or a silent no-op on `WS_EX_TOPMOST`). The caller
+    /// restores the window and falls back to the live DWM preview instead of leaving a
+    /// positioned-but-covered window on a blank card.
     Refused,
 }
 
@@ -3881,7 +3884,7 @@ pub fn stage_window_is_mounted_in_slot(hwnd_id: isize, target: ScreenRect) -> bo
         {
             return false;
         }
-        if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) == 0 {
+        if !window_has_topmost(hwnd) {
             return false;
         }
     }
@@ -3901,6 +3904,64 @@ pub fn stage_window_is_mounted_in_slot(hwnd_id: isize, target: ScreenRect) -> bo
     }
 }
 
+fn window_has_topmost(hwnd: HWND) -> bool {
+    unsafe { (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) != 0 }
+}
+
+/// Puts a real window into the topmost band without trusting `SetWindowPos`'s BOOL alone.
+/// Windows can return success while silently leaving `WS_EX_TOPMOST` clear when the caller
+/// is not the foreground process (commonly seen when Explorer/system windows take the
+/// foreground around a cross-monitor transfer). Plain HWND_TOP retries are still ignored
+/// for an already-backgrounded target; the reliable path is to bring that window foreground
+/// first (explicit user transfer / first adoption only), then set TOPMOST and read it back.
+/// `allow_foreground` is false for periodic background health checks so they can never pull
+/// keyboard focus away from the application the user is working in.
+fn promote_window_to_topmost(hwnd: HWND, no_activate: bool, allow_foreground: bool) -> bool {
+    unsafe {
+        if window_has_topmost(hwnd) {
+            return true;
+        }
+        let flags = if no_activate {
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+        } else {
+            SWP_NOMOVE | SWP_NOSIZE
+        };
+        for _ in 0..2 {
+            let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, flags);
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            if window_has_topmost(hwnd) {
+                return true;
+            }
+        }
+        if !allow_foreground {
+            return false;
+        }
+        let previous_foreground = GetForegroundWindow();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        for _ in 0..2 {
+            // Do not pass SWP_NOACTIVATE here: Windows only performs the silent background
+            // topmost promotion after the target has actually been made foreground.
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE,
+            );
+            if window_has_topmost(hwnd) {
+                return true;
+            }
+        }
+        if !previous_foreground.0.is_null() && previous_foreground != hwnd {
+            let _ = SetForegroundWindow(previous_foreground);
+        }
+        false
+    }
+}
+
 /// Mounts a real interactive native window (`真窗`) directly above the Stage Wall Cockpit at exact
 /// visible coordinates `target`, compensating DWM invisible shadow borders cleanly.
 /// A minimized/zoomed window is restored first. If DWM is still animating it, report
@@ -3909,6 +3970,7 @@ pub fn mount_real_window_in_stage(
     hwnd_id: isize,
     target: ScreenRect,
     activate: bool,
+    allow_foreground: bool,
 ) -> StageMountOutcome {
     unsafe {
         let hwnd = hwnd_from_isize(hwnd_id);
@@ -3943,12 +4005,26 @@ pub fn mount_real_window_in_stage(
         let y = target.top - pt;
         let w = (target.width() + pl + pr).max(160);
         let h = (target.height() + pt + pb).max(120);
-        let flags = if activate {
-            Default::default()
+        let (flags, no_activate_promotion) = if activate {
+            (Default::default(), false)
         } else {
-            SWP_NOACTIVATE
+            (SWP_NOACTIVATE, true)
         };
-        if SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, flags).is_err() {
+        // Position into the normal band first. If the window was already reliably topmost,
+        // keep it there; otherwise place it at the top of its band and then promote with a
+        // readback-checked level change (a bare HWND_TOPMOST from a non-foreground caller can
+        // silently be a no-op on Windows, leaving e.g. Explorer hidden behind the cockpit).
+        let insert_after = if window_has_topmost(hwnd) {
+            HWND_TOPMOST
+        } else {
+            HWND_TOP
+        };
+        if SetWindowPos(hwnd, Some(insert_after), x, y, w, h, flags).is_err() {
+            return StageMountOutcome::Refused;
+        }
+        if !promote_window_to_topmost(hwnd, no_activate_promotion, allow_foreground) {
+            // Do not report a mount that Windows silently ignored: the caller will restore
+            // the desktop placement and use the live DWM preview instead of a blank card.
             return StageMountOutcome::Refused;
         }
         if IsIconic(hwnd).as_bool() || is_cloaked(hwnd) {
@@ -3974,16 +4050,8 @@ pub fn sync_stage_below_real_windows(stage_hwnd_id: isize, mounted_hwnds: &[isiz
             return;
         }
         // Ensure our own backdrop stays in the topmost band
-        if (GetWindowLongPtrW(stage_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) == 0 {
-            let _ = SetWindowPos(
-                stage_hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
+        if !window_has_topmost(stage_hwnd) {
+            let _ = promote_window_to_topmost(stage_hwnd, true, false);
         }
 
         // Only promote mounted windows that actually lost WS_EX_TOPMOST; skip UIPI windows cleanly
@@ -3993,18 +4061,8 @@ pub fn sync_stage_below_real_windows(stage_hwnd_id: isize, mounted_hwnds: &[isiz
             if !IsWindow(Some(h)).as_bool() {
                 continue;
             }
-            if (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) == 0 {
-                if SetWindowPos(
-                    h,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                )
-                .is_err()
-                {
+            if !window_has_topmost(h) {
+                if !promote_window_to_topmost(h, true, false) {
                     continue;
                 }
             }
@@ -4424,7 +4482,7 @@ mod tests {
                 bottom: 390,
             };
             assert_eq!(
-                mount_real_window_in_stage(id, target, false),
+                mount_real_window_in_stage(id, target, false, false),
                 StageMountOutcome::Mounted
             );
             let mounted = snapshot_real_window(id).unwrap();
@@ -4435,7 +4493,7 @@ mod tests {
             assert_eq!(snapshot_real_window(id).unwrap(), mounted);
             let _ = ShowWindow(hwnd, SW_HIDE);
             assert_eq!(
-                mount_real_window_in_stage(id, target, false),
+                mount_real_window_in_stage(id, target, false, false),
                 StageMountOutcome::Deferred
             );
             restore_real_window_snapshot(before);
@@ -4479,7 +4537,7 @@ mod tests {
                 bottom: 390,
             };
             assert_eq!(
-                mount_real_window_in_stage(id, target, false),
+                mount_real_window_in_stage(id, target, false, false),
                 StageMountOutcome::Mounted
             );
 
@@ -4491,12 +4549,51 @@ mod tests {
             assert!(!stage_window_is_mounted_in_slot(id, target));
 
             assert_eq!(
-                mount_real_window_in_stage(id, target, false),
+                mount_real_window_in_stage(id, target, false, false),
                 StageMountOutcome::Mounted
             );
             assert!(!IsIconic(hwnd).as_bool());
 
             restore_real_window_snapshot(before);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn promote_window_to_topmost_is_confirmed_by_extended_style_readback() {
+        use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
+
+        let _test = RESTORE_TEST.lock();
+        unsafe {
+            let class = to_wide("STATIC");
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                PCWSTR(class.as_ptr()),
+                PCWSTR::null(),
+                WS_OVERLAPPEDWINDOW,
+                100,
+                100,
+                480,
+                320,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            assert!(!window_has_topmost(hwnd));
+            assert!(promote_window_to_topmost(hwnd, true, true));
+            assert!(window_has_topmost(hwnd), "promotion must be verified, not assumed from BOOL");
             let _ = DestroyWindow(hwnd);
         }
     }

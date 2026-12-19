@@ -1738,7 +1738,13 @@ impl StageWallView {
             if rect_changed {
                 // Temporarily release any previous slot confinement before moving to the new slot
                 remove_stage_confined_slot(self.stage_owner, hwnd);
-                match mount_real_window_in_stage(hwnd, target, want_activate) {
+                // First adoption/user-directed reveal may foreground the target so Windows
+                // accepts TOPMOST reliably. Periodic revalidation of an already-mounted
+                // window stays strictly non-activating and falls back to preview if blocked.
+                let allow_foreground = want_activate
+                    || self.pending_reveal_hwnd == Some(hwnd)
+                    || !self.mounted_rects.contains_key(&hwnd);
+                match mount_real_window_in_stage(hwnd, target, want_activate, allow_foreground) {
                     StageMountOutcome::Mounted => {
                         self.mounted_rects.insert(hwnd, target);
                         next_order.push(hwnd);
@@ -1750,7 +1756,8 @@ impl StageWallView {
                         deferred_any = true;
                     }
                     StageMountOutcome::Refused => {
-                        // Elevated/UIPI window: cleanly restore & fall back to live DWM thumbnail!
+                        // Elevated/UIPI or unverifiable topmost: cleanly restore & fall back to
+                        // the live DWM thumbnail instead of leaving a blank/covered hero.
                         self.restore_single_real_window(hwnd);
                         self.uipi_fallback_hwnds.insert(hwnd);
                         any_changed = true;
@@ -4428,7 +4435,7 @@ mod tests {
         };
         // Arrange a previously successful mount with the original desktop snapshot retained.
         assert_eq!(
-            mount_real_window_in_stage(id, target, false),
+            mount_real_window_in_stage(id, target, false, false),
             StageMountOutcome::Mounted
         );
         view.open = true;
