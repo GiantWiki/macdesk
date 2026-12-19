@@ -1268,6 +1268,14 @@ pub fn stage_tray_wake_rank(group: &str) -> u8 {
     }
 }
 
+/// Whether the top-bar wake icon must remain available while a chat app already has a
+/// visible window. Discord hosts all views in one window, so its icon is only needed while
+/// fully backgrounded. QQ opens another conversation window per wake click; hiding its icon
+/// after the first window appears removes the only consistent entry point for more windows.
+pub fn stage_tray_wake_keeps_icon_with_visible_window(group: &str) -> bool {
+    matches!(group, "qq")
+}
+
 /// Discovers hidden (`SW_HIDE`) main windows for background-resident chat apps whose group
 /// has no visible window in `visible_windows`. Feeds Stage Wall's top wake icons only.
 pub fn scan_background_tray_chat_apps(visible_windows: &[WindowInfo]) -> Vec<BackgroundChatApp> {
@@ -3846,19 +3854,70 @@ fn dwm_invisible_border_insets(hwnd: HWND) -> (i32, i32, i32, i32) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageMountOutcome {
+    Mounted,
+    /// The window is alive but transiently cannot be placed (minimized/unminimizing,
+    /// cloaked, hidden by the client, or in the middle of a DWM animation). Keep the
+    /// original snapshot and retry; this is very different from a UIPI refusal.
+    Deferred,
+    /// Windows rejected the placement request (typically an elevated target).
+    Refused,
+}
+
+/// Returns true only while a previously mounted real window is actually present as the
+/// interactive foreground of its Stage slot. Merely having an entry in the cockpit's cached
+/// `mounted_rects` is not proof: the user or OS can minimize, restore, demote, hide or move
+/// the real HWND at any time. In particular a minimized window keeps its cached slot intact
+/// and remains `IsWindowVisible`, so without this live check the hero area stays blank.
+pub fn stage_window_is_mounted_in_slot(hwnd_id: isize, target: ScreenRect) -> bool {
+    unsafe {
+        let hwnd = hwnd_from_isize(hwnd_id);
+        if !IsWindow(Some(hwnd)).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || IsZoomed(hwnd).as_bool()
+            || is_cloaked(hwnd)
+        {
+            return false;
+        }
+        if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) == 0 {
+            return false;
+        }
+    }
+    unsafe {
+        let hwnd = hwnd_from_isize(hwnd_id);
+        let mut actual = RECT::default();
+        if GetWindowRect(hwnd, &mut actual).is_err() {
+            return false;
+        }
+        // Only reject a window that is no longer centred on its card (e.g. it was moved
+        // back by its client or ended up on another display). Do NOT require exact
+        // equality with the slot: Stage Wall deliberately allows the user to resize or
+        // move a mounted window freely *inside* its gold slot via the confinement hook.
+        let cx = actual.left + (actual.right - actual.left) / 2;
+        let cy = actual.top + (actual.bottom - actual.top) / 2;
+        cx >= target.left && cx < target.right && cy >= target.top && cy < target.bottom
+    }
+}
+
 /// Mounts a real interactive native window (`真窗`) directly above the Stage Wall Cockpit at exact
 /// visible coordinates `target`, compensating DWM invisible shadow borders cleanly.
-/// Returns `true` if the window is still valid and mounted.
+/// A minimized/zoomed window is restored first. If DWM is still animating it, report
+/// `Deferred` so the cockpit retries later instead of permanently treating it as UIPI-blocked.
 pub fn mount_real_window_in_stage(
     hwnd_id: isize,
     target: ScreenRect,
     activate: bool,
-) -> bool {
+) -> StageMountOutcome {
     unsafe {
         let hwnd = hwnd_from_isize(hwnd_id);
-        // The client may have hidden itself since the stage last rendered.
-        if !IsWindowVisible(hwnd).as_bool() || is_cloaked(hwnd) {
-            return false;
+        // The client may have hidden itself (or DWM may be mid-animation) since the last render.
+        if !IsWindow(Some(hwnd)).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || is_cloaked(hwnd)
+        {
+            return StageMountOutcome::Deferred;
         }
         if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
             let _ = ShowWindow(
@@ -3872,6 +3931,12 @@ pub fn mount_real_window_in_stage(
             if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
+            // Minimizing/restoring is animated by DWM. Do not report a mount while the
+            // HWND is still iconic or cloaked: the cached rect would otherwise outlive
+            // the failed restore and leave an empty hero until the next manual action.
+            if IsIconic(hwnd).as_bool() || is_cloaked(hwnd) {
+                return StageMountOutcome::Deferred;
+            }
         }
         let (pl, pt, pr, pb) = dwm_invisible_border_insets(hwnd);
         let x = target.left - pl;
@@ -3884,12 +3949,15 @@ pub fn mount_real_window_in_stage(
             SWP_NOACTIVATE
         };
         if SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, flags).is_err() {
-            return false;
+            return StageMountOutcome::Refused;
+        }
+        if IsIconic(hwnd).as_bool() || is_cloaked(hwnd) {
+            return StageMountOutcome::Deferred;
         }
         if activate && IsWindowVisible(hwnd).as_bool() {
             let _ = focus_window(hwnd_id);
         }
-        true
+        StageMountOutcome::Mounted
     }
 }
 
@@ -4355,7 +4423,10 @@ mod tests {
                 right: 480,
                 bottom: 390,
             };
-            assert!(mount_real_window_in_stage(id, target, false));
+            assert_eq!(
+                mount_real_window_in_stage(id, target, false),
+                StageMountOutcome::Mounted
+            );
             let mounted = snapshot_real_window(id).unwrap();
             restore_real_window_snapshot(RealWindowSnapshot {
                 pid: before.pid + 1,
@@ -4363,13 +4434,70 @@ mod tests {
             });
             assert_eq!(snapshot_real_window(id).unwrap(), mounted);
             let _ = ShowWindow(hwnd, SW_HIDE);
-            assert!(!mount_real_window_in_stage(id, target, false));
+            assert_eq!(
+                mount_real_window_in_stage(id, target, false),
+                StageMountOutcome::Deferred
+            );
             restore_real_window_snapshot(before);
             let after = snapshot_real_window(id).unwrap();
             let _ = DestroyWindow(hwnd);
             assert!(after.was_hidden);
             assert_eq!(after.normal_rect, before.normal_rect);
             assert_eq!(after.was_topmost, before.was_topmost);
+        }
+    }
+
+    #[test]
+    fn stage_mount_restores_a_minimized_window_instead_of_trusting_the_cached_slot() {
+        use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
+
+        let _test = RESTORE_TEST.lock();
+        unsafe {
+            let class = to_wide("STATIC");
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                PCWSTR(class.as_ptr()),
+                PCWSTR::null(),
+                WS_OVERLAPPEDWINDOW,
+                100,
+                100,
+                480,
+                320,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let id = hwnd_to_isize(hwnd);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let before = snapshot_real_window(id).unwrap();
+            let target = ScreenRect {
+                left: 140,
+                top: 160,
+                right: 480,
+                bottom: 390,
+            };
+            assert_eq!(
+                mount_real_window_in_stage(id, target, false),
+                StageMountOutcome::Mounted
+            );
+
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            assert!(IsIconic(hwnd).as_bool());
+            // A minimized window is still "live" (WS_VISIBLE remains set), which is why
+            // trusting the cockpit's cached target rect leaves the focus hero blank.
+            assert!(is_live_app_window(id, std::process::id()));
+            assert!(!stage_window_is_mounted_in_slot(id, target));
+
+            assert_eq!(
+                mount_real_window_in_stage(id, target, false),
+                StageMountOutcome::Mounted
+            );
+            assert!(!IsIconic(hwnd).as_bool());
+
+            restore_real_window_snapshot(before);
+            let _ = DestroyWindow(hwnd);
         }
     }
 

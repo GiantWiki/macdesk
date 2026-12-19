@@ -10,11 +10,12 @@ use macdesk_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec}
 use macdesk_gfx::theme::{Color, Theme};
 use macdesk_win32::dwm_thumb::{DwmThumbManager, ThumbSlot};
 use macdesk_win32::windows::{
-    BackgroundChatApp, RealWindowSnapshot, clear_stage_confined_slots, focus_window,
-    is_live_app_window, mount_real_window_in_stage, remove_stage_confined_slot,
+    BackgroundChatApp, RealWindowSnapshot, StageMountOutcome, clear_stage_confined_slots,
+    focus_window, is_live_app_window, mount_real_window_in_stage, remove_stage_confined_slot,
     restore_real_window_snapshot, scan_background_tray_chat_apps, set_stage_confined_slots,
-    snapshot_real_window, stage_tray_wake_chat, stage_tray_wake_rank,
-    sync_stage_below_real_windows, window_restore_rect,
+    snapshot_real_window, stage_tray_wake_chat, stage_tray_wake_keeps_icon_with_visible_window,
+    stage_tray_wake_rank, stage_window_is_mounted_in_slot, sync_stage_below_real_windows,
+    window_belongs_to_process, window_restore_rect,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -699,6 +700,10 @@ pub struct StageWallView {
     /// Window just handed to this cockpit: surface it immediately instead of leaving it
     /// below the frozen rail/page viewport where the user might think nothing arrived.
     pending_reveal_hwnd: Option<isize>,
+    /// A move is asynchronous (`WPF_ASYNCWINDOWPLACEMENT`); an initial post-move snapshot
+    /// can briefly omit the window. Keep the reveal request across that gap for a bounded
+    /// interval instead of immediately demoting it back into an existing full rail.
+    pending_reveal_until: Option<Instant>,
     /// Windows explicitly sent to another cockpit; hidden here until the OS snapshot shows
     /// them centred on the target monitor (prevents the source wall grabbing them back).
     handoff_out: HashSet<isize>,
@@ -750,13 +755,22 @@ pub struct StageWallView {
     last_hover_sig: Option<(u8, usize)>,
     last_hover_paint_at: Instant,
     hover_repaint_due: Option<Instant>,
+    /// A live window could not be placed this frame (restore animation/DWM cloak). Retry
+    /// with bounded backoff without misclassifying it as a permanent UIPI fallback.
+    mount_retry_at: Option<Instant>,
+    mount_retry_attempts: u32,
+    /// While real windows are mounted, wake periodically to verify their live state even
+    /// if no window scan was published (e.g. another app cleared WS_EX_TOPMOST or a native
+    /// minimize animation completed without a fresh signature). 4Hz only while mounted.
+    mount_health_at: Option<Instant>,
     scroll_offset: usize,
     pub dirty: bool,
 }
 
-/// Builds the ordered top-bar background wake list in v1.7.2's chat-app order.
-/// Entries with a visible real window are dropped; only chat apps are eligible,
-/// every other tray-resident application is ignored.
+/// Builds the ordered top-bar wake list in v1.7.2's chat-app order.
+/// Single-window clients (Discord, WeChat, ...) drop their icon once a visible window exists.
+/// Multi-window clients (QQ) keep it while running, because every click is an entry point for
+/// another conversation window. Ordinary tray utilities are never eligible.
 fn merge_background_chat_apps(
     visible_windows: &[WindowInfo],
     hidden_apps: Vec<BackgroundChatApp>,
@@ -773,7 +787,9 @@ fn merge_background_chat_apps(
         let Some((group, app_name)) = stage_tray_wake_chat(&app.exe_path) else {
             continue;
         };
-        if visible_groups.contains(group) || !seen.insert(group) {
+        let hidden_by_visible_window = visible_groups.contains(group)
+            && !stage_tray_wake_keeps_icon_with_visible_window(group);
+        if hidden_by_visible_window || !seen.insert(group) {
             continue;
         }
         out.push(BackgroundChatApp {
@@ -791,13 +807,34 @@ fn merge_background_chat_apps(
         let Some((group, app_name)) = stage_tray_wake_chat(&item.exe_path) else {
             continue;
         };
-        if visible_groups.contains(group) || !seen.insert(group) {
+        let hidden_by_visible_window = visible_groups.contains(group)
+            && !stage_tray_wake_keeps_icon_with_visible_window(group);
+        if hidden_by_visible_window || !seen.insert(group) {
             continue;
         }
         out.push(BackgroundChatApp {
             group,
             app_name,
             exe_path: item.exe_path.clone(),
+        });
+    }
+    // QQ can have only visible chat windows (its hidden main window is not always listed
+    // and the tray entry may be absent). It is still running and still needs an icon to open
+    // the next window, so visible data itself is a valid source for persistent groups.
+    for win in visible_windows {
+        let Some((group, app_name)) = stage_tray_wake_chat(&win.exe_path) else {
+            continue;
+        };
+        if !stage_tray_wake_keeps_icon_with_visible_window(group)
+            || win.exe_path.is_empty()
+            || !seen.insert(group)
+        {
+            continue;
+        }
+        out.push(BackgroundChatApp {
+            group,
+            app_name,
+            exe_path: win.exe_path.clone(),
         });
     }
     out.sort_by_key(|app| stage_tray_wake_rank(app.group));
@@ -871,6 +908,7 @@ impl StageWallView {
             stage_owner: monitor.map_or(0, stage_owner_for_monitor),
             transfer_target: None,
             pending_reveal_hwnd: None,
+            pending_reveal_until: None,
             handoff_out: HashSet::new(),
             layout_mode: CockpitLayoutMode::Spatial,
             theme_mode: StageThemeMode::Dusk,
@@ -911,6 +949,9 @@ impl StageWallView {
             last_hover_sig: None,
             last_hover_paint_at: Instant::now() - Duration::from_secs(1),
             hover_repaint_due: None,
+            mount_retry_at: None,
+            mount_retry_attempts: 0,
+            mount_health_at: None,
             scroll_offset: 0,
             dirty: false,
         })
@@ -959,10 +1000,14 @@ impl StageWallView {
         self.session_order.clear();
         self.handoff_out.clear();
         self.pending_reveal_hwnd = None;
+        self.pending_reveal_until = None;
         self.pending_activate_hwnd = None;
         self.hover_pos = None;
         self.last_hover_sig = None;
         self.hover_repaint_due = None;
+        self.mount_retry_at = None;
+        self.mount_retry_attempts = 0;
+        self.mount_health_at = None;
         self.win.set_no_raise_on_click(false);
         self.dirty = true;
     }
@@ -1001,6 +1046,7 @@ impl StageWallView {
 
     pub fn reveal_incoming_window(&mut self, hwnd: isize) {
         self.pending_reveal_hwnd = Some(hwnd);
+        self.pending_reveal_until = Some(Instant::now() + Duration::from_secs(3));
         self.dirty = true;
     }
 
@@ -1043,6 +1089,13 @@ impl StageWallView {
         if self.pending_activate_hwnd == Some(hwnd) {
             self.pending_activate_hwnd = None;
         }
+        if self.pending_reveal_hwnd == Some(hwnd) {
+            self.pending_reveal_hwnd = None;
+            self.pending_reveal_until = None;
+        }
+        self.mount_retry_at = None;
+        self.mount_retry_attempts = 0;
+        self.mount_health_at = None;
         self.handoff_out.insert(hwnd);
         self.focus_template = None;
         self.focus_rail_offset = 0;
@@ -1059,16 +1112,45 @@ impl StageWallView {
         }
         let monitor = self.monitor_rect();
         self.handoff_out.retain(|hwnd| {
+            // A post-move snapshot can briefly omit a DWM-cloaked/minimized window because
+            // SetWindowPlacement is asynchronous. That is not proof it belongs to the source:
+            // keep suppressing it until a snapshot actually places it on the destination
+            // monitor. Otherwise a lagging scan still showing the old rect lets the source
+            // cockpit re-adopt the window and snap it back mid-transfer.
             let Some(win) = snap.windows.iter().find(|w| w.hwnd == *hwnd) else {
-                return false;
+                return true;
             };
-            win.rect
-                .is_some_and(|rect| rect_center_on_monitor(rect, monitor))
+            win.rect.is_none_or(|rect| rect_center_on_monitor(rect, monitor))
         });
     }
 
     pub fn tick(&mut self) {
         if self.open {
+            let now = Instant::now();
+            if self
+                .mount_retry_at
+                .is_some_and(|due| now >= due)
+            {
+                self.mount_retry_at = None;
+                self.dirty = true;
+            }
+            if self.mount_health_at.is_some_and(|due| now >= due) {
+                if self.mounted_order.is_empty() {
+                    self.mount_health_at = None;
+                } else {
+                    // Do not trust cached mounted_rects alone: another app can clear
+                    // WS_EX_TOPMOST, or the user can minimize the real hero, without a
+                    // new window-list signature to trigger a repaint.
+                    if self.mounted_order.iter().any(|hwnd| {
+                        self.mounted_rects
+                            .get(hwnd)
+                            .is_none_or(|slot| !stage_window_is_mounted_in_slot(*hwnd, *slot))
+                    }) {
+                        self.dirty = true;
+                    }
+                    self.mount_health_at = Some(now + Duration::from_millis(250));
+                }
+            }
             if let Some(due) = self.hover_repaint_due {
                 if Instant::now() >= due {
                     self.hover_repaint_due = None;
@@ -1085,6 +1167,14 @@ impl StageWallView {
         let mut rem: Option<u32> = self.hover_repaint_due.map(|due| {
             due.saturating_duration_since(Instant::now()).as_millis() as u32
         });
+        if let Some(due) = self.mount_retry_at {
+            let retry_rem = due.saturating_duration_since(Instant::now()).as_millis() as u32;
+            rem = Some(rem.map_or(retry_rem, |current| current.min(retry_rem)));
+        }
+        if let Some(due) = self.mount_health_at {
+            let health_rem = due.saturating_duration_since(Instant::now()).as_millis() as u32;
+            rem = Some(rem.map_or(health_rem, |current| current.min(health_rem)));
+        }
         // Legacy tray callbacks (e.g. QQ) need a continuous WM_MOUSEMOVE stream while
         // the top-bar background icon is hovered, just like the MenuBar's pinned tray icon.
         if let Some(item) = &self.hover_tray_item {
@@ -1096,7 +1186,7 @@ impl StageWallView {
                 }
             }
         }
-        rem.map(|value| value.clamp(12, 80))
+        rem.map(|value| value.clamp(12, 1000))
     }
 
     pub fn wants_icon(&self, path: &str) -> bool {
@@ -1274,6 +1364,9 @@ impl StageWallView {
         self.mounted_order.clear();
         self.manual_real_hwnds.clear();
         self.pending_activate_hwnd = None;
+        self.mount_retry_at = None;
+        self.mount_retry_attempts = 0;
+        self.mount_health_at = None;
         self.win.set_no_raise_on_click(false);
         for (_, snap) in self.original_snapshots.drain() {
             restore_real_window_snapshot(snap);
@@ -1297,6 +1390,7 @@ impl StageWallView {
         self.session_order.clear();
         self.handoff_out.clear();
         self.pending_reveal_hwnd = None;
+        self.pending_reveal_until = None;
         self.transfer_target = None;
         self.strip_suppressed_hwnds.clear();
         self.background_chat_apps.clear();
@@ -1311,6 +1405,9 @@ impl StageWallView {
         self.hover_pos = None;
         self.last_hover_sig = None;
         self.hover_repaint_due = None;
+        self.mount_retry_at = None;
+        self.mount_retry_attempts = 0;
+        self.mount_health_at = None;
         self.win.set_no_raise_on_click(false);
         self.win.hide_and_release();
         self.dirty = false;
@@ -1323,6 +1420,9 @@ impl StageWallView {
         if self.open {
             clear_stage_confined_slots(self.stage_owner);
             self.mounted_rects.clear();
+            self.mount_retry_at = None;
+            self.mount_retry_attempts = 0;
+            self.mount_health_at = None;
             self.needs_z_sync = true;
             self.dirty = true;
         }
@@ -1532,15 +1632,58 @@ impl StageWallView {
         true
     }
 
+    /// Applies a pending cross-monitor hand-off once the window is actually owned by this
+    /// cockpit. A single post-move snapshot may omit the window while Windows applies the
+    /// asynchronous placement, so absence must not cancel the intent immediately. Keep the
+    /// request for a short bounded interval; when it arrives, make it the visible hero/page.
+    fn apply_pending_reveal(
+        &mut self,
+        all_windows: &[WindowInfo],
+        ordered: &[&WindowInfo],
+        page_size: usize,
+    ) {
+        let Some(reveal) = self.pending_reveal_hwnd else {
+            return;
+        };
+        if all_windows.iter().any(|win| win.hwnd == reveal) {
+            self.selected_hwnd = reveal;
+            match self.layout_mode {
+                CockpitLayoutMode::Focus => {
+                    // Make the transferred window the main interactive window on the
+                    // destination cockpit so a full frozen rail can never hide it.
+                    self.focused_hero_hwnd = reveal;
+                    self.focus_template = None;
+                    self.focus_rail_offset = 0;
+                }
+                _ => {
+                    if let Some(idx) = ordered.iter().position(|win| win.hwnd == reveal) {
+                        self.scroll_offset = (idx / page_size.max(1)) * page_size.max(1);
+                    }
+                }
+            }
+            self.pending_reveal_hwnd = None;
+            self.pending_reveal_until = None;
+        } else if self
+            .pending_reveal_until
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.pending_reveal_hwnd = None;
+            self.pending_reveal_until = None;
+        }
+    }
+
     /// Synchronizes live mounted real windows cleanly with ZERO multi-window flicker:
     /// - Restores any window no longer in `desired` back to its exact desktop `WINDOWPLACEMENT`
-    /// - Mounts/repositions ONLY windows whose target rect changed (never spams `SetWindowPos`!)
-    /// - Chains ALL mounted windows strictly ABOVE `stage_hwnd` ONLY when mount state or Z-order changed
+    /// - Re-checks that a cached mount is still actually visible, non-minimized and in its slot;
+    ///   the OS/user can minimize, hide, demote or move a real window at any time
+    /// - Mounts/repositions only when needed (never spams `SetWindowPos`)
+    /// - Retries transient restore/cloak states with bounded backoff instead of leaking a blank hero
     /// - Returns `true` if any UIPI-protected window fell back to DWM preview (triggers clean repaint)
     fn reconcile_real_windows(&mut self, desired: &[(isize, ScreenRect)]) -> bool {
         let desired_ids: HashSet<isize> = desired.iter().map(|(h, _)| *h).collect();
         let mut any_changed = false;
         let mut any_uipi_fallback = false;
+        let mut deferred_any = false;
 
         let to_release: Vec<isize> = self
             .original_snapshots
@@ -1561,6 +1704,7 @@ impl StageWallView {
             }
             if !self.original_snapshots.contains_key(&hwnd) {
                 let Some(snap) = snapshot_real_window(hwnd) else {
+                    deferred_any = true;
                     continue;
                 };
                 if snap.was_hidden {
@@ -1569,25 +1713,49 @@ impl StageWallView {
                 self.original_snapshots.insert(hwnd, snap);
                 any_changed = true;
             }
-            if !is_live_app_window(hwnd, self.original_snapshots[&hwnd].pid) {
+            let pid = self.original_snapshots[&hwnd].pid;
+            if !window_belongs_to_process(hwnd, pid) {
                 self.restore_single_real_window(hwnd);
                 any_changed = true;
                 continue;
             }
-            let rect_changed = self.mounted_rects.get(&hwnd) != Some(&target);
+            if !is_live_app_window(hwnd, pid) {
+                // Minimized windows remain visible; this branch is a hidden client or a
+                // DWM-cloaked transition. Keep the original snapshot, withdraw the mount
+                // claim without pretending ownership ended, and retry shortly.
+                if self.mounted_rects.remove(&hwnd).is_some() {
+                    any_changed = true;
+                }
+                deferred_any = true;
+                continue;
+            }
+            // The cached target is not proof of attachment. After a native minimize (or an
+            // external move/topmost change) the cached rect still matches while the real hero
+            // is absent/off-screen — leaving that blank focus area forever. Verify live state.
+            let rect_changed = self.mounted_rects.get(&hwnd) != Some(&target)
+                || !stage_window_is_mounted_in_slot(hwnd, target);
             let want_activate = activate_target == Some(hwnd);
             if rect_changed {
                 // Temporarily release any previous slot confinement before moving to the new slot
                 remove_stage_confined_slot(self.stage_owner, hwnd);
-                if mount_real_window_in_stage(hwnd, target, want_activate) {
-                    self.mounted_rects.insert(hwnd, target);
-                    next_order.push(hwnd);
-                    any_changed = true;
-                } else {
-                    // Elevated/UIPI window: cleanly restore & fall back to live DWM thumbnail!
-                    self.restore_single_real_window(hwnd);
-                    self.uipi_fallback_hwnds.insert(hwnd);
-                    any_uipi_fallback = true;
+                match mount_real_window_in_stage(hwnd, target, want_activate) {
+                    StageMountOutcome::Mounted => {
+                        self.mounted_rects.insert(hwnd, target);
+                        next_order.push(hwnd);
+                        any_changed = true;
+                    }
+                    StageMountOutcome::Deferred => {
+                        self.mounted_rects.remove(&hwnd);
+                        any_changed = true;
+                        deferred_any = true;
+                    }
+                    StageMountOutcome::Refused => {
+                        // Elevated/UIPI window: cleanly restore & fall back to live DWM thumbnail!
+                        self.restore_single_real_window(hwnd);
+                        self.uipi_fallback_hwnds.insert(hwnd);
+                        any_changed = true;
+                        any_uipi_fallback = true;
+                    }
                 }
             } else {
                 if want_activate {
@@ -1609,6 +1777,18 @@ impl StageWallView {
         }
         if any_changed || order_changed {
             set_stage_confined_slots(self.stage_owner, &self.mounted_rects);
+        }
+        if deferred_any {
+            if self.mount_retry_at.is_none() {
+                let delay_ms = [40_u64, 80, 160, 320, 640][self
+                    .mount_retry_attempts
+                    .min(4) as usize];
+                self.mount_retry_at = Some(Instant::now() + Duration::from_millis(delay_ms));
+                self.mount_retry_attempts = self.mount_retry_attempts.saturating_add(1);
+            }
+        } else if !desired.is_empty() {
+            self.mount_retry_at = None;
+            self.mount_retry_attempts = 0;
         }
         self.sync_click_raise_guard();
         any_uipi_fallback
@@ -2259,28 +2439,7 @@ impl StageWallView {
         if self.scroll_offset > total_wins.saturating_sub(ps) {
             self.scroll_offset = total_wins.saturating_sub(ps);
         }
-        if let Some(reveal) = self.pending_reveal_hwnd {
-            if all_windows.iter().any(|win| win.hwnd == reveal) {
-                self.selected_hwnd = reveal;
-                match self.layout_mode {
-                    CockpitLayoutMode::Focus => {
-                        // Make the transferred window the main interactive window on the
-                        // destination cockpit so a full frozen rail can never hide it.
-                        self.focused_hero_hwnd = reveal;
-                        self.focus_template = None;
-                        self.focus_rail_offset = 0;
-                    }
-                    _ => {
-                        if let Some(idx) = ordered.iter().position(|win| win.hwnd == reveal) {
-                            self.scroll_offset = (idx / ps.max(1)) * ps.max(1);
-                        }
-                    }
-                }
-                self.pending_reveal_hwnd = None;
-            } else if !snap.windows.iter().any(|win| win.hwnd == reveal) {
-                self.pending_reveal_hwnd = None;
-            }
-        }
+        self.apply_pending_reveal(&all_windows, &ordered, ps);
         if self.layout_mode == CockpitLayoutMode::Focus
             && (self.focused_hero_hwnd == 0
                 || !ordered.iter().any(|win| win.hwnd == self.focused_hero_hwnd))
@@ -3446,6 +3605,11 @@ impl StageWallView {
         self.card_headers = card_headers;
         self.last_hover_paint_at = Instant::now();
         self.hover_repaint_due = None;
+        self.mount_health_at = if self.mounted_order.is_empty() {
+            None
+        } else {
+            Some(Instant::now() + Duration::from_millis(250))
+        };
         self.dirty = needs_fallback_repaint;
     }
 }
@@ -3517,7 +3681,8 @@ mod tests {
         assert_eq!(apps[2].app_name, "Discord");
         assert!(apps.iter().all(|app| app.exe_path != r"C:\Apps\Steam.exe"));
 
-        // A visible QQ window removes the top-bar QQ icon; WeChat and Discord stay background.
+        // A visible QQ window must NOT remove the top-bar QQ icon: QQ opens another
+        // conversation window per click. WeChat and Discord still follow their old rule.
         let visible_qq = vec![WindowInfo {
             hwnd: 0x2001,
             exe_path: r"C:\Apps\QQ.exe".into(),
@@ -3525,9 +3690,10 @@ mod tests {
             ..Default::default()
         }];
         let apps = merge_background_chat_apps(&visible_qq, hidden.clone(), &tray);
-        assert_eq!(apps.len(), 2);
+        assert_eq!(apps.len(), 3);
         assert_eq!(apps[0].group, "wechat");
-        assert_eq!(apps[1].group, "discord");
+        assert_eq!(apps[1].group, "qq");
+        assert_eq!(apps[2].group, "discord");
 
         // Visible WeChat window removes the WeChat icon even if a hidden/stale entry still exists.
         let visible_wechat = vec![WindowInfo {
@@ -3552,8 +3718,30 @@ mod tests {
         assert_eq!(apps[1].group, "qq");
         assert!(apps.iter().all(|app| app.group != "discord"));
 
-        // Nothing running in the background -> no top-bar icons at all.
+        // QQ visible with neither a hidden HWND nor a tray item still keeps its wake icon.
         let apps = merge_background_chat_apps(&visible_qq, Vec::new(), &[]);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].group, "qq");
+        // Multiple visible QQ windows still collapse to one identity in the top bar.
+        let mut visible_qq_many = visible_qq.clone();
+        visible_qq_many.push(WindowInfo {
+            hwnd: 0x2004,
+            exe_path: r"C:\Apps\QQ.exe".into(),
+            title: "QQ".into(),
+            ..Default::default()
+        });
+        let apps = merge_background_chat_apps(&visible_qq_many, Vec::new(), &[]);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].group, "qq");
+
+        // Nothing running in the background, and QQ not running -> no top-bar icons.
+        let other_visible = vec![WindowInfo {
+            hwnd: 0x2005,
+            exe_path: r"C:\Apps\Steam.exe".into(),
+            title: "Steam".into(),
+            ..Default::default()
+        }];
+        let apps = merge_background_chat_apps(&other_visible, Vec::new(), &[]);
         assert!(apps.is_empty());
     }
 
@@ -4142,6 +4330,13 @@ mod tests {
         assert!(view.handoff_out.contains(&hwnd));
         assert!(view.combined_windows(&snap).is_empty());
 
+        // A DWM-cloaked/moving window can vanish from one scan while SetWindowPlacement
+        // is still in flight. That transient omission must keep the hand-off suppression.
+        view.refresh_handoffs(&AppSnapshot::default());
+        assert!(view.handoff_out.contains(&hwnd));
+        view.refresh_handoffs(&snap);
+        assert!(view.handoff_out.contains(&hwnd));
+
         // Once the snapshot centers it on the peer monitor, the source releases its handoff;
         // geometry-based ownership now leaves the window only on the peer wall.
         snap.windows[0].rect = Some(ScreenRect {
@@ -4153,5 +4348,110 @@ mod tests {
         view.refresh_handoffs(&snap);
         assert!(!view.handoff_out.contains(&hwnd));
         assert!(view.combined_windows(&snap).is_empty());
+    }
+
+    #[test]
+    fn pending_transfer_reveal_survives_an_incomplete_post_move_snapshot() {
+        let mut view = StageWallView::new(1920, 1080).expect("stage wall test view");
+        view.open = true;
+        view.layout_mode = CockpitLayoutMode::Focus;
+        view.focused_hero_hwnd = 111;
+        let arriving = 4242;
+        view.reveal_incoming_window(arriving);
+
+        // The asynchronous SetWindowPlacement has not yet uncovered the moved window in
+        // a scan. Do not throw away the reveal request, which would demote the arriving
+        // window to a rail card behind the existing hero.
+        let none: Vec<WindowInfo> = Vec::new();
+        let no_refs: Vec<&WindowInfo> = Vec::new();
+        view.apply_pending_reveal(&none, &no_refs, 4);
+        view.apply_pending_reveal(&none, &no_refs, 4);
+        assert_eq!(view.pending_reveal_hwnd, Some(arriving));
+        assert_eq!(view.focused_hero_hwnd, 111);
+
+        let arrived = vec![WindowInfo {
+            hwnd: arriving,
+            title: "arrived".into(),
+            ..Default::default()
+        }];
+        let ordered: Vec<&WindowInfo> = arrived.iter().collect();
+        view.apply_pending_reveal(&arrived, &ordered, 4);
+        assert_eq!(view.pending_reveal_hwnd, None);
+        assert_eq!(view.focused_hero_hwnd, arriving);
+        assert_eq!(view.selected_hwnd, arriving);
+
+        // A request whose window never arrives is dropped after its bounded grace interval.
+        view.reveal_incoming_window(5555);
+        view.pending_reveal_until = Some(Instant::now() - Duration::from_millis(1));
+        view.apply_pending_reveal(&arrived, &ordered, 4);
+        assert_eq!(view.pending_reveal_hwnd, None);
+        assert_eq!(view.focused_hero_hwnd, arriving);
+    }
+
+    #[test]
+    fn focus_hero_is_remounted_after_native_minimize() {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, IsIconic, ShowWindow, SW_MINIMIZE,
+            SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+        };
+
+        let mut view = StageWallView::new(1280, 720).expect("stage wall test view");
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                PCWSTR(class.as_ptr()),
+                PCWSTR::null(),
+                WS_OVERLAPPEDWINDOW,
+                100,
+                100,
+                480,
+                320,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create stage hero fixture")
+        };
+        let id = hwnd.0 as isize;
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        let original = snapshot_real_window(id).expect("snapshot fixture");
+        let target = ScreenRect {
+            left: 140,
+            top: 160,
+            right: 640,
+            bottom: 500,
+        };
+        // Arrange a previously successful mount with the original desktop snapshot retained.
+        assert_eq!(
+            mount_real_window_in_stage(id, target, false),
+            StageMountOutcome::Mounted
+        );
+        view.open = true;
+        view.original_snapshots.insert(id, original);
+        view.mounted_rects.insert(id, target);
+        view.mounted_order.push(id);
+
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            assert!(IsIconic(hwnd).as_bool());
+        }
+        // Minimized windows keep IsWindowVisible, so a cached target rect must never be
+        // trusted without a live minimized/cloak/geometry check.
+        let fallback = view.reconcile_real_windows(&[(id, target)]);
+        assert!(!fallback, "a minimized hero is not an elevation/UIPI fallback");
+        assert!(view.mounted_rects.contains_key(&id));
+        assert!(view.mounted_order.contains(&id));
+        assert!(!unsafe { IsIconic(hwnd).as_bool() });
+        assert!(stage_window_is_mounted_in_slot(id, target));
+
+        view.restore_all_real_windows();
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }
