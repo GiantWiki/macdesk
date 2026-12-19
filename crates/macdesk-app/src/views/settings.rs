@@ -1789,7 +1789,13 @@ impl SettingsView {
                     ]);
 
                     // Administrator privilege status + 1-click UAC restart for controlling elevated windows (e.g. AIDA64)
-                    let elev_card = RectF::new(content.x, fb.row_y, content.w, 48.0);
+                    let is_admin = macdesk_win32::windows::is_current_process_elevated();
+                    let elev_card = RectF::new(
+                        content.x,
+                        fb.row_y,
+                        content.w,
+                        if is_admin { 70.0 } else { 48.0 },
+                    );
                     draw_settings_card(c, elev_card, 12.0, theme, 1.0);
                     let is_admin = macdesk_win32::windows::is_current_process_elevated();
                     c.draw_text(
@@ -1812,6 +1818,19 @@ impl SettingsView {
                         theme.text_muted,
                         TextAlign::Left,
                     );
+                    if is_admin {
+                        // Windows UIPI: a standard-privilege tool's low-level keyboard hook never
+                        // sees keys while an elevated window owns the focus, so Snipaste-style
+                        // screenshot hotkeys look "dead". Say so instead of letting people file bugs.
+                        c.draw_text(
+                            "提示：管理员模式下，Snipaste 等标准权限工具的全局快捷键会被 Windows 拦截，需同样以管理员启动",
+                            RectF::new(elev_card.x + 14.0, elev_card.y + 44.0, elev_card.w - 28.0, 16.0),
+                            10.2,
+                            TextWeight::Normal,
+                            theme.text_muted,
+                            TextAlign::Left,
+                        );
+                    }
                     if !is_admin {
                         let btn = RectF::new(elev_card.right() - 146.0, elev_card.cy() - 13.0, 132.0, 26.0);
                         draw_pill_button(
@@ -1828,7 +1847,7 @@ impl SettingsView {
                     // `fb.row_y` already had `quick_scroll` subtracted, so add it back here:
                     // the maximum offset must be derived from the unscrolled content, otherwise
                     // it shrinks every frame and the page rebounds toward the top.
-                    let content_bottom = fb.row_y + quick_scroll + 56.0;
+                    let content_bottom = fb.row_y + quick_scroll + if is_admin { 78.0 } else { 56.0 };
                     quick_max_scroll = Self::quick_scroll_limit(content_bottom, workspace.bottom());
                     if quick_max_scroll > 0.5 {
                         let track = RectF::new(workspace.right() - 8.0, workspace.y + 8.0, 4.0, workspace.h - 16.0);
