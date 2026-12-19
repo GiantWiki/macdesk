@@ -121,6 +121,11 @@ pub struct OverlayHost {
     relay_show_key: bool,
     ime_preedit: String,
     select_all: bool,
+    /// Byte caret inside the focused field (`None` = end of text). Lets ←/→/Home/End, Backspace,
+    /// Delete and a mouse click edit in the middle instead of only appending (issue #26, bug 2).
+    caret: Option<usize>,
+    /// A click waiting to be converted into a caret once the focused field's rect is known.
+    pending_caret_click: Option<(f32, f32)>,
     selection: Selection,
     status_toast: Option<(String, Instant)>,
     hits: Vec<Hit>,
@@ -176,6 +181,8 @@ impl OverlayHost {
             relay_show_key: false,
             ime_preedit: String::new(),
             select_all: false,
+            caret: None,
+            pending_caret_click: None,
             selection: Selection::default(),
             status_toast: None,
             hits: Vec::new(),
@@ -347,6 +354,8 @@ impl OverlayHost {
         self.win.finish_ime_composition();
         self.ime_preedit.clear();
         self.select_all = false;
+        // Every field switch starts a fresh caret at the end of the new text.
+        self.caret = None;
     }
 
     fn clear_active_input_field(&mut self) {
@@ -372,6 +381,7 @@ impl OverlayHost {
                 _ => self.relay_key.clear(),
             }
         }
+        self.caret = Some(0);
     }
 
     fn active_input_text(&self) -> Option<String> {
@@ -400,40 +410,96 @@ impl OverlayHost {
         }
     }
 
-    fn push_text_into_active_input(&mut self, text: &str) {
-        let (field, limit, multiline) = match &self.active {
+    /// The field that currently owns keyboard input: (buffer, char limit, allows newlines).
+    fn active_field_mut(&mut self) -> Option<(&mut String, usize, bool)> {
+        match &self.active {
             ActiveOverlay::Launchpad if self.cat_input_mode != CatInputMode::None => {
-                (&mut self.cat_input_buf, 12usize, false)
+                Some((&mut self.cat_input_buf, 12usize, false))
             }
-            ActiveOverlay::Launchpad => (&mut self.search_query, 32, false),
+            ActiveOverlay::Launchpad => Some((&mut self.search_query, 32, false)),
             ActiveOverlay::WidgetEditor { kind, .. } => match kind.as_str() {
-                "todo" if self.ed_focus_body => (&mut self.todo.input, 64, false),
-                "countdown" if self.ed_focus_body => (&mut self.ed_body, 16, false),
-                "note" if self.ed_focus_body => (&mut self.ed_body, 320, true),
-                _ => (&mut self.ed_title, 36, false),
+                "todo" if self.ed_focus_body => Some((&mut self.todo.input, 64, false)),
+                "countdown" if self.ed_focus_body => Some((&mut self.ed_body, 16, false)),
+                "note" if self.ed_focus_body => Some((&mut self.ed_body, 320, true)),
+                _ => Some((&mut self.ed_title, 36, false)),
             },
-            ActiveOverlay::RelayEditor { .. } => match self.relay_focus {
+            ActiveOverlay::RelayEditor { .. } => Some(match self.relay_focus {
                 0 => (&mut self.relay_name, 32, false),
                 1 => (&mut self.relay_url, 160, false),
                 _ => (&mut self.relay_key, 256, false),
-            },
-            _ => return,
-        };
-        // An empty commit or unusable clipboard must leave the selection intact.
-        let used = if self.select_all { 0 } else { field.chars().count() };
-        let mut accepted = text
-            .chars()
-            .filter(|c| !c.is_control() || (multiline && *c == '\n'))
-            .take(limit.saturating_sub(used))
-            .peekable();
-        if accepted.peek().is_none() {
+            }),
+            _ => None,
+        }
+    }
+
+    /// Byte caret of the focused field (`None` means "at the end").
+    fn active_caret(&self) -> usize {
+        match self.active_input_text() {
+            Some(text) => {
+                // Fields that don't draw a caret yet keep the append-only behaviour.
+                if !matches!(self.active, ActiveOverlay::Launchpad) {
+                    return text.len();
+                }
+                self.caret
+                    .map(|c| crate::text_caret::clamp_caret(&text, c))
+                    .unwrap_or(text.len())
+            }
+            None => 0,
+        }
+    }
+
+    /// Moves the caret for ←/→/Home/End/↑/↓ inside the focused field.
+    fn move_caret(&mut self, vk: u16) {
+        // Only the Launchpad fields draw a caret at the click position so far; everywhere else the
+        // caret would move invisibly, so those fields keep their old behaviour until they get the
+        // same treatment.
+        if !matches!(self.active, ActiveOverlay::Launchpad) {
             return;
         }
-        if self.select_all {
+        let Some(text) = self.active_input_text() else {
+            return;
+        };
+        let caret = self.active_caret();
+        let next = match vk {
+            0x25 => crate::text_caret::prev_boundary(&text, caret),
+            0x27 => crate::text_caret::next_boundary(&text, caret),
+            0x24 => 0,
+            0x23 => text.len(),
+            0x26 => crate::text_caret::line_up(&text, caret),
+            0x28 => crate::text_caret::line_down(&text, caret),
+            _ => caret,
+        };
+        if next != caret || self.caret.is_none() {
+            self.caret = Some(next);
+            self.select_all = false;
+            self.dirty = true;
+        }
+    }
+
+    fn push_text_into_active_input(&mut self, text: &str) {
+        let select_all = self.select_all;
+        let caret = if select_all { 0 } else { self.active_caret() };
+        let Some((field, limit, multiline)) = self.active_field_mut() else {
+            return;
+        };
+        // An empty commit or unusable clipboard must leave the selection intact.
+        let total = if select_all { 0 } else { field.chars().count() };
+        let accepted: String = text
+            .chars()
+            .filter(|c| !c.is_control() || (multiline && *c == '\n'))
+            .take(limit.saturating_sub(total))
+            .collect();
+        if accepted.is_empty() {
+            return;
+        }
+        if select_all {
             field.clear();
+        }
+        let new_caret = crate::text_caret::insert_at(field, caret, &accepted);
+        self.caret = Some(new_caret);
+        if select_all {
             self.select_all = false;
         }
-        field.extend(accepted);
         if matches!(self.active, ActiveOverlay::Launchpad) && self.cat_input_mode == CatInputMode::None {
             self.app_ctx_menu = None;
             self.selection.reset();
@@ -628,40 +694,40 @@ impl OverlayHost {
                     if self.select_all {
                         self.clear_active_input_field();
                         self.select_all = false;
+                        self.caret = Some(0);
                         self.dirty = true;
-                    } else if matches!(self.active, ActiveOverlay::Launchpad) {
-                        if self.cat_input_mode != CatInputMode::None {
-                            self.cat_input_buf.pop();
+                    } else {
+                        let caret = self.active_caret();
+                        let new_caret = self
+                            .active_field_mut()
+                            .map(|(field, _, _)| crate::text_caret::backspace(field, caret));
+                        if let Some(new_caret) = new_caret {
+                            self.caret = Some(new_caret);
+                            if matches!(self.active, ActiveOverlay::Launchpad)
+                                && self.cat_input_mode == CatInputMode::None
+                            {
+                                self.selection.reset();
+                            }
                             self.dirty = true;
-                        } else {
-                            self.search_query.pop();
-                            self.selection.reset();
-                            self.dirty = true;
                         }
-                    } else if let ActiveOverlay::WidgetEditor { kind, .. } = &self.active {
-                        if self.ed_focus_body && kind == "todo" {
-                            self.todo.input.pop();
-                        } else if self.ed_focus_body && kind != "weather" {
-                            self.ed_body.pop();
-                        } else {
-                            self.ed_title.pop();
-                        }
-                        self.dirty = true;
-                    } else if matches!(self.active, ActiveOverlay::RelayEditor { .. }) {
-                        match self.relay_focus {
-                            0 => { self.relay_name.pop(); }
-                            1 => { self.relay_url.pop(); }
-                            _ => { self.relay_key.pop(); }
-                        }
-                        self.dirty = true;
                     }
                 }
                 WindowEvent::KeyDown { vk: 0x2E } => {
-                    // Delete key clears selection when Ctrl+A is active
+                    // Delete key clears the selection, or removes the char after the caret.
                     if self.select_all {
                         self.clear_active_input_field();
                         self.select_all = false;
+                        self.caret = Some(0);
                         self.dirty = true;
+                    } else {
+                        let caret = self.active_caret();
+                        let new_caret = self
+                            .active_field_mut()
+                            .map(|(field, _, _)| crate::text_caret::delete_forward(field, caret));
+                        if let Some(new_caret) = new_caret {
+                            self.caret = Some(new_caret);
+                            self.dirty = true;
+                        }
                     }
                 }
                 WindowEvent::KeyDown { vk: 0x41 } => {
@@ -769,8 +835,20 @@ impl OverlayHost {
                     }
                 }
                 WindowEvent::KeyDown { vk: vk @ 0x21..=0x28 } => {
-                    if matches!(self.active, ActiveOverlay::Launchpad) {
-                        self.navigate_launchpad(vk, cfg, snap);
+                    let launchpad = matches!(self.active, ActiveOverlay::Launchpad);
+                    let editing = matches!(
+                        self.active,
+                        ActiveOverlay::WidgetEditor { .. } | ActiveOverlay::RelayEditor { .. }
+                    );
+                    if launchpad {
+                        // ←/→/Home/End edit the search text; ↑/↓ still walk the app grid.
+                        if matches!(vk, 0x25 | 0x27 | 0x24 | 0x23) {
+                            self.move_caret(vk);
+                        } else {
+                            self.navigate_launchpad(vk, cfg, snap);
+                        }
+                    } else if editing {
+                        self.move_caret(vk);
                     } else if let ActiveOverlay::Switcher { selected_idx } = &mut self.active
                         && !snap.windows.is_empty()
                         && matches!(vk, 0x25 | 0x27)
@@ -1077,6 +1155,14 @@ impl OverlayHost {
                         }
                     } else if matches!(self.active, ActiveOverlay::Switcher { .. }) {
                         self.close();
+                    } else if matches!(
+                        self.active,
+                        ActiveOverlay::Launchpad
+                            | ActiveOverlay::WidgetEditor { .. }
+                            | ActiveOverlay::RelayEditor { .. }
+                    ) {
+                        // A plain click inside an editable overlay places the text caret.
+                        self.pending_caret_click = Some((x, y));
                     }
                 }
                 WindowEvent::PointerDown {
@@ -1302,6 +1388,30 @@ impl OverlayHost {
         let mut hits = Vec::new();
         let mut right_hits = Vec::new();
         let mut cat_right_hits = Vec::new();
+        // Caret state for the focused field: a click is turned into a caret index inside the
+        // render pass (that is the only place with the text layout engine).
+        let pending_click = self.pending_caret_click.take();
+        let caret_cell: std::cell::Cell<Option<usize>> = std::cell::Cell::new(self.caret);
+        let caret_resolved = std::cell::Cell::new(false);
+        let resolve_caret = |c: &GlassCanvas<'_>,
+                             text: &str,
+                             rect: RectF,
+                             size: f32,
+                             weight: TextWeight,
+                             wrap: bool,
+                             v_center: bool| {
+            let Some((px, py)) = pending_click else {
+                return None;
+            };
+            if !rect.contains(px, py) {
+                return None;
+            }
+            let bounds = c.text_boundaries(text, rect, size, weight, wrap, v_center);
+            let caret = crate::text_caret::caret_from_x(text, &bounds, px);
+            caret_cell.set(Some(caret));
+            caret_resolved.set(true);
+            Some(caret)
+        };
 
         let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| match &active_clone {
             ActiveOverlay::None => {}
@@ -1354,13 +1464,25 @@ impl OverlayHost {
                     sb.w - if search_display.is_empty() { 44.0 } else { 60.0 },
                     sb.h,
                 );
-                if let Some(pos) = c.draw_editable_text(
+                let lp_weight = if search_display.is_empty() {
+                    TextWeight::Normal
+                } else {
+                    TextWeight::Medium
+                };
+                if lp_search_focused {
+                    resolve_caret(c, &search_display, sb_txt_r, 12.2, lp_weight, false, true);
+                }
+                let lp_caret_u16 = caret_cell.get().map(|b| {
+                    let b = crate::text_caret::clamp_caret(&search_display, b);
+                    search_display[..b].encode_utf16().count()
+                });
+                if let Some(pos) = c.draw_editable_text_at(
                     &search_display,
                     if lp_search_focused { &ime_preedit } else { "" },
                     "搜索应用（方向键选择，Enter 打开）",
                     sb_txt_r,
                     12.2,
-                    if search_display.is_empty() { TextWeight::Normal } else { TextWeight::Medium },
+                    lp_weight,
                     fg,
                     muted,
                     theme.accent,
@@ -1368,6 +1490,7 @@ impl OverlayHost {
                     false,
                     true,
                     lp_search_focused && select_all,
+                    lp_caret_u16,
                 ) {
                     ime_caret = Some(pos);
                 }
@@ -1576,11 +1699,17 @@ impl OverlayHost {
                         CatInputMode::Renaming { .. } => "输入新名称...",
                         _ => "输入分类名...",
                     };
-                    if let Some(pos) = c.draw_editable_text(
+                    let cat_txt_r = RectF::new(inp_r.x + 10.0, inp_r.y, inp_r.w - 50.0, inp_r.h);
+                    resolve_caret(c, &cat_input_buf, cat_txt_r, 11.2, TextWeight::Medium, false, true);
+                    let cat_caret_u16 = caret_cell.get().map(|b| {
+                        let b = crate::text_caret::clamp_caret(&cat_input_buf, b);
+                        cat_input_buf[..b].encode_utf16().count()
+                    });
+                    if let Some(pos) = c.draw_editable_text_at(
                         &cat_input_buf,
                         &ime_preedit,
                         cat_ph,
-                        RectF::new(inp_r.x + 10.0, inp_r.y, inp_r.w - 50.0, inp_r.h),
+                        cat_txt_r,
                         11.2,
                         TextWeight::Medium,
                         fg,
@@ -1590,6 +1719,7 @@ impl OverlayHost {
                         false,
                         true,
                         select_all,
+                        cat_caret_u16,
                     ) {
                         ime_caret = Some(pos);
                     }
@@ -2885,6 +3015,9 @@ impl OverlayHost {
             }
         });
 
+        if caret_resolved.get() {
+            self.caret = caret_cell.get();
+        }
         if let Some((cx, cy, lh)) = ime_caret {
             self.win.set_ime_caret(cx, cy, lh);
         } else {

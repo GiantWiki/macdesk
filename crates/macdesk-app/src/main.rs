@@ -2,6 +2,7 @@
 
 mod actions;
 mod test_run;
+mod text_caret;
 mod updater_flow;
 mod updater_ui;
 mod views;

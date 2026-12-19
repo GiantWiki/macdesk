@@ -1424,6 +1424,88 @@ impl<'a> GlassCanvas<'a> {
         v_center: bool,
         selected_all: bool,
     ) -> Option<(f32, f32, f32)> {
+        self.draw_editable_text_at(
+            committed,
+            preedit,
+            placeholder,
+            rect,
+            size,
+            weight,
+            fg,
+            muted,
+            accent,
+            focused,
+            wrap,
+            v_center,
+            selected_all,
+            None,
+        )
+    }
+
+    /// Absolute x of every UTF-16 boundary in `text` when laid out inside `rect` (len = u16 len + 1).
+    ///
+    /// Used to turn a click inside a hand-drawn text field into a caret index.
+    pub fn text_boundaries(
+        &self,
+        text: &str,
+        rect: RectF,
+        size: f32,
+        weight: TextWeight,
+        wrap: bool,
+        v_center: bool,
+    ) -> Vec<f32> {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let layout_opt = self
+            .gpu
+            .text_format(size, weight, TextAlign::Left, wrap, v_center)
+            .ok()
+            .and_then(|fmt| unsafe {
+                self.gpu
+                    .dwrite_factory
+                    .CreateTextLayout(&wide, &fmt, rect.w.max(1.0), rect.h.max(1.0))
+                    .ok()
+            });
+        let Some(layout) = layout_opt else {
+            return vec![rect.x];
+        };
+        let mut out = Vec::with_capacity(wide.len() + 1);
+        for pos in 0..=wide.len() as u32 {
+            unsafe {
+                let mut px = 0.0f32;
+                let mut py = 0.0f32;
+                let mut metrics = std::mem::zeroed();
+                if layout
+                    .HitTestTextPosition(pos, false, &mut px, &mut py, &mut metrics)
+                    .is_ok()
+                {
+                    out.push(rect.x + px);
+                } else {
+                    out.push(rect.x);
+                }
+            }
+        }
+        out
+    }
+
+    /// Same as [`Self::draw_editable_text`] but draws the caret at `caret_u16` instead of the end.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_editable_text_at(
+        &self,
+        committed: &str,
+        preedit: &str,
+        placeholder: &str,
+        rect: RectF,
+        size: f32,
+        weight: TextWeight,
+        fg: Color,
+        muted: Color,
+        accent: Color,
+        focused: bool,
+        wrap: bool,
+        v_center: bool,
+        selected_all: bool,
+        caret_u16: Option<usize>,
+    ) -> Option<(f32, f32, f32)> {
         if !focused {
             if committed.is_empty() {
                 if !placeholder.is_empty() {
@@ -1496,7 +1578,7 @@ impl<'a> GlassCanvas<'a> {
                     let mut metrics = std::mem::zeroed();
                     if layout
                         .HitTestTextPosition(
-                            wide.len() as u32,
+                            caret_u16.unwrap_or(wide.len()).min(wide.len()) as u32,
                             false,
                             &mut pt_x,
                             &mut pt_y,
