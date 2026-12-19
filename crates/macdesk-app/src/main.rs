@@ -688,6 +688,9 @@ fn run() -> anyhow::Result<()> {
     // After Win+D we enter a short burst window with a tighter probe interval because the shell
     // moves its host over several frames.
     let mut last_widget_anchor_probe = Instant::now() - Duration::from_secs(1);
+    // Throttle for "widget refuses the desktop layer" diagnostics: a widget that never settles
+    // would otherwise log twice a second forever.
+    let mut last_widget_layer_log = Instant::now() - Duration::from_secs(10);
     let mut widget_anchor_burst_until: Option<Instant> = None;
     // Hook writes a burst timestamp directly at the Win+D keypress (channel events can be
     // coalesced/delayed); track the rising/falling edge so the tight probe ends cleanly.
@@ -1794,7 +1797,16 @@ fn run() -> anyhow::Result<()> {
             // Same reconciler in both modes: during the burst it just runs at 60 Hz so the widget
             // lands in the right layer within a frame of the shell's state changing (that state
             // settles ~26 ms after the keypress), instead of up to a probe interval later.
-            widgets.reconcile_desktop_layer();
+            let (layer_moved, layer_failed) = widgets.reconcile_desktop_layer();
+            if layer_failed > 0 && last_widget_layer_log.elapsed() >= Duration::from_secs(5) {
+                last_widget_layer_log = Instant::now();
+                logger.debug(
+                    "widget",
+                    format!(
+                        "桌面层修复失败 {layer_failed} 个（本次移动 {layer_moved} 个，Z 序稍后重试）"
+                    ),
+                );
+            }
         }
         while focus_blocked_rx.try_recv().is_ok() {
             overlays.open(ActiveOverlay::Notice {

@@ -278,14 +278,15 @@ impl WidgetsView {
     /// them in the non-topmost desktop band above the wallpaper host in both shell states. The
     /// anchor repair raises them over the wallpaper without placing them over application windows.
     ///
-    /// `set_widget_topmost` is idempotent, so calling this every probe costs one style check per
-    /// widget and no Z-order churn.
-    ///
-    pub fn reconcile_desktop_layer(&mut self) -> bool {
+    /// One Z-order snapshot is shared by all widgets (the old loop re-scanned the whole desktop per
+    /// widget), and healthy widgets cost a pure slice check. Returns `(moved, failed)` so the main
+    /// loop can log a widget that keeps refusing to sit in the layer instead of silently burning
+    /// every tick.
+    pub fn reconcile_desktop_layer(&mut self) -> (u32, u32) {
         if self.test_windows {
-            return false;
+            return (0, 0);
         }
-        let mut repaired = false;
+        let mut ids: Vec<isize> = Vec::with_capacity(self.slots.len());
         for slot in &mut self.slots {
             if !slot.win.visible {
                 continue;
@@ -294,12 +295,10 @@ impl WidgetsView {
                 slot.dirty = true;
                 self.dirty = true;
             }
-            let hwnd = slot.win.hwnd_isize();
-            if !macdesk_win32::windows::set_widget_topmost(hwnd, false) {
-                repaired = true;
-            }
+            ids.push(slot.win.hwnd_isize());
         }
-        repaired
+        let report = macdesk_win32::windows::place_widgets_in_desktop_layer(&ids);
+        (report.moved, report.failed)
     }
 
     pub fn drop_gpu_resources(&mut self) {

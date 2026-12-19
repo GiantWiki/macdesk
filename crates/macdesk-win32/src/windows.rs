@@ -71,7 +71,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, TranslateMessage, ASFW_ANY,
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
     EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GA_ROOTOWNER,
-    GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, HSHELL_REDRAW,
+    GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_OWNER, HSHELL_REDRAW,
     HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED,
     HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, MSG,
     SC_RESTORE, SMTO_ABORTIFHUNG, SPIF_SENDCHANGE, SPI_SETWORKAREA, SWP_ASYNCWINDOWPOS,
@@ -2169,33 +2169,121 @@ fn is_desktop_host_window(hwnd: HWND) -> bool {
     len > 0 && (class_name_eq(&buf[..len], "Progman") || class_name_eq(&buf[..len], "WorkerW"))
 }
 
-/// HWND of the TOP-most visible desktop host — the anchor that defines the desktop layer.
+/// One top-level window in a front-to-back Z-order snapshot (`index 0` = frontmost).
 ///
-/// The anchor must be the *highest* host, not the lowest: placement lands a window directly above
-/// the anchor, and with several `WorkerW` windows stacked above `Progman`, "above the lowest host"
-/// is still *underneath* the others — i.e. painted over by the wallpaper (measured: widget stuck
-/// between two hosts, 0.04 % of the scan tripped on it). Above the highest host, however, there is
-/// nothing but real app windows on a live desktop.
+/// Every decision this module makes about the desktop layer is a pure function of this list, which
+/// is what makes the rules testable without a live desktop — issue #19 and its "小组件浮于顶部"
+/// follow-up both came from exactly these transitions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZWindow {
+    pub hwnd: isize,
+    pub visible: bool,
+    pub topmost: bool,
+    pub is_host: bool,
+    pub is_macdesk: bool,
+}
+
+/// How far the layer probe walks down before giving up; only a broken Z-order pays the full budget.
+const LAYER_WALK_STEPS: usize = 64;
+/// How far the placement probe walks up past topmost windows.
+const ABOVE_ANCHOR_HOPS: usize = 16;
+
+/// Front-to-back snapshot of every top-level window.
 ///
-/// `HWND_BOTTOM` is not equivalent either: it is the absolute bottom of the Z-order, i.e. *under*
-/// `Progman`.
-fn desktop_layer_anchor() -> HWND {
+/// One pass per reconcile tick: the old code re-scanned the whole desktop once per widget *and* once
+/// per layer check, i.e. ~2 × 7 full walks of ~550 windows every 120 ms on a seven-widget desktop.
+pub fn desktop_z_order() -> Vec<ZWindow> {
+    let mut out = Vec::with_capacity(640);
     unsafe {
         let Ok(mut cur) = GetTopWindow(None) else {
-            return HWND(std::ptr::null_mut());
+            return out;
         };
         while !cur.0.is_null() {
-            if IsWindowVisible(cur).as_bool() && is_desktop_host_window(cur) {
-                return cur;
-            }
+            let ex = GetWindowLongPtrW(cur, GWL_EXSTYLE) as u32;
+            out.push(ZWindow {
+                hwnd: cur.0 as isize,
+                visible: IsWindowVisible(cur).as_bool(),
+                topmost: (ex & WS_EX_TOPMOST.0) != 0,
+                is_host: is_desktop_host_window(cur),
+                is_macdesk: is_macdesk_window(cur),
+            });
             // End of the Z-order (and any API failure) simply ends the scan.
             match GetWindow(cur, GW_HWNDNEXT) {
                 Ok(next) => cur = next,
                 Err(_) => break,
             }
         }
-        HWND(std::ptr::null_mut())
     }
+    out
+}
+
+/// Index of the TOP-most visible desktop host — the anchor that defines the desktop layer.
+///
+/// The anchor must be the *highest* host, not the lowest: placement lands a window directly above
+/// the anchor, and with several `WorkerW` windows stacked above `Progman`, "above the lowest host"
+/// is still *underneath* the others — i.e. painted over by the wallpaper (measured: widget stuck
+/// between two hosts, 0.04 % of the scan tripped on it). Above the highest host, however, there is
+/// nothing but real app windows on a live desktop.
+fn anchor_index(zs: &[ZWindow]) -> Option<usize> {
+    zs.iter().position(|w| w.visible && w.is_host)
+}
+
+/// True when the window at `idx` sits in the desktop layer: above a wallpaper host with no
+/// *foreign* visible window in between.
+///
+/// Checking `WS_EX_TOPMOST` alone is not enough: a window can be non-topmost yet sit at the TOP of
+/// the normal band (DComp surface rebuild, `BringWindowToTop`, `show()`) where it covers every
+/// application. Sibling MacDesk windows (other widgets, the Dock, the menu bar) do not count as
+/// foreign — they live in the same layer.
+fn in_desktop_layer(zs: &[ZWindow], idx: usize) -> bool {
+    for w in zs.iter().skip(idx + 1).take(LAYER_WALK_STEPS) {
+        if w.is_host {
+            return true;
+        }
+        if w.visible && !w.is_macdesk {
+            return false;
+        }
+    }
+    false
+}
+
+/// True when a visible application window sits BELOW the window at `idx` — i.e. it is being covered.
+///
+/// This is the half of the invariant that does not depend on a wallpaper host existing, so it also
+/// guards the no-host fallback (Explorer restarting, third-party wallpaper tools owning the desk).
+fn covers_an_app(zs: &[ZWindow], idx: usize) -> bool {
+    zs.iter()
+        .skip(idx + 1)
+        .any(|w| w.visible && !w.is_host && !w.is_macdesk && !w.topmost)
+}
+
+/// The window to insert after so the widget lands directly above the anchor: the lowest non-topmost
+/// window above it. `None` means nothing lives above the anchor, so the `HWND_NOTOPMOST` landing
+/// spot is already the layer.
+fn insert_after_index(zs: &[ZWindow], anchor: usize) -> Option<usize> {
+    let mut i = anchor;
+    for _ in 0..ABOVE_ANCHOR_HOPS {
+        i = i.checked_sub(1)?;
+        if !zs[i].topmost {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Lowest visible foreign window — the placement reference when the shell exposes no visible
+/// wallpaper host at all. `None` = no application is on screen.
+fn lowest_app_index(zs: &[ZWindow]) -> Option<usize> {
+    zs.iter()
+        .rposition(|w| w.visible && !w.is_host && !w.is_macdesk && !w.topmost)
+}
+
+/// True when the window at `idx` is where a desktop-layer widget belongs: not topmost, not covering
+/// an application, and — when the shell exposes a host — sitting above its wallpaper.
+fn layer_ok(zs: &[ZWindow], idx: usize, anchor: Option<usize>) -> bool {
+    !zs[idx].topmost
+        && !covers_an_app(zs, idx)
+        && (anchor.is_none() || in_desktop_layer(zs, idx))
 }
 
 /// True when `hwnd` belongs to MacDesk (class `MacDesk*`) — i.e. it is a desktop-layer sibling.
@@ -2210,50 +2298,23 @@ fn is_macdesk_window(hwnd: HWND) -> bool {
             .all(|(c, b)| *c == *b as u16)
 }
 
-/// True when `hwnd_id` currently sits in the desktop layer: somewhere above the wallpaper host,
-/// with no *foreign* visible window between it and that host.
+/// True when `hwnd_id` currently sits in the desktop layer: somewhere above a wallpaper host, with
+/// no *foreign* visible window between it and that host.
 ///
 /// This is the Z-order half of the reconciler, and it is essential: checking `WS_EX_TOPMOST` alone
 /// is not enough. A window can be non-topmost yet sit at the TOP of the normal band — after a DComp
 /// surface rebuild, a `BringWindowToTop`, or `show()` — where it covers every application window
 /// and a topmost-only probe would never correct it (issue #19 follow-up: "小组件偶尔还会跑到最前
-/// 端"). Walking down to the host is cheap in the healthy case (a few `GetWindow` calls, because
-/// the desktop layer is a thin band) and only pays the 64-step budget on a broken Z-order.
+/// 端").
 ///
 /// Sibling MacDesk windows (widgets stacked on each other, the Dock, the menu bar) do NOT count as
 /// a foreign window: they live in the same layer and are expected to be between widgets and host.
 pub fn widget_in_desktop_layer(hwnd_id: isize) -> bool {
-    unsafe {
-        let hwnd = hwnd_from_isize(hwnd_id);
-        if !IsWindow(Some(hwnd)).as_bool() {
-            return false;
-        }
-        let anchor = desktop_layer_anchor();
-        if anchor.0.is_null() {
-            return false;
-        }
-        // Walk DOWN the Z-order from the widget: the desktop layer is the band just above the
-        // wallpaper hosts. Reaching a host means the widget is above all of them on a live desktop
-        // (measured), so any host counts — requiring the anchor specifically would churn the
-        // Z-order every tick on multi-`WorkerW` setups.
-        let mut cur = hwnd;
-        for _ in 0..64 {
-            match GetWindow(cur, GW_HWNDNEXT) {
-                Ok(next) => cur = next,
-                Err(_) => return false,
-            }
-            if cur.0.is_null() {
-                return false;
-            }
-            if is_desktop_host_window(cur) {
-                return true;
-            }
-            if IsWindowVisible(cur).as_bool() && !is_macdesk_window(cur) {
-                return false;
-            }
-        }
-        false
-    }
+    let zs = desktop_z_order();
+    let Some(idx) = zs.iter().position(|w| w.hwnd == hwnd_id) else {
+        return false;
+    };
+    anchor_index(&zs).is_some() && in_desktop_layer(&zs, idx)
 }
 
 /// True when a visible desktop host currently sits ABOVE `hwnd_id`, i.e. the wallpaper is covering
@@ -2263,34 +2324,95 @@ pub fn widget_in_desktop_layer(hwnd_id: isize) -> bool {
 /// covers this widget" cannot both be true, and the wrong half of that pair is the one that leaves
 /// an invisible widget behind. Visibility wins — the caller re-pins instead of leaving it buried.
 /// Directly above a widget there is normally nothing but sibling widgets and topmost windows, so
-/// this walk is one or two `GetWindow` calls in the healthy case.
+/// this check is a single pass over the windows that precede it in the snapshot.
 pub fn widget_below_desktop_host(hwnd_id: isize) -> bool {
+    let zs = desktop_z_order();
+    let Some(idx) = zs.iter().position(|w| w.hwnd == hwnd_id) else {
+        return false;
+    };
+    zs[..idx].iter().any(|w| w.visible && w.is_host)
+}
+
+/// Move `hwnd` into the desktop layer using a snapshot that was taken by the caller.
+///
+/// 1. `HWND_NOTOPMOST` — leave the topmost band explicitly. `SetWindowPos(w, <normal window>)` never
+///    clears `WS_EX_TOPMOST`, so any placement that starts from a topmost window stays in the band,
+///    i.e. over every app window.
+/// 2. Insert after the lowest non-topmost window above the anchor. `SetWindowPos(w, H)` puts `w`
+///    **below** `H`; from the normal band that lands it just above the host.
+///
+/// With no visible host (Explorer restarting, third-party wallpaper tools) it inserts below the
+/// lowest application window instead, so a widget still never covers an app — the old code simply
+/// gave up and left the widget wherever it was.
+fn place_in_desktop_layer(hwnd: HWND, zs: &[ZWindow]) -> bool {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
     unsafe {
-        let hwnd = hwnd_from_isize(hwnd_id);
-        if !IsWindow(Some(hwnd)).as_bool() {
+        if SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags).is_err() {
             return false;
         }
-        let mut cur = hwnd;
-        for _ in 0..64 {
-            match GetWindow(cur, GW_HWNDPREV) {
-                Ok(prev) => cur = prev,
-                Err(_) => return false,
-            }
-            if cur.0.is_null() {
-                return false;
-            }
-            if IsWindowVisible(cur).as_bool() && is_desktop_host_window(cur) {
-                return true;
-            }
+        let target = match anchor_index(zs) {
+            Some(a) => insert_after_index(zs, a),
+            None => lowest_app_index(zs),
+        };
+        match target {
+            None => true,
+            Some(i) => SetWindowPos(hwnd, Some(hwnd_from_isize(zs[i].hwnd)), 0, 0, 0, 0, flags)
+                .is_ok(),
         }
-        false
     }
 }
 
-/// `WS_EX_TOPMOST` probe — topmost windows float above the desktop host and never indicate that a
-/// normal application is on screen.
-fn is_topmost_window(hwnd: HWND) -> bool {
-    unsafe { (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0 }
+/// Outcome of one desktop-layer reconcile pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WidgetLayerReport {
+    pub checked: u32,
+    pub moved: u32,
+    pub failed: u32,
+}
+
+/// Reconcile every visible widget window in ONE Z-order pass.
+///
+/// Same rules as [`set_widget_topmost`], but the snapshot is taken once per tick instead of once per
+/// widget and once per layer check, and it is re-taken only when something actually moved (a
+/// `SetWindowPos` can succeed and still leave the window in the wrong band, and a move shifts the
+/// indices of everything below it).
+pub fn place_widgets_in_desktop_layer(hwnd_ids: &[isize]) -> WidgetLayerReport {
+    let mut report = WidgetLayerReport::default();
+    if hwnd_ids.is_empty() {
+        return report;
+    }
+    let zs = desktop_z_order();
+    let anchor = anchor_index(&zs);
+    let mut moved: Vec<isize> = Vec::new();
+    for &id in hwnd_ids {
+        report.checked += 1;
+        let Some(idx) = zs.iter().position(|w| w.hwnd == id) else {
+            continue;
+        };
+        if layer_ok(&zs, idx, anchor) {
+            continue;
+        }
+        if place_in_desktop_layer(hwnd_from_isize(id), &zs) {
+            report.moved += 1;
+            moved.push(id);
+        } else {
+            report.failed += 1;
+        }
+    }
+    if !moved.is_empty() {
+        let after = desktop_z_order();
+        let anchor_after = anchor_index(&after);
+        for id in moved {
+            let Some(idx) = after.iter().position(|w| w.hwnd == id) else {
+                report.failed += 1;
+                continue;
+            };
+            if !layer_ok(&after, idx, anchor_after) {
+                report.failed += 1;
+            }
+        }
+    }
+    report
 }
 
 /// Put a widget in the topmost band (`topmost = true`) or back into the desktop layer.
@@ -2298,84 +2420,194 @@ fn is_topmost_window(hwnd: HWND) -> bool {
 /// The desktop layer is **directly above the highest wallpaper host** — not `HWND_BOTTOM`, which is
 /// the absolute bottom of the Z-order (under `Progman`, painted over by the wallpaper).
 ///
-/// The demote takes two steps, and both are required:
-/// 1. `HWND_NOTOPMOST` — leave the topmost band explicitly. `SetWindowPos(w, <normal window>)` never
-///    clears `WS_EX_TOPMOST`, so any placement attempt that starts from a topmost window stays in
-///    the band, i.e. over every app window.
-/// 2. Insert after the lowest non-topmost window above the anchor. `SetWindowPos(w, H)` puts `w`
-///    **below** `H`, and the direction also depends on `w`'s band — hence step 1 first: from the
-///    normal band, "after the host's upper neighbour" always lands just above the host.
+/// The `topmost = false` path re-checks the Z-order instead of trusting the `WS_EX_TOPMOST` flag. A
+/// window can lose its topmost bit yet end up at the top of the normal band (surface rebuild,
+/// `BringWindowToTop`, `show()`); flag-only probes then report "already correct" forever and the
+/// widget stays in front of every application — issue #19 follow-up: "小组件偶尔还会跑到最前端".
 ///
-/// The `topmost = false` path also re-checks the Z-order instead of trusting the `WS_EX_TOPMOST`
-/// flag. A window can lose its topmost bit yet end up at the top of the normal band (surface
-/// rebuild, `BringWindowToTop`, `show()`); flag-only probes then report "already correct" forever
-/// and the widget stays in front of every application — issue #19 follow-up: "小组件偶尔还会跑到最
-/// 前端".
+/// Prefer [`place_widgets_in_desktop_layer`] when several widgets are reconciled in one tick: it
+/// shares a single snapshot instead of scanning the desktop once per widget.
 pub fn set_widget_topmost(hwnd_id: isize, topmost: bool) -> bool {
-    unsafe {
-        let hwnd = hwnd_from_isize(hwnd_id);
-        if !IsWindow(Some(hwnd)).as_bool() {
-            return false;
-        }
-        let is_top = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
-        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-        if topmost {
-            if is_top {
-                return true;
-            }
-            return SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags).is_ok();
-        }
-        if !is_top && widget_in_desktop_layer(hwnd_id) {
+    let hwnd = hwnd_from_isize(hwnd_id);
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return false;
+    }
+    let zs = desktop_z_order();
+    let Some(idx) = zs.iter().position(|w| w.hwnd == hwnd_id) else {
+        return false;
+    };
+    let anchor = anchor_index(&zs);
+    let is_top = zs[idx].topmost;
+    if topmost {
+        if is_top {
             return true;
         }
-        let anchor = desktop_layer_anchor();
-        if anchor.0.is_null() {
-            // No wallpaper host at all (Explorer restarting): leave the Z-order untouched rather
-            // than falling back to `HWND_BOTTOM`, which is *under* the wallpaper everywhere else.
-            // The next reconcile tick retries once the shell has rebuilt its hosts.
-            return false;
+        return unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
         }
-        // Step 1 — leave the topmost band explicitly. `SetWindowPos(w, normal_window)` does *not*
-        // clear `WS_EX_TOPMOST` (measured: a promoted widget inserted after a normal window stayed
-        // topmost), so the old "hop into the band, then insert above the anchor" sequence left the
-        // widget topmost over every application, and because the insert target below is always
-        // non-topmost the verification could then never pass: `reconcile_desktop_layer` retried
-        // every 120 ms forever and the widget kept covering app windows (issue #19 follow-up:
-        // "小组件还有时候会浮于顶部"). `HWND_NOTOPMOST` is the only documented way out of the band;
-        // it lands the window at the top of the normal band, which is already the right slot when
-        // nothing else lives above the anchor.
-        if SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags).is_err() {
-            return false;
+        .is_ok();
+    }
+    if layer_ok(&zs, idx, anchor) {
+        return true;
+    }
+    place_in_desktop_layer(hwnd, &zs) && widget_in_desktop_layer(hwnd_id)
+}
+
+/// Table-driven coverage for the desktop-layer rules.
+///
+/// These transitions are not observable in a headless test, so the decision logic is kept pure over
+/// [`ZWindow`] slices and pinned down here. Both "小组件浮在我的窗口上面" reports (issue #19 and its
+/// follow-up) came from exactly these steps, so every case below is a scene that was measured live.
+#[cfg(test)]
+mod desktop_layer_tests {
+    use super::*;
+
+    fn host(hwnd: isize) -> ZWindow {
+        ZWindow {
+            hwnd,
+            visible: true,
+            topmost: false,
+            is_host: true,
+            is_macdesk: false,
         }
-        // Step 2 — drop below the lowest non-topmost window above the anchor, i.e. directly into
-        // the desktop layer. In-process `SetWindowPos(w, H)` puts `w` BELOW `H` (measured: the
-        // widget ended up directly under the host and was painted over). Cross-process callers see
-        // the opposite, which is what made this look like band-dependent behaviour. So to sit
-        // directly ABOVE the anchor we insert after the window that is directly above it.
-        //
-        // That window must not itself be topmost: inserting after a topmost window re-promotes `w`
-        // into the topmost band (measured). Z-order bands are absolute, so there is no non-topmost
-        // slot above a topmost window — walking up past them is the only option. Finding none means
-        // the step-1 landing spot is already correct.
-        let mut target = HWND(std::ptr::null_mut());
-        if let Ok(mut prev) = GetWindow(anchor, GW_HWNDPREV) {
-            for _ in 0..16 {
-                if prev.0.is_null() {
-                    break;
-                }
-                if !is_topmost_window(prev) {
-                    target = prev;
-                    break;
-                }
-                match GetWindow(prev, GW_HWNDPREV) {
-                    Ok(next) if !next.0.is_null() => prev = next,
-                    _ => break,
-                }
-            }
+    }
+
+    fn app(hwnd: isize) -> ZWindow {
+        ZWindow {
+            hwnd,
+            visible: true,
+            topmost: false,
+            is_host: false,
+            is_macdesk: false,
         }
-        let placed =
-            target.0.is_null() || SetWindowPos(hwnd, Some(target), 0, 0, 0, 0, flags).is_ok();
-        placed && !is_topmost_window(hwnd) && widget_in_desktop_layer(hwnd_id)
+    }
+
+    fn hidden_app(hwnd: isize) -> ZWindow {
+        ZWindow {
+            hwnd,
+            visible: false,
+            ..app(hwnd)
+        }
+    }
+
+    fn widget(hwnd: isize, topmost: bool) -> ZWindow {
+        ZWindow {
+            hwnd,
+            visible: true,
+            topmost,
+            is_host: false,
+            is_macdesk: true,
+        }
+    }
+
+    #[test]
+    fn widget_just_above_the_host_is_healthy() {
+        let zs = vec![app(10), widget(20, false), host(90)];
+        let anchor = anchor_index(&zs);
+        assert_eq!(anchor, Some(2));
+        assert!(in_desktop_layer(&zs, 1));
+        assert!(!covers_an_app(&zs, 1));
+        assert!(layer_ok(&zs, 1, anchor));
+    }
+
+    /// The sampled live state behind the "小组件还有时候会浮于顶部" screenshot: a widget parked in the
+    /// topmost band above every app window, sibling topmost surfaces (Dock / menu bar) around it.
+    #[test]
+    fn widget_parked_in_the_topmost_band_is_never_healthy() {
+        let zs = vec![widget(1, true), app(10), host(90)];
+        let anchor = anchor_index(&zs);
+        assert!(!layer_ok(&zs, 0, anchor));
+        // The repair lands it directly above the host, i.e. after the app window.
+        assert_eq!(insert_after_index(&zs, anchor.unwrap()), Some(1));
+    }
+
+    /// A widget that lost the topmost bit but sits at the top of the normal band still covers apps.
+    #[test]
+    fn non_topmost_widget_over_an_app_is_still_broken() {
+        let zs = vec![widget(20, false), app(10), host(90)];
+        assert!(covers_an_app(&zs, 0));
+        assert!(!layer_ok(&zs, 0, anchor_index(&zs)));
+    }
+
+    /// Topmost siblings above the anchor must never be used as an insert target: inserting after a
+    /// topmost window re-promotes the widget into the band (measured).
+    #[test]
+    fn placement_skips_topmost_windows_above_the_anchor() {
+        let zs = vec![
+            widget(1, true),
+            widget(2, true),
+            app(10),
+            app(11),
+            host(90),
+        ];
+        assert_eq!(insert_after_index(&zs, 4), Some(3));
+    }
+
+    /// Nothing lives above the anchor: `HWND_NOTOPMOST` already lands in the desktop layer.
+    #[test]
+    fn nothing_above_the_anchor_needs_no_second_move() {
+        let zs = vec![host(90), app(10), widget(20, false)];
+        assert_eq!(anchor_index(&zs), Some(0));
+        assert_eq!(insert_after_index(&zs, 0), None);
+    }
+
+    /// Win+D raises the host above the widgets: buried, so the reconciler must re-pin.
+    #[test]
+    fn host_raised_over_the_widget_requires_a_repair() {
+        let zs = vec![host(90), app(10), widget(20, false)];
+        assert!(!in_desktop_layer(&zs, 2));
+        assert!(!layer_ok(&zs, 2, anchor_index(&zs)));
+    }
+
+    /// No visible host at all (Explorer restarting, third-party wallpaper tool): the lowest app
+    /// window is the placement reference — the widget still never covers an application.
+    #[test]
+    fn without_a_visible_host_the_lowest_app_is_the_reference() {
+        let zs = vec![app(10), app(11), widget(20, true)];
+        assert_eq!(anchor_index(&zs), None);
+        assert_eq!(lowest_app_index(&zs), Some(1));
+        assert!(!layer_ok(&zs, 2, None));
+
+        let below_everything = vec![app(10), app(11), widget(20, false)];
+        assert!(layer_ok(&below_everything, 2, None));
+    }
+
+    #[test]
+    fn hidden_windows_do_not_break_the_layer() {
+        let zs = vec![widget(20, false), hidden_app(30), host(90)];
+        assert!(in_desktop_layer(&zs, 0));
+    }
+
+    #[test]
+    fn the_layer_walk_gives_up_after_the_step_budget() {
+        let mut zs = vec![widget(20, false)];
+        zs.extend((0..LAYER_WALK_STEPS).map(|i| hidden_app(1000 + i as isize)));
+        zs.push(host(90));
+        assert!(!in_desktop_layer(&zs, 0));
+    }
+
+    #[test]
+    fn the_anchor_is_the_top_most_visible_host() {
+        let stacked = vec![app(10), host(90), host(91), host(92)];
+        assert_eq!(anchor_index(&stacked), Some(1));
+
+        let hidden_top = vec![
+            app(10),
+            ZWindow {
+                visible: false,
+                ..host(90)
+            },
+            host(91),
+        ];
+        assert_eq!(anchor_index(&hidden_top), Some(2));
     }
 }
 
