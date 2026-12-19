@@ -31,12 +31,37 @@ pub enum AppAction {
     ToggleAppMenu(f32),
     ToggleLaunchpad,
     ToggleSwitcher,
+    /// Toggle the cockpit on the display the action originated from (primary for legacy entry points).
     ToggleStageWall,
+    /// Toggle the cockpit on one explicit physical display without affecting any other display.
+    ToggleStageWallOn {
+        monitor: macdesk_core::dock_metrics::ScreenRect,
+    },
+    /// Global stage hotkey: toggle the cockpit on the display currently under the pointer.
+    ToggleStageWallAtCursor,
+    /// Close one cockpit (idempotent, used by its own close / Esc / right-click exit paths).
+    CloseStageWall {
+        monitor: macdesk_core::dock_metrics::ScreenRect,
+        secondary: bool,
+    },
+    /// Toggle one directed edge in the custom chain-launch graph.
+    ToggleStageChainRule { from: String, to: String },
+    /// Clear every custom chain-launch edge (the selected chain mode stays unchanged).
+    ResetStageChainRules,
     /// Explicit user-initiated cross-monitor move of a Stage Wall card.
     TransferStageWindow {
         hwnd: isize,
         target: macdesk_core::dock_metrics::ScreenRect,
     },
+    /// Focus-mode main-window size committed by a cockpit (ratio is the fraction of the
+    /// workspace along the adjustable axis: width on landscape, height on portrait).
+    SetStageFocusHeroGeometry {
+        portrait: bool,
+        ratio: f32,
+        locked: bool,
+    },
+    /// Return the Focus-mode main window to its content-derived automatic size.
+    ResetStageFocusHeroSize,
     StartColorPicker,
     StartScreenshot,
     ShowDockPreview {

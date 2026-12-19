@@ -456,7 +456,8 @@ impl MenuBarView {
                 if matches!(action, AppAction::ToggleTrayPopover(_) | AppAction::ToggleCalendar(_)
                     | AppAction::ToggleNotifications(_) | AppAction::ToggleControlCenter(_)
                     | AppAction::ToggleBatteryPopover(_) | AppAction::ToggleAiQuotaPopover(_)
-                    | AppAction::ToggleAppMenu(_) | AppAction::TogglePowerMenu { .. })
+                    | AppAction::ToggleAppMenu(_) | AppAction::TogglePowerMenu { .. }
+                    | AppAction::ToggleStageWall)
                 {
                     let inner = std::mem::replace(action, AppAction::ClosePopovers);
                     *action = AppAction::DockOnMonitor { monitor, bottom_inset: 0, action: Box::new(inner) };

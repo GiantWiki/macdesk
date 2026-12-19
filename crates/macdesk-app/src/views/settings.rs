@@ -133,6 +133,15 @@ impl SettingsView {
         ]
     }
 
+    /// Additional searchable control names that do not appear in the tab title/subtitle.
+    fn tab_keywords() -> [&'static str; Self::TAB_COUNT] {
+        [
+            "", "", "", "", "", "",
+            "台前 连锁 连锁启动 连锁模式 联动 分离启动 独立启动 自定义规则 主屏启动 副屏启动 切换主屏 切换副屏",
+            "", "", "", "", "", "",
+        ]
+    }
+
     fn search_matches(query: &str) -> Vec<usize> {
         let q = query.trim().to_lowercase();
         if q.is_empty() {
@@ -140,9 +149,14 @@ impl SettingsView {
         }
         let tabs = Self::tab_labels();
         let subtitles = Self::tab_subtitles();
+        let keywords = Self::tab_keywords();
         tabs.iter()
             .enumerate()
-            .filter(|(idx, name)| name.to_lowercase().contains(&q) || subtitles[*idx].to_lowercase().contains(&q))
+            .filter(|(idx, name)| {
+                name.to_lowercase().contains(&q)
+                    || subtitles[*idx].to_lowercase().contains(&q)
+                    || keywords[*idx].to_lowercase().contains(&q)
+            })
             .map(|(idx, _)| idx)
             .collect()
     }
@@ -936,8 +950,11 @@ impl SettingsView {
             "aiQuota.enabled" => cfg.ai_quota.enabled = !cfg.ai_quota.enabled,
             "aiQuota.showInMenuBar" => cfg.ai_quota.show_in_menu_bar = !cfg.ai_quota.show_in_menu_bar,
             "stageWall.showInMenuBar" => cfg.stage_wall.show_in_menu_bar = !cfg.stage_wall.show_in_menu_bar,
-            "stageWall.secondaryEnabled" => {
-                cfg.stage_wall.secondary_enabled = !cfg.stage_wall.secondary_enabled;
+            "stageWall.focusHeroWidthLocked" => {
+                cfg.stage_wall.focus_hero_width_locked = !cfg.stage_wall.focus_hero_width_locked;
+            }
+            "stageWall.focusHeroHeightLocked" => {
+                cfg.stage_wall.focus_hero_height_locked = !cfg.stage_wall.focus_hero_height_locked;
             }
             "nightShift.enabled" => actions.push(AppAction::ToggleNightShift),
             "hotCorners.enabled" => cfg.hot_corners.enabled = !cfg.hot_corners.enabled,
@@ -1048,6 +1065,24 @@ impl SettingsView {
             }
             "stageWall.focusHeroVertical" => {
                 cfg.stage_wall.focus_hero_vertical = if val == "bottom" { "bottom" } else { "top" }.into();
+            }
+            "stageWall.focusHudVertical" => {
+                cfg.stage_wall.focus_hud_vertical = if val == "bottom" { "bottom" } else { "top" }.into();
+            }
+            "stageWall.focusSecondaryHudVertical" => {
+                cfg.stage_wall.focus_secondary_hud_vertical =
+                    if val == "bottom" { "bottom" } else { "top" }.into();
+            }
+            "stageWall.focusRailHeaderVertical" => {
+                cfg.stage_wall.focus_rail_header_vertical =
+                    if val == "bottom" { "bottom" } else { "top" }.into();
+            }
+            "stageWall.focusSecondaryRailHeaderVertical" => {
+                cfg.stage_wall.focus_secondary_rail_header_vertical =
+                    if val == "bottom" { "bottom" } else { "top" }.into();
+            }
+            "stageWall.chainMode" => {
+                cfg.stage_wall.set_chain_mode(&val);
             }
             "island.placement" => cfg.island.placement = val,
             "keys.winKeyAction" => cfg.keys.win_key_action = val,
@@ -1570,6 +1605,118 @@ impl SettingsView {
                     draw_mac_switch(self.c, sw, on, self.theme);
                     self.hits.push((sw.inset(-8.0, -8.0), SettingHit::Toggle(key)));
                     self.row_y += 62.0;
+                }
+
+                fn add_action(&mut self, title: &str, desc: &str, btn_label: &str, action: AppAction) {
+                    let card = RectF::new(self.content.x, self.row_y, self.content.w, 54.0);
+                    draw_settings_card(self.c, card, 14.0, self.theme, 1.0);
+                    self.c.draw_text(
+                        title,
+                        RectF::new(card.x + 16.0, card.y + 8.0, card.w - 132.0, 20.0),
+                        13.5,
+                        TextWeight::SemiBold,
+                        self.theme.text,
+                        TextAlign::Left,
+                    );
+                    self.c.draw_text_ex(
+                        desc,
+                        RectF::new(card.x + 16.0, card.y + 29.0, card.w - 132.0, 16.0),
+                        11.0,
+                        TextWeight::Normal,
+                        self.theme.text_muted,
+                        TextAlign::Left,
+                        false,
+                        true,
+                    );
+                    let btn = RectF::new(card.right() - 108.0, card.cy() - 13.0, 96.0, 26.0);
+                    draw_pill_button(
+                        self.c,
+                        btn,
+                        btn_label,
+                        false,
+                        self.hover_pos.is_some_and(|(x, y)| btn.contains(x, y)),
+                        self.theme,
+                    );
+                    self.hits.push((btn, SettingHit::Action(action)));
+                    self.row_y += 62.0;
+                }
+
+                fn add_note(&mut self, text: &str) {
+                    let rect = RectF::new(
+                        self.content.x + 6.0,
+                        self.row_y,
+                        self.content.w - 12.0,
+                        36.0,
+                    );
+                    self.c.draw_text_ex(
+                        text,
+                        rect,
+                        10.8,
+                        TextWeight::Normal,
+                        self.theme.text_muted,
+                        TextAlign::Left,
+                        true,
+                        true,
+                    );
+                    self.row_y += 42.0;
+                }
+
+                /// One source-screen card for the custom chain graph: target chips wrap into
+                /// additional rows for wider setups, so every connected screen stays selectable.
+                fn add_chain_targets(
+                    &mut self,
+                    title: &str,
+                    targets: &[(&str, bool, AppAction)],
+                ) {
+                    let gap = 8.0;
+                    let chip_w = 94.0;
+                    let chip_h = 30.0;
+                    let cols = (((self.content.w - 32.0 + gap) / (chip_w + gap)).floor() as usize)
+                        .max(1);
+                    let rows = targets.len().div_ceil(cols).max(1);
+                    let card_h = 44.0 + rows as f32 * (chip_h + 8.0) + 4.0;
+                    let card =
+                        RectF::new(self.content.x, self.row_y, self.content.w, card_h);
+                    draw_settings_card(self.c, card, 14.0, self.theme, 1.0);
+                    self.c.draw_text(
+                        title,
+                        RectF::new(card.x + 16.0, card.y + 10.0, card.w - 32.0, 20.0),
+                        12.8,
+                        TextWeight::SemiBold,
+                        self.theme.text,
+                        TextAlign::Left,
+                    );
+                    if targets.is_empty() {
+                        self.c.draw_text(
+                            "当前没有其他已连接的显示屏可作为联动目标",
+                            RectF::new(card.x + 16.0, card.y + 40.0, card.w - 32.0, 24.0),
+                            11.0,
+                            TextWeight::Normal,
+                            self.theme.text_muted,
+                            TextAlign::Left,
+                        );
+                    } else {
+                        for (index, (label, on, action)) in targets.iter().enumerate() {
+                            let row = index / cols;
+                            let col = index % cols;
+                            let rect = RectF::new(
+                                card.x + 16.0 + col as f32 * (chip_w + gap),
+                                card.y + 40.0 + row as f32 * (chip_h + 8.0),
+                                chip_w,
+                                chip_h,
+                            );
+                            draw_pill_button(
+                                self.c,
+                                rect,
+                                label,
+                                *on,
+                                self.hover_pos.is_some_and(|(x, y)| rect.contains(x, y)),
+                                self.theme,
+                            );
+                            self.hits.push((rect, SettingHit::Action(action.clone())));
+                        }
+                    }
+                    self.row_y = card.bottom() + 8.0;
                 }
 
                 fn add_choices(&mut self, title: &str, cur: &str, key: &'static str, opts: &[(&str, &str)]) {
@@ -2562,11 +2709,84 @@ impl SettingsView {
                     }
                 }
                 6 => {
+                    let stage_screens = super::stage_wall::stage_display_slots();
+                    let primary_monitor = stage_screens
+                        .first()
+                        .map(|slot| slot.rect)
+                        .unwrap_or_else(|| super::stage_wall::stage_display_targets().0);
                     fb.add_toggle("启用 AI 额度监控套件", "自动识别本机已登录 AGY / Codex / Claude / Copilot 额度，无需重复登录", cfg.ai_quota.enabled, "aiQuota.enabled");
                     fb.add_toggle("在菜单栏显示 AI 状态条", "点击展开完整 AI 监控浮窗", cfg.ai_quota.show_in_menu_bar, "aiQuota.showInMenuBar");
                     let ai_mode = if cfg.ai_quota.show_used_pct { "used" } else { "remaining" };
                     fb.add_choices("额度百分比显示模式", ai_mode, "aiQuota.displayMode", &[("显示剩余%", "remaining"), ("显示已用%", "used")]);
                     fb.add_toggle("在菜单栏显示台前调度入口", "一键打开 Stage Wall 实时窗口驾驶舱", cfg.stage_wall.show_in_menu_bar, "stageWall.showInMenuBar");
+                    for slot in &stage_screens {
+                        let monitor = slot.rect;
+                        fb.add_action(
+                            &format!(
+                                "台前模式 · {}（{}×{}）",
+                                slot.label,
+                                monitor.width(),
+                                monitor.height()
+                            ),
+                            if slot.is_primary {
+                                "只开关主屏；是否连锁启动其他屏由下方模式决定"
+                            } else {
+                                "只开关此屏；是否连锁启动其他屏由下方模式决定"
+                            },
+                            if slot.is_primary { "切换主屏" } else { "切换副屏" },
+                            AppAction::ToggleStageWallOn {
+                                monitor,
+                            },
+                        );
+                    }
+                    let chain_mode = cfg.stage_wall.effective_chain_mode();
+                    fb.add_choices(
+                        "连锁启动模式",
+                        chain_mode,
+                        "stageWall.chainMode",
+                        &[
+                            ("各屏独立", "independent"),
+                            ("主屏带动全部", "primary_all"),
+                            ("自定义规则", "custom"),
+                        ],
+                    );
+                    fb.add_note(match chain_mode {
+                        "primary_all" => {
+                            "主屏启动时同时打开全部副屏；单独启动副屏不会启动主屏或其他副屏。"
+                        }
+                        "custom" => {
+                            "按下方箭头规则启动：从被启动的屏出发逐级传递；环路只启动一次，中间屏已打开也不会截断后续联动。"
+                        }
+                        _ => "启动谁就只打开谁，不自动启动其他屏；每块屏仍可独立关闭。",
+                    });
+                    if chain_mode == "custom" {
+                        fb.add_action(
+                            "自定义连锁规则",
+                            "启动左列某屏时，沿规则同时打开右列已勾选的屏；再次点击可取消",
+                            "清空规则",
+                            AppAction::ResetStageChainRules,
+                        );
+                        for source in &stage_screens {
+                            let targets: Vec<(&str, bool, AppAction)> = stage_screens
+                                .iter()
+                                .filter(|target| target.id != source.id)
+                                .map(|target| {
+                                    (
+                                        target.label.as_str(),
+                                        cfg.stage_wall.has_chain_rule(&source.id, &target.id),
+                                        AppAction::ToggleStageChainRule {
+                                            from: source.id.clone(),
+                                            to: target.id.clone(),
+                                        },
+                                    )
+                                })
+                                .collect();
+                            fb.add_chain_targets(
+                                &format!("启动「{}」时，同时启动：", source.label),
+                                &targets,
+                            );
+                        }
+                    }
                     let focus_cols = if cfg.stage_wall.focus_columns == "double" { "double" } else { "single" };
                     fb.add_choices(
                         "聚焦右栏排布",
@@ -2588,13 +2808,70 @@ impl SettingsView {
                         "stageWall.focusHeroVertical",
                         &[("主窗在上", "top"), ("主窗在下", "bottom")],
                     );
-                    fb.add_toggle(
-                        "副屏也进入台前模式",
-                        "横屏可左右、竖屏可上下；卡片顶部可一键把窗口送到另一块屏",
-                        cfg.stage_wall.secondary_enabled,
-                        "stageWall.secondaryEnabled",
+                    let hud_vertical = if cfg.stage_wall.focus_hud_vertical == "bottom" {
+                        "bottom"
+                    } else {
+                        "top"
+                    };
+                    fb.add_choices(
+                        "主屏顶栏（时间）位置",
+                        hud_vertical,
+                        "stageWall.focusHudVertical",
+                        &[("上方", "top"), ("下方", "bottom")],
                     );
-
+                    let secondary_hud_vertical =
+                        if cfg.stage_wall.focus_secondary_hud_vertical == "bottom" {
+                            "bottom"
+                        } else {
+                            "top"
+                        };
+                    fb.add_choices(
+                        "副屏顶栏（时间）位置",
+                        secondary_hud_vertical,
+                        "stageWall.focusSecondaryHudVertical",
+                        &[("上方", "top"), ("下方", "bottom")],
+                    );
+                    let rail_vertical = if cfg.stage_wall.focus_rail_header_vertical == "bottom" {
+                        "bottom"
+                    } else {
+                        "top"
+                    };
+                    fb.add_choices(
+                        "主屏剩余窗口位置",
+                        rail_vertical,
+                        "stageWall.focusRailHeaderVertical",
+                        &[("上方", "top"), ("下方", "bottom")],
+                    );
+                    let secondary_rail_vertical =
+                        if cfg.stage_wall.focus_secondary_rail_header_vertical == "bottom" {
+                            "bottom"
+                        } else {
+                            "top"
+                        };
+                    fb.add_choices(
+                        "副屏剩余窗口位置",
+                        secondary_rail_vertical,
+                        "stageWall.focusSecondaryRailHeaderVertical",
+                        &[("上方", "top"), ("下方", "bottom")],
+                    );
+                    fb.add_toggle(
+                        "锁定横屏聚焦主窗大小",
+                        "先拖分隔条或标题栏「调大小」再锁定；锁定后宽度不可拖动，切换窗口也保持",
+                        cfg.stage_wall.focus_hero_width_locked,
+                        "stageWall.focusHeroWidthLocked",
+                    );
+                    fb.add_toggle(
+                        "锁定竖屏聚焦主窗大小",
+                        "先拖分隔条或标题栏「调大小」再锁定；锁定后高度不可拖动，切换窗口也保持",
+                        cfg.stage_wall.focus_hero_height_locked,
+                        "stageWall.focusHeroHeightLocked",
+                    );
+                    fb.add_action(
+                        "聚焦主窗大小",
+                        "清除手动调整与锁定，回到按内容比例自动适配",
+                        "恢复自动",
+                        AppAction::ResetStageFocusHeroSize,
+                    );
                     // API Relay / Official Billing Balance Manager
                     let hdr_y = fb.row_y + 4.0;
                     c.draw_text(
@@ -2613,11 +2890,11 @@ impl SettingsView {
                     draw_pill_button(c, b_add, "+ 添加中转站 / Key", true, hover_pos.is_some_and(|(x, y)| b_add.contains(x, y)), theme);
                     draw_pill_button(c, b_scan, "自动扫描环境变量", false, hover_pos.is_some_and(|(x, y)| b_scan.contains(x, y)), theme);
                     draw_pill_button(c, b_ref, "刷新余额", false, hover_pos.is_some_and(|(x, y)| b_ref.contains(x, y)), theme);
-                    draw_pill_button(c, b_stage, "打开台前驾驶舱", false, hover_pos.is_some_and(|(x, y)| b_stage.contains(x, y)), theme);
+                    draw_pill_button(c, b_stage, "切换主屏台前", false, hover_pos.is_some_and(|(x, y)| b_stage.contains(x, y)), theme);
                     fb.hits.push((b_add, SettingHit::Action(AppAction::OpenRelayEditor(None))));
                     fb.hits.push((b_scan, SettingHit::Action(AppAction::AutoDiscoverRelays)));
                     fb.hits.push((b_ref, SettingHit::Action(AppAction::RefreshAll)));
-                    fb.hits.push((b_stage, SettingHit::Action(AppAction::ToggleStageWall)));
+                    fb.hits.push((b_stage, SettingHit::Action(AppAction::ToggleStageWallOn { monitor: primary_monitor })));
 
                     let mut ry = btn_y + 38.0;
                     if cfg.ai_quota.relays.is_empty() {
@@ -3375,6 +3652,9 @@ mod tests {
     fn settings_search_matches_names_and_subtitles_case_insensitively() {
         assert_eq!(SettingsView::search_matches("AI"), vec![6, 11]);
         assert_eq!(SettingsView::search_matches("诊断"), vec![9]);
+        assert_eq!(SettingsView::search_matches("连锁启动"), vec![6]);
+        assert_eq!(SettingsView::search_matches("自定义规则"), vec![6]);
+        assert_eq!(SettingsView::search_matches("联动"), vec![6]);
         assert!(SettingsView::search_matches("没有这个页面").is_empty());
     }
 

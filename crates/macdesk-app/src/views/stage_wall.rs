@@ -11,11 +11,13 @@ use macdesk_gfx::theme::{Color, Theme};
 use macdesk_win32::dwm_thumb::{DwmThumbManager, ThumbSlot};
 use macdesk_win32::windows::{
     BackgroundChatApp, RealWindowSnapshot, StageMountOutcome, clear_stage_confined_slots,
-    focus_window, is_live_app_window, mount_real_window_in_stage, remove_stage_confined_slot,
-    restore_real_window_snapshot, scan_background_tray_chat_apps, set_stage_confined_slots,
-    snapshot_real_window, stage_tray_wake_chat, stage_tray_wake_keeps_icon_with_visible_window,
-    stage_tray_wake_rank, stage_window_is_mounted_in_slot, sync_stage_below_real_windows,
-    window_belongs_to_process, window_restore_rect,
+    focus_window, get_primary_monitor_rects, is_live_app_window, monitor_device_names,
+    mount_real_window_in_stage,
+    remove_stage_confined_slot, restore_real_window_snapshot, scan_background_tray_chat_apps,
+    secondary_monitor_rects, set_stage_confined_slots, snapshot_real_window, stage_tray_wake_chat,
+    stage_tray_wake_keeps_icon_with_visible_window, stage_tray_wake_rank,
+    stage_window_is_mounted_in_slot, sync_stage_below_real_windows, window_belongs_to_process,
+    window_restore_rect,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -61,6 +63,10 @@ enum CockpitHit {
     CardToggleReal(isize),
     CardSelectViewport(isize),
     CardTransfer(isize),
+    OpenLaunchpad,
+    FocusResizeHandle,
+    FocusResizeFromHeader,
+    ToggleFocusSizeLock,
 }
 
 struct StagePalette {
@@ -143,6 +149,44 @@ impl StagePalette {
     }
 }
 
+/// Focus mode keeps the action at the top-right unambiguous: a single close button replaces the
+/// old status/toggle pills ("主窗" on rail cards, "真窗中" on the hero).
+fn draw_focus_close_button(
+    c: &mut GlassCanvas<'_>,
+    hdr: RectF,
+    hwnd: isize,
+    hover_pos: Option<(f32, f32)>,
+    pal: &StagePalette,
+    hits: &mut Vec<(RectF, CockpitHit)>,
+) -> RectF {
+    let btn = RectF::new(hdr.right() - 32.0, hdr.cy() - 10.0, 24.0, 20.0);
+    let hovered = hover_pos.is_some_and(|(hx, hy)| btn.contains(hx, hy));
+    c.fill_rounded_rect(
+        btn,
+        9.0,
+        if hovered {
+            pal.red
+        } else {
+            pal.red.with_alpha(0.16)
+        },
+    );
+    c.stroke_rounded_rect(btn, 9.0, pal.red.with_alpha(0.55), 0.8);
+    c.draw_text(
+        "×",
+        btn,
+        13.0,
+        TextWeight::Bold,
+        if hovered {
+            Color::rgba(1.0, 1.0, 1.0, 0.98)
+        } else {
+            pal.red
+        },
+        TextAlign::Center,
+    );
+    hits.push((btn, CockpitHit::CardClose(hwnd)));
+    btn
+}
+
 fn category_sort_rank(cat: StageCategory) -> u8 {
     match cat {
         StageCategory::Ai => 0,
@@ -168,7 +212,31 @@ pub struct FocusLayout {
     pub columns: usize,
 }
 
+/// Optional Focus-mode layout choices that come from the user configuration. The default
+/// keeps the historical content-derived geometry exactly as before.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct FocusLayoutOptions {
+    hero_side_right: bool,
+    hero_bottom: bool,
+    /// Dock the "remaining windows" header (and the cards next to it) to the bottom of the rail.
+    rail_header_bottom: bool,
+    /// User-adjusted hero extent in logical pixels: width on landscape, height on portrait.
+    /// `None` restores the automatic content-derived size.
+    hero_extent: Option<f32>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FocusResizeDrag {
+    portrait: bool,
+    /// Drag started from the hero-header "调大小" button (relative delta) instead of the
+    /// boundary grip (absolute pointer position).
+    from_header: bool,
+    start_pointer: (f32, f32),
+    start_extent: f32,
+}
+
 const FOCUS_DEFAULT_ASPECT: f32 = 16.0 / 9.0;
+const FOCUS_HERO_GAP: f32 = 14.0;
 const FOCUS_RAIL_HEADER_H: f32 = 24.0;
 const FOCUS_RAIL_HEADER_GAP: f32 = 6.0;
 const FOCUS_RAIL_GAP: f32 = 10.0;
@@ -181,6 +249,85 @@ const FOCUS_SINGLE_MAX_VISIBLE: usize = 7;
 const FOCUS_GRID_MAX_ROWS: usize = 7;
 const FOCUS_SIDE_HEADER_H: f32 = 28.0;
 const FOCUS_SIDE_VP_PAD: f32 = 5.0;
+const FOCUS_HUD_TOP_PAD: f32 = 12.0;
+const FOCUS_HUD_H: f32 = 46.0;
+const FOCUS_HUD_SUB_GAP: f32 = 7.0;
+const FOCUS_SUB_H: f32 = 28.0;
+const FOCUS_HUD_AREA_GAP: f32 = 10.0;
+const FOCUS_AREA_SIDE_PAD: f32 = 16.0;
+const FOCUS_AREA_BOTTOM_MARGIN: f32 = 14.0;
+
+/// Shared Focus-mode chrome geometry. `hud_bottom` moves the whole time/status HUD plus its
+/// sub-bar (search, launch, auto-arrange) to the bottom edge and mirrors the workspace margins,
+/// so the main window and the remaining-window rail can use the freed top area.
+fn stage_chrome_geometry(
+    log_w: f32,
+    log_h: f32,
+    focus_mode: bool,
+    hud_bottom: bool,
+) -> (f32, f32, RectF) {
+    let chrome_h = FOCUS_HUD_H + FOCUS_HUD_SUB_GAP + FOCUS_SUB_H;
+    if focus_mode && hud_bottom {
+        let hud_top = log_h - FOCUS_HUD_TOP_PAD - chrome_h;
+        let sub_y = hud_top + FOCUS_HUD_H + FOCUS_HUD_SUB_GAP;
+        let area = RectF::new(
+            FOCUS_AREA_SIDE_PAD,
+            FOCUS_AREA_BOTTOM_MARGIN,
+            (log_w - FOCUS_AREA_SIDE_PAD * 2.0).max(0.0),
+            (hud_top - FOCUS_HUD_AREA_GAP - FOCUS_AREA_BOTTOM_MARGIN).max(220.0),
+        );
+        (hud_top, sub_y, area)
+    } else {
+        let hud_top = FOCUS_HUD_TOP_PAD;
+        let sub_y = hud_top + FOCUS_HUD_H + FOCUS_HUD_SUB_GAP;
+        let area = RectF::new(
+            FOCUS_AREA_SIDE_PAD,
+            sub_y + FOCUS_SUB_H + FOCUS_HUD_AREA_GAP,
+            (log_w - FOCUS_AREA_SIDE_PAD * 2.0).max(0.0),
+            (log_h
+                - (sub_y + FOCUS_SUB_H + FOCUS_HUD_AREA_GAP + FOCUS_AREA_BOTTOM_MARGIN))
+                .max(220.0),
+        );
+        (hud_top, sub_y, area)
+    }
+}
+
+/// Safe bounds for a user-adjusted Focus hero size. They keep the remaining-window rail usable
+/// while allowing a much wider range than the automatic aspect-derived layout.
+fn manual_focus_hero_bounds(area: RectF, portrait: bool) -> (f32, f32) {
+    if portrait {
+        let min_h = (area.h * 0.18).max(160.0).min((area.h - 1.0).max(1.0));
+        let max_h = (area.h - FOCUS_HERO_GAP - FOCUS_RAIL_HEADER_H - FOCUS_RAIL_HEADER_GAP - 112.0)
+            .max(min_h)
+            .min(area.h);
+        (min_h, max_h)
+    } else {
+        let usable_w = (area.w - FOCUS_HERO_GAP).max(1.0);
+        let min_rail = FOCUS_MIN_CARD_W.min(usable_w * 0.45);
+        let min_w = (usable_w * 0.30)
+            .max(360.0)
+            .min((usable_w - min_rail).max(1.0));
+        let max_w = (usable_w - min_rail).max(min_w);
+        (min_w, max_w)
+    }
+}
+
+fn clamp_manual_focus_hero_extent(area: RectF, portrait: bool, extent: f32) -> f32 {
+    let (lo, hi) = manual_focus_hero_bounds(area, portrait);
+    if extent.is_finite() {
+        extent.clamp(lo, hi)
+    } else {
+        (lo + hi) * 0.5
+    }
+}
+
+fn sanitize_focus_hero_ratio(ratio: f32) -> f32 {
+    if ratio.is_finite() && ratio > 0.0 {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
 /// Content aspect ratio (`w / h`) of a real window, used to size Focus-mode rail cards so
 /// DWM live thumbnails are not letterboxed inside a much wider slot. Falls back to 16:9 for
 /// minimized/uninitialized windows whose saved rect is unusable.
@@ -251,9 +398,7 @@ fn compute_focus_layout_columns(
     )
 }
 
-/// Full Focus geometry: landscape workspaces use a left/right hero+rail split (`hero_side_right`
-/// mirrors it), portrait workspaces (e.g. vertical secondary monitors) switch to a vertical
-/// hero + two-column grid. `hero_bottom` chooses whether that portrait hero sits below the grid.
+/// Full Focus geometry wrapper kept for existing callers/tests (automatic size, top header).
 fn compute_focus_layout_full(
     area: RectF,
     side_aspects: &[f32],
@@ -263,8 +408,34 @@ fn compute_focus_layout_full(
     hero_bottom: bool,
     hero_aspect: f32,
 ) -> FocusLayout {
+    compute_focus_layout_ext(
+        area,
+        side_aspects,
+        rail_offset,
+        requested_columns,
+        hero_aspect,
+        FocusLayoutOptions {
+            hero_side_right,
+            hero_bottom,
+            ..Default::default()
+        },
+    )
+}
+
+/// Full Focus geometry: landscape workspaces use a left/right hero+rail split (`hero_side_right`
+/// mirrors it), portrait workspaces (e.g. vertical secondary monitors) switch to a vertical
+/// hero + two-column grid. `hero_bottom` chooses whether that portrait hero sits below the grid.
+/// `opts` additionally carries the user-adjustable hero extent and the rail docking side.
+fn compute_focus_layout_ext(
+    area: RectF,
+    side_aspects: &[f32],
+    rail_offset: usize,
+    requested_columns: usize,
+    hero_aspect: f32,
+    opts: FocusLayoutOptions,
+) -> FocusLayout {
     let remaining_count = side_aspects.len();
-    if remaining_count == 0 {
+    if remaining_count == 0 && opts.hero_extent.is_none() {
         return FocusLayout {
             hero_rect: area,
             rail_header_rect: None,
@@ -281,17 +452,21 @@ fn compute_focus_layout_full(
             side_aspects,
             rail_offset,
             hero_aspect,
-            hero_bottom,
+            opts,
         );
     }
-    let gap = 14.0f32;
+    let gap = FOCUS_HERO_GAP;
     let usable_w = (area.w - gap).max(0.0);
-    let rail_h = (area.h - FOCUS_RAIL_HEADER_H - FOCUS_RAIL_HEADER_GAP).max(112.0);
     let aspect = median_aspect(side_aspects);
     let min_h_for_width = FOCUS_SIDE_HEADER_H
         + 2.0 * FOCUS_SIDE_VP_PAD
         + ((FOCUS_MIN_CARD_W - 2.0 * FOCUS_SIDE_VP_PAD) / aspect).max(0.0);
     let height_cap = FOCUS_MAX_CARD_H.max(min_h_for_width);
+    let rail_h = (area.h - FOCUS_RAIL_HEADER_H - FOCUS_RAIL_HEADER_GAP).max(112.0);
+    let manual_hero_w = opts
+        .hero_extent
+        .map(|e| clamp_manual_focus_hero_extent(area, false, e));
+    let manual_rail_w = manual_hero_w.map(|hw| (usable_w - hw).max(0.0));
 
     // Tall content needs fewer rows so each card can stay at least FOCUS_MIN_CARD_W wide;
     // scrolling covers the rest. Landscape 16:9 still fits 7 rows on a 1440p workspace.
@@ -300,7 +475,10 @@ fn compute_focus_layout_full(
         .floor() as usize)
         .clamp(2, FOCUS_SINGLE_MAX_VISIBLE);
     let two_col_min_rail = 2.0 * FOCUS_MIN_CARD_W + FOCUS_COLUMN_GAP;
-    let two_col_available = usable_w * FOCUS_RAIL_MAX_FRACTION >= two_col_min_rail;
+    let two_col_available = manual_rail_w.map_or(
+        usable_w * FOCUS_RAIL_MAX_FRACTION >= two_col_min_rail,
+        |rw| rw >= two_col_min_rail,
+    );
     let columns = if two_col_available
         && (requested_columns == 2
             || (requested_columns == 0 && remaining_count > single_capacity))
@@ -350,7 +528,7 @@ fn compute_focus_layout_full(
         (capacity, shown, card_h, ideal_w, min_rail, max_rail)
     };
 
-    let rail_w = ideal_rail_w.clamp(min_rail, max_rail);
+    let rail_w = manual_rail_w.unwrap_or_else(|| ideal_rail_w.clamp(min_rail, max_rail));
     let card_w = if columns == 2 {
         ((rail_w - FOCUS_COLUMN_GAP) * 0.5).floor()
     } else {
@@ -362,23 +540,51 @@ fn compute_focus_layout_full(
         rail_w
     };
     let clamped_offset = rail_offset.min(remaining_count.saturating_sub(shown));
-    let hero_w = (area.w - gap - rail_w).max(0.0);
-    let (hero_x, side_x) = if hero_side_right {
+    let hero_w = (usable_w - rail_w).max(0.0);
+    let (hero_x, side_x) = if opts.hero_side_right {
         (area.x + area.w - hero_w, area.x)
     } else {
         (area.x, area.x + hero_w + gap)
     };
     let hero_rect = RectF::new(hero_x, area.y, hero_w, area.h);
-    let rail_header_rect = Some(RectF::new(side_x, area.y, rail_w, FOCUS_RAIL_HEADER_H));
-    let rail_y = area.y + FOCUS_RAIL_HEADER_H + FOCUS_RAIL_HEADER_GAP;
+    if remaining_count == 0 {
+        return FocusLayout {
+            hero_rect,
+            rail_header_rect: None,
+            side_rects: Vec::new(),
+            rail_offset: 0,
+            max_visible_side: 0,
+            rail_total: 0,
+            columns: 1,
+        };
+    }
+    let header_y = if opts.rail_header_bottom {
+        area.y + area.h - FOCUS_RAIL_HEADER_H
+    } else {
+        area.y
+    };
+    let rail_header_rect = Some(RectF::new(side_x, header_y, rail_w, FOCUS_RAIL_HEADER_H));
+    // Dock the card rows to the same side as their header. With the header at the bottom the
+    // first row sits just above it and later rows grow upward, so existing cards never move
+    // when a new window fills a free slot (same frozen-template invariant as the top case).
+    let first_row_y = if opts.rail_header_bottom {
+        header_y - FOCUS_RAIL_HEADER_GAP - card_h
+    } else {
+        area.y + FOCUS_RAIL_HEADER_H + FOCUS_RAIL_HEADER_GAP
+    };
 
     let mut side_rects = Vec::with_capacity(shown);
     for i in 0..shown {
         let row = i / columns;
         let col = i % columns;
+        let y = if opts.rail_header_bottom {
+            first_row_y - row as f32 * (card_h + FOCUS_RAIL_GAP)
+        } else {
+            first_row_y + row as f32 * (card_h + FOCUS_RAIL_GAP)
+        };
         side_rects.push(RectF::new(
             side_x + col as f32 * (card_w + FOCUS_COLUMN_GAP),
-            rail_y + row as f32 * (card_h + FOCUS_RAIL_GAP),
+            y,
             card_w,
             card_h,
         ));
@@ -395,47 +601,64 @@ fn compute_focus_layout_full(
     }
 }
 
-/// Portrait Focus: hero spans the width (height follows its content aspect within sane bounds);
-/// remaining windows fill a two-column grid above or below it and scroll by rows once full.
+/// Portrait Focus: hero spans the width (height follows its content aspect within sane bounds,
+/// or the user-adjusted extent); remaining windows fill a two-column grid above or below it and
+/// scroll by rows once full. The rail header and its card grid dock to the top or bottom of the
+/// rail region independently of where the hero sits.
 fn compute_focus_layout_portrait(
     area: RectF,
     side_aspects: &[f32],
     rail_offset: usize,
     hero_aspect: f32,
-    hero_bottom: bool,
+    opts: FocusLayoutOptions,
 ) -> FocusLayout {
     let remaining_count = side_aspects.len();
-    let gap = 14.0f32;
+    let gap = FOCUS_HERO_GAP;
     let aspect = median_aspect(side_aspects);
     let hero_aspect = if hero_aspect.is_finite() && hero_aspect > 0.0 {
         hero_aspect.clamp(0.35, 5.0)
     } else {
         FOCUS_DEFAULT_ASPECT
     };
-    let max_hero_h = (area.h - gap - FOCUS_RAIL_HEADER_H - FOCUS_RAIL_HEADER_GAP - 112.0)
-        .max(120.0)
-        .min(area.h);
-    let lo = (area.h * 0.25).min(max_hero_h);
-    let hi = (area.h * 0.62).min(max_hero_h).max(lo);
-    let hero_h = (area.w / hero_aspect).clamp(lo, hi);
-    let rail_h = (area.h - hero_h - gap - FOCUS_RAIL_HEADER_H - FOCUS_RAIL_HEADER_GAP)
-        .max(88.0);
-    let (hero_rect, rail_header_rect, rail_y) = if hero_bottom {
-        let header_y = area.y;
-        let rail_y = header_y + FOCUS_RAIL_HEADER_H + FOCUS_RAIL_HEADER_GAP;
-        (
-            RectF::new(area.x, area.bottom() - hero_h, area.w, hero_h),
-            RectF::new(area.x, header_y, area.w, FOCUS_RAIL_HEADER_H),
-            rail_y,
-        )
-    } else {
-        let rail_top = area.y + hero_h + gap;
-        (
-            RectF::new(area.x, area.y, area.w, hero_h),
-            RectF::new(area.x, rail_top, area.w, FOCUS_RAIL_HEADER_H),
-            rail_top + FOCUS_RAIL_HEADER_H + FOCUS_RAIL_HEADER_GAP,
-        )
+    let hero_h = match opts.hero_extent {
+        Some(extent) => clamp_manual_focus_hero_extent(area, true, extent),
+        None => {
+            let max_hero_h = (area.h - gap - FOCUS_RAIL_HEADER_H - FOCUS_RAIL_HEADER_GAP - 112.0)
+                .max(120.0)
+                .min(area.h);
+            let lo = (area.h * 0.25).min(max_hero_h);
+            let hi = (area.h * 0.62).min(max_hero_h).max(lo);
+            (area.w / hero_aspect).clamp(lo, hi)
+        }
     };
+    let hero_rect = if opts.hero_bottom {
+        RectF::new(area.x, area.bottom() - hero_h, area.w, hero_h)
+    } else {
+        RectF::new(area.x, area.y, area.w, hero_h)
+    };
+    if remaining_count == 0 {
+        return FocusLayout {
+            hero_rect,
+            rail_header_rect: None,
+            side_rects: Vec::new(),
+            rail_offset: 0,
+            max_visible_side: 0,
+            rail_total: 0,
+            columns: 2,
+        };
+    }
+    let rail_h = (area.h - hero_h - gap - FOCUS_RAIL_HEADER_H - FOCUS_RAIL_HEADER_GAP).max(88.0);
+    let (rail_top, rail_bottom) = if opts.hero_bottom {
+        (area.y, hero_rect.y - gap)
+    } else {
+        (hero_rect.bottom() + gap, area.bottom())
+    };
+    let header_y = if opts.rail_header_bottom {
+        rail_bottom - FOCUS_RAIL_HEADER_H
+    } else {
+        rail_top
+    };
+    let rail_header_rect = RectF::new(area.x, header_y, area.w, FOCUS_RAIL_HEADER_H);
     let columns = 2usize;
     let card_w = ((area.w - FOCUS_COLUMN_GAP) / 2.0).floor().max(1.0);
     let vp_w = (card_w - 2.0 * FOCUS_SIDE_VP_PAD).max(48.0);
@@ -446,13 +669,23 @@ fn compute_focus_layout_portrait(
     let capacity = rows_fit * columns;
     let shown = remaining_count.min(capacity);
     let clamped_offset = rail_offset.min(remaining_count.saturating_sub(shown));
+    let first_row_y = if opts.rail_header_bottom {
+        header_y - FOCUS_RAIL_HEADER_GAP - card_h
+    } else {
+        header_y + FOCUS_RAIL_HEADER_H + FOCUS_RAIL_HEADER_GAP
+    };
     let mut side_rects = Vec::with_capacity(shown);
     for i in 0..shown {
         let row = i / columns;
         let col = i % columns;
+        let y = if opts.rail_header_bottom {
+            first_row_y - row as f32 * (card_h + FOCUS_RAIL_GAP)
+        } else {
+            first_row_y + row as f32 * (card_h + FOCUS_RAIL_GAP)
+        };
         side_rects.push(RectF::new(
             area.x + col as f32 * (card_w + FOCUS_COLUMN_GAP),
-            rail_y + row as f32 * (card_h + FOCUS_RAIL_GAP),
+            y,
             card_w,
             card_h,
         ));
@@ -482,13 +715,18 @@ struct FocusLayoutTemplate {
     rail_header_rect: RectF,
     rail_x: f32,
     rail_y: f32,
+    /// When true, rows grow upward from `rail_y` (rail header docked at the bottom).
+    rows_up: bool,
     card_w: f32,
     card_h: f32,
     columns: usize,
     capacity: usize,
+    hero_extent: Option<f32>,
+    rail_header_bottom: bool,
 }
 
 impl FocusLayoutTemplate {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn build(
         area: RectF,
         side_aspects: &[f32],
@@ -497,14 +735,33 @@ impl FocusLayoutTemplate {
         hero_side_right: bool,
         hero_bottom: bool,
     ) -> Option<Self> {
-        let fl = compute_focus_layout_full(
+        Self::build_with_options(
+            area,
+            side_aspects,
+            requested_columns,
+            hero_aspect,
+            FocusLayoutOptions {
+                hero_side_right,
+                hero_bottom,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn build_with_options(
+        area: RectF,
+        side_aspects: &[f32],
+        requested_columns: usize,
+        hero_aspect: f32,
+        opts: FocusLayoutOptions,
+    ) -> Option<Self> {
+        let fl = compute_focus_layout_ext(
             area,
             side_aspects,
             0,
             requested_columns,
-            hero_side_right,
-            hero_bottom,
             hero_aspect,
+            opts,
         );
         let first = *fl.side_rects.first()?;
         let header = fl.rail_header_rect?;
@@ -527,11 +784,14 @@ impl FocusLayoutTemplate {
             hero_rect: fl.hero_rect,
             rail_header_rect: header,
             rail_x: header.x,
-            rail_y: header.y + FOCUS_RAIL_HEADER_H + FOCUS_RAIL_HEADER_GAP,
+            rail_y: first.y,
+            rows_up: opts.rail_header_bottom,
             card_w: first.w,
             card_h: first.h,
             columns,
             capacity,
+            hero_extent: opts.hero_extent,
+            rail_header_bottom: opts.rail_header_bottom,
         })
     }
 
@@ -542,6 +802,15 @@ impl FocusLayoutTemplate {
             && (self.area_h - area.h).abs() < 0.01
     }
 
+    fn matches_options(&self, opts: FocusLayoutOptions) -> bool {
+        self.rail_header_bottom == opts.rail_header_bottom
+            && match (self.hero_extent, opts.hero_extent) {
+                (None, None) => true,
+                (Some(a), Some(b)) => (a - b).abs() < 0.01,
+                _ => false,
+            }
+    }
+
     fn layout(&self, remaining_count: usize, rail_offset: usize) -> FocusLayout {
         let shown = remaining_count.min(self.capacity);
         let clamped_offset = rail_offset.min(remaining_count.saturating_sub(shown));
@@ -549,9 +818,14 @@ impl FocusLayoutTemplate {
         for i in 0..shown {
             let row = i / self.columns;
             let col = i % self.columns;
+            let y = if self.rows_up {
+                self.rail_y - row as f32 * (self.card_h + FOCUS_RAIL_GAP)
+            } else {
+                self.rail_y + row as f32 * (self.card_h + FOCUS_RAIL_GAP)
+            };
             side_rects.push(RectF::new(
                 self.rail_x + col as f32 * (self.card_w + FOCUS_COLUMN_GAP),
-                self.rail_y + row as f32 * (self.card_h + FOCUS_RAIL_GAP),
+                y,
                 self.card_w,
                 self.card_h,
             ));
@@ -669,10 +943,145 @@ fn stage_owner_for_monitor(monitor: ScreenRect) -> usize {
     (((x << 32) | y).wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize) | 1
 }
 
-fn rect_center_on_monitor(rect: ScreenRect, monitor: ScreenRect) -> bool {
-    let cx = rect.left + rect.width() / 2;
-    let cy = rect.top + rect.height() / 2;
-    cx >= monitor.left && cx < monitor.right && cy >= monitor.top && cy < monitor.bottom
+fn rect_overlap_area(a: ScreenRect, b: ScreenRect) -> i64 {
+    let w = a.right.min(b.right) - a.left.max(b.left);
+    let h = a.bottom.min(b.bottom) - a.top.max(b.top);
+    if w <= 0 || h <= 0 {
+        0
+    } else {
+        i64::from(w) * i64::from(h)
+    }
+}
+
+/// Assigns a window by the part of it that is actually visible on a monitor. A window dragged
+/// towards the right/top edge can keep its centre outside every monitor while a substantial
+/// portion of it is still on-screen; centre-only ownership used to make such windows disappear
+/// from every Stage Wall when multi-display mode was enabled.
+///
+/// Equal overlaps break the tie by the centre distance to each monitor, then by stable monitor
+/// order, so every cockpit agrees on exactly one owner for a straddling window.
+fn best_visible_monitor(rect: ScreenRect, monitors: &[ScreenRect]) -> Option<usize> {
+    let cx = i64::from(rect.left) + i64::from(rect.width()) / 2;
+    let cy = i64::from(rect.top) + i64::from(rect.height()) / 2;
+    monitors
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, monitor)| {
+            let area = rect_overlap_area(rect, *monitor);
+            if area == 0 {
+                return None;
+            }
+            let mx = i64::from(monitor.left) + i64::from(monitor.width()) / 2;
+            let my = i64::from(monitor.top) + i64::from(monitor.height()) / 2;
+            let dx = cx - mx;
+            let dy = cy - my;
+            Some((idx, area, dx * dx + dy * dy))
+        })
+        .max_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| b.0.cmp(&a.0))
+        })
+        .map(|(idx, _, _)| idx)
+}
+
+/// Smallest row-aligned rail offset that reveals `last_new`, or `current` when it is already in
+/// the viewport. Used only when a newly discovered window would otherwise sit below the fold.
+fn focus_offset_to_reveal(
+    current: usize,
+    last_new: usize,
+    shown: usize,
+    columns: usize,
+    total: usize,
+) -> usize {
+    if shown == 0 || last_new < current.saturating_add(shown) {
+        return current;
+    }
+    let step = columns.max(1);
+    let want = last_new + 1 - shown;
+    let max_offset = total.saturating_sub(shown);
+    ((want + step - 1) / step * step).min(max_offset)
+}
+
+/// One physical display as Stage Wall sees it. `id` is stable across resolution moves on the
+/// same display output and is the key persisted in custom chain rules; `label` is the live
+/// per-arrangement name shown in Settings (主屏 / 副屏 N).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StageDisplaySlot {
+    pub rect: ScreenRect,
+    pub id: String,
+    pub label: String,
+    pub is_primary: bool,
+}
+
+/// Enumerates display slots (primary first, then sorted secondaries) and assigns each a stable
+/// Windows display-source id, with deterministic slot fallbacks if Windows ever omits a name.
+pub fn stage_display_slots() -> Vec<StageDisplaySlot> {
+    let (primary, secondaries) = stage_display_targets();
+    let devices = monitor_device_names();
+    let mut used = HashSet::<String>::new();
+    let mut slots = Vec::with_capacity(secondaries.len() + 1);
+    for (index, (rect, is_primary, label)) in std::iter::once((primary, true, "主屏".to_string()))
+        .chain(
+            secondaries
+                .into_iter()
+                .enumerate()
+                .map(|(i, rect)| (rect, false, format!("副屏 {}", i + 1))),
+        )
+        .enumerate()
+    {
+        let device = devices
+            .iter()
+            .find(|(candidate, _)| *candidate == rect)
+            .map(|(_, name)| name.trim().trim_end_matches('\0').to_string())
+            .filter(|name| !name.is_empty());
+        let preferred = device.map_or_else(
+            || {
+                if is_primary {
+                    "slot:primary".to_string()
+                } else {
+                    format!("slot:secondary:{}", index)
+                }
+            },
+            |name| format!("display:{name}"),
+        );
+        let id = if used.insert(preferred.clone()) {
+            preferred
+        } else {
+            format!("slot:{index}")
+        };
+        used.insert(id.clone());
+        slots.push(StageDisplaySlot {
+            rect,
+            id,
+            label,
+            is_primary,
+        });
+    }
+    slots
+}
+
+/// Physical display targets for independent Stage Wall launch controls.
+pub fn stage_display_targets() -> (ScreenRect, Vec<ScreenRect>) {
+    let (primary, _) = get_primary_monitor_rects();
+    let mut secondaries: Vec<ScreenRect> = secondary_monitor_rects(false, false)
+        .into_iter()
+        .map(|(rect, _)| rect)
+        .filter(|rect| *rect != primary)
+        .collect();
+    secondaries.sort_by_key(|m| (m.left, m.top, m.right, m.bottom));
+    secondaries.dedup();
+    (primary, secondaries)
+}
+
+/// Physical monitor rectangles as Stage Wall sees them (primary first, then secondaries).
+/// Queried once per window-list reduction instead of once per card.
+fn stage_monitor_rects() -> Vec<ScreenRect> {
+    let (primary, secondaries) = stage_display_targets();
+    let mut monitors = Vec::with_capacity(secondaries.len() + 1);
+    monitors.push(primary);
+    monitors.extend(secondaries);
+    monitors
 }
 
 /// Full-Screen Cosmic Starry Multi-Window Live-Interactive Cockpit ("台前驾驶舱"):
@@ -744,6 +1153,15 @@ pub struct StageWallView {
     focus_double_columns: bool,
     focus_hero_right: bool,
     focus_hero_bottom: bool,
+    focus_hud_bottom: bool,
+    focus_rail_header_bottom: bool,
+    focus_hero_width_ratio: f32,
+    focus_hero_height_ratio: f32,
+    focus_hero_width_locked: bool,
+    focus_hero_height_locked: bool,
+    focus_resize_drag: Option<FocusResizeDrag>,
+    /// Hit rect of the boundary resize grip from the last render (double-click resets auto size).
+    focus_grip_hit: Option<RectF>,
     pinned_order: Vec<isize>,
     /// Session-frozen window order so clicking real windows never re-sorts or swaps columns!
     session_order: Vec<isize>,
@@ -939,6 +1357,14 @@ impl StageWallView {
             focus_double_columns: false,
             focus_hero_right: false,
             focus_hero_bottom: false,
+            focus_hud_bottom: false,
+            focus_rail_header_bottom: false,
+            focus_hero_width_ratio: 0.0,
+            focus_hero_height_ratio: 0.0,
+            focus_hero_width_locked: false,
+            focus_hero_height_locked: false,
+            focus_resize_drag: None,
+            focus_grip_hit: None,
             pinned_order: Vec::new(),
             session_order: Vec::new(),
             cropped_hwnds: HashSet::new(),
@@ -964,18 +1390,26 @@ impl StageWallView {
         }
     }
 
-    pub fn toggle(&mut self, cfg: &MacDeskConfig) {
-        if self.open {
-            self.close();
-        } else {
-            self.open_with_config(cfg);
-        }
-    }
-
     pub fn open_with_config(&mut self, cfg: &MacDeskConfig) {
         self.focus_double_columns = cfg.stage_wall.focus_columns == "double";
         self.focus_hero_right = cfg.stage_wall.focus_hero_side == "right";
         self.focus_hero_bottom = cfg.stage_wall.focus_hero_vertical == "bottom";
+        self.focus_hud_bottom = if self.secondary {
+            cfg.stage_wall.focus_secondary_hud_vertical == "bottom"
+        } else {
+            cfg.stage_wall.focus_hud_vertical == "bottom"
+        };
+        self.focus_rail_header_bottom = if self.secondary {
+            cfg.stage_wall.focus_secondary_rail_header_vertical == "bottom"
+        } else {
+            cfg.stage_wall.focus_rail_header_vertical == "bottom"
+        };
+        self.focus_hero_width_ratio = sanitize_focus_hero_ratio(cfg.stage_wall.focus_hero_width_ratio);
+        self.focus_hero_height_ratio = sanitize_focus_hero_ratio(cfg.stage_wall.focus_hero_height_ratio);
+        self.focus_hero_width_locked = cfg.stage_wall.focus_hero_width_locked;
+        self.focus_hero_height_locked = cfg.stage_wall.focus_hero_height_locked;
+        self.focus_resize_drag = None;
+        self.focus_grip_hit = None;
         self.layout_mode = match cfg.stage_wall.default_mode.as_str() {
             "focus" => CockpitLayoutMode::Focus,
             "strip" => CockpitLayoutMode::Strip,
@@ -1110,18 +1544,24 @@ impl StageWallView {
         if self.handoff_out.is_empty() {
             return;
         }
-        let monitor = self.monitor_rect();
-        self.handoff_out.retain(|hwnd| {
-            // A post-move snapshot can briefly omit a DWM-cloaked/minimized window because
-            // SetWindowPlacement is asynchronous. That is not proof it belongs to the source:
-            // keep suppressing it until a snapshot actually places it on the destination
-            // monitor. Otherwise a lagging scan still showing the old rect lets the source
-            // cockpit re-adopt the window and snap it back mid-transfer.
-            let Some(win) = snap.windows.iter().find(|w| w.hwnd == *hwnd) else {
-                return true;
-            };
-            win.rect.is_none_or(|rect| rect_center_on_monitor(rect, monitor))
-        });
+        let monitors = stage_monitor_rects();
+        let still_on_source: HashSet<isize> = self
+            .handoff_out
+            .iter()
+            .copied()
+            .filter(|hwnd| {
+                // A post-move snapshot can briefly omit a DWM-cloaked/minimized window because
+                // SetWindowPlacement is asynchronous. That is not proof it belongs to the source:
+                // keep suppressing it until a snapshot actually places it on the destination
+                // monitor. Otherwise a lagging scan still showing the old rect lets the source
+                // cockpit re-adopt the window and snap it back mid-transfer.
+                let Some(win) = snap.windows.iter().find(|w| w.hwnd == *hwnd) else {
+                    return true;
+                };
+                self.window_on_this_monitor(win, &monitors)
+            })
+            .collect();
+        self.handoff_out.retain(|hwnd| still_on_source.contains(hwnd));
     }
 
     pub fn tick(&mut self) {
@@ -1311,36 +1751,48 @@ impl StageWallView {
 
     /// Stage Wall lists real desktop windows only. Background tray-only apps (hidden
     /// HWNDs or tray icons without a window) stay in the system tray and never become cards.
-    fn window_on_this_monitor(&self, win: &WindowInfo) -> bool {
+    ///
+    /// Ownership uses the monitor with the largest visible intersection instead of requiring the
+    /// window centre to be inside one monitor. This keeps edge-dragged and partially off-screen
+    /// windows in exactly one cockpit; zero-overlap ghost windows still stay out of every wall.
+    fn window_on_this_monitor(&self, win: &WindowInfo, monitors: &[ScreenRect]) -> bool {
         if !self.filter_to_monitor {
             return true;
         }
-        let monitor = self.monitor_rect();
-        if let Some(rect) = win.rect {
-            if rect_center_on_monitor(rect, monitor) {
-                return true;
+        let target = if self.secondary {
+            monitors
+                .iter()
+                .position(|monitor| *monitor == self.monitor_rect())
+        } else {
+            Some(0)
+        };
+        // Minimized windows are parked off-screen; their restore placement is the only
+        // trustworthy monitor owner. Only fall back to the primary wall when Windows
+        // cannot supply a usable rectangle at all.
+        let rect = if win.minimized {
+            window_restore_rect(win.hwnd)
+        } else {
+            win.rect
+        };
+        match rect {
+            Some(rect) => {
+                best_visible_monitor(rect, monitors).is_some_and(|owner| Some(owner) == target)
             }
+            None => !self.secondary && (win.minimized || win.rect.is_none()),
         }
-        if win.minimized {
-            // Minimized windows are parked off-screen; their restore placement is the only
-            // trustworthy monitor owner. Only fall back to the primary wall when Windows
-            // cannot supply a restore rectangle at all.
-            if let Some(restore_rect) = window_restore_rect(win.hwnd) {
-                return rect_center_on_monitor(restore_rect, monitor);
-            }
-            return !self.secondary;
-        }
-        win.rect.is_none() && !self.secondary
     }
 
     fn combined_windows(&self, snap: &AppSnapshot) -> Vec<WindowInfo> {
+        let monitors = self.filter_to_monitor.then(stage_monitor_rects);
         let mut seen_hwnds: HashSet<isize> = HashSet::with_capacity(snap.windows.len());
         snap.windows
             .iter()
             .filter(|w| {
                 w.hwnd != self.win.hwnd_isize()
                     && !self.handoff_out.contains(&w.hwnd)
-                    && self.window_on_this_monitor(w)
+                    && monitors.as_deref().is_none_or(|monitors| {
+                        self.window_on_this_monitor(w, monitors)
+                    })
                     && seen_hwnds.insert(w.hwnd)
             })
             .cloned()
@@ -1399,6 +1851,9 @@ impl StageWallView {
         self.last_bg_chat_scan_at = None;
         self.focus_rail_offset = 0;
         self.focus_template = None;
+        if self.focus_resize_drag.take().is_some() {
+            self.win.release_capture();
+        }
         self.open = false;
         self.search_focused = false;
         self.ime_preedit.clear();
@@ -1411,6 +1866,15 @@ impl StageWallView {
         self.win.set_no_raise_on_click(false);
         self.win.hide_and_release();
         self.dirty = false;
+    }
+
+    /// Ask the controller to close this cockpit only. Keeping the request idempotent avoids a
+    /// double-clicked close button closing and immediately re-opening the cockpit.
+    fn request_close(&self, actions: &mut Vec<AppAction>) {
+        actions.push(AppAction::CloseStageWall {
+            monitor: self.monitor_rect(),
+            secondary: self.secondary,
+        });
     }
 
     pub fn update_screen_metrics(&mut self, screen_w: i32, screen_h: i32) {
@@ -1532,6 +1996,26 @@ impl StageWallView {
 
     /// Returns the Focus layout for the current frozen window order. Existing template geometry
     /// stays frozen; new windows only occupy free slots or become scrollable overflow.
+    fn focus_layout_options(&self, area: RectF) -> FocusLayoutOptions {
+        let portrait = area.h > area.w;
+        let ratio = if portrait {
+            self.focus_hero_height_ratio
+        } else {
+            self.focus_hero_width_ratio
+        };
+        let hero_extent = if ratio > 0.0 {
+            Some(ratio * if portrait { area.h } else { area.w })
+        } else {
+            None
+        };
+        FocusLayoutOptions {
+            hero_side_right: self.focus_hero_right,
+            hero_bottom: self.focus_hero_bottom,
+            rail_header_bottom: self.focus_rail_header_bottom,
+            hero_extent,
+        }
+    }
+
     fn ensure_focus_template(
         &mut self,
         side_windows: &[&WindowInfo],
@@ -1542,23 +2026,25 @@ impl StageWallView {
             self.focus_template = None;
             return;
         }
+        let opts = self.focus_layout_options(area);
         let need_rebuild = self
             .focus_template
             .as_ref()
-            .is_none_or(|template| !template.matches_area(area));
+            .is_none_or(|template| {
+                !template.matches_area(area) || !template.matches_options(opts)
+            });
         if need_rebuild {
             let aspects: Vec<f32> = side_windows
                 .iter()
                 .map(|win| focus_window_aspect(win))
                 .collect();
             let requested = if self.focus_double_columns { 0 } else { 1 };
-            self.focus_template = FocusLayoutTemplate::build(
+            self.focus_template = FocusLayoutTemplate::build_with_options(
                 area,
                 &aspects,
                 requested,
                 hero_aspect,
-                self.focus_hero_right,
-                self.focus_hero_bottom,
+                opts,
             );
             return;
         }
@@ -1574,13 +2060,12 @@ impl StageWallView {
                     .iter()
                     .map(|win| focus_window_aspect(win))
                     .collect();
-                if let Some(double) = FocusLayoutTemplate::build(
+                if let Some(double) = FocusLayoutTemplate::build_with_options(
                     area,
                     &aspects,
                     2,
                     hero_aspect,
-                    self.focus_hero_right,
-                    self.focus_hero_bottom,
+                    opts,
                 ) {
                     if double.columns == 2 {
                         self.focus_template = Some(double);
@@ -1594,14 +2079,81 @@ impl StageWallView {
         let remaining_count = ordered.len().saturating_sub(1);
         if remaining_count == 0 {
             self.focus_template = None;
-            return compute_focus_layout(area, &[], self.focus_rail_offset);
+            let opts = self.focus_layout_options(area);
+            return compute_focus_layout_ext(
+                area,
+                &[],
+                self.focus_rail_offset,
+                0,
+                FOCUS_DEFAULT_ASPECT,
+                opts,
+            );
         }
         let hero_aspect = ordered.first().map_or(FOCUS_DEFAULT_ASPECT, |w| focus_window_aspect(w));
         self.ensure_focus_template(&ordered[1..], hero_aspect, area);
         match self.focus_template.as_ref() {
             Some(template) => template.layout(remaining_count, self.focus_rail_offset),
-            None => compute_focus_layout(area, &[], self.focus_rail_offset),
+            None => {
+                let opts = self.focus_layout_options(area);
+                compute_focus_layout_ext(
+                    area,
+                    &[],
+                    self.focus_rail_offset,
+                    0,
+                    FOCUS_DEFAULT_ASPECT,
+                    opts,
+                )
+            }
         }
+    }
+
+    fn begin_focus_resize(
+        &mut self,
+        ordered: &[&WindowInfo],
+        area: RectF,
+        pointer: (f32, f32),
+        from_header: bool,
+    ) {
+        let fl = self.focus_layout_for(ordered, area);
+        let portrait = area.h > area.w;
+        let extent = if portrait {
+            fl.hero_rect.h
+        } else {
+            fl.hero_rect.w
+        };
+        self.focus_resize_drag = Some(FocusResizeDrag {
+            portrait,
+            from_header,
+            start_pointer: pointer,
+            start_extent: extent,
+        });
+        self.win.set_capture();
+        self.focus_template = None;
+        self.dirty = true;
+    }
+
+    fn commit_focus_resize_drag(&mut self, actions: &mut Vec<AppAction>) {
+        let Some(drag) = self.focus_resize_drag.take() else {
+            return;
+        };
+        self.win.release_capture();
+        let ratio = if drag.portrait {
+            self.focus_hero_height_ratio
+        } else {
+            self.focus_hero_width_ratio
+        };
+        let locked = if drag.portrait {
+            self.focus_hero_height_locked
+        } else {
+            self.focus_hero_width_locked
+        };
+        actions.push(AppAction::SetStageFocusHeroGeometry {
+            portrait: drag.portrait,
+            ratio,
+            locked,
+        });
+        self.focus_template = None;
+        self.dirty = true;
     }
 
     /// Scrolls the Focus rail by one row (one card in a single column, two in the two-column
@@ -1837,7 +2389,12 @@ impl StageWallView {
         let dpi = self.win.dpi_scale.max(0.5);
         let log_w = (self.screen_w as f32 / dpi).round();
         let log_h = (self.screen_h as f32 / dpi).round();
-        let focus_area = RectF::new(16.0, 103.0, log_w - 32.0, (log_h - 117.0).max(220.0));
+        let (_, _, focus_area) = stage_chrome_geometry(
+            log_w,
+            log_h,
+            self.layout_mode == CockpitLayoutMode::Focus,
+            self.focus_hud_bottom,
+        );
         let focus_ctx_before = (
             self.layout_mode,
             self.search_query.clone(),
@@ -1864,7 +2421,8 @@ impl StageWallView {
                         self.restore_all_real_windows();
                         self.dirty = true;
                     } else {
-                        self.close();
+                        self.request_close(actions);
+                        return;
                     }
                 }
                 WindowEvent::KeyDown { vk: 0x09 } if !self.search_focused => {
@@ -2004,6 +2562,61 @@ impl StageWallView {
                     }
                 }
                 WindowEvent::PointerMove { x, y } => {
+                    if let Some(drag) = self.focus_resize_drag {
+                        let portrait = drag.portrait;
+                        let gap = FOCUS_HERO_GAP;
+                        let extent = if drag.from_header {
+                            if portrait {
+                                let grow = if self.focus_hero_bottom {
+                                    -(y - drag.start_pointer.1)
+                                } else {
+                                    y - drag.start_pointer.1
+                                };
+                                drag.start_extent + grow
+                            } else {
+                                let grow = if self.focus_hero_right {
+                                    -(x - drag.start_pointer.0)
+                                } else {
+                                    x - drag.start_pointer.0
+                                };
+                                drag.start_extent + grow
+                            }
+                        } else if portrait {
+                            if self.focus_hero_bottom {
+                                focus_area.bottom() - y - gap * 0.5
+                            } else {
+                                y - focus_area.y - gap * 0.5
+                            }
+                        } else if self.focus_hero_right {
+                            focus_area.right() - x - gap * 0.5
+                        } else {
+                            x - focus_area.x - gap * 0.5
+                        };
+                        let clamped = clamp_manual_focus_hero_extent(focus_area, portrait, extent);
+                        let dim = if portrait { focus_area.h } else { focus_area.w };
+                        let ratio = if dim > 0.0 {
+                            (clamped / dim).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let changed = if portrait {
+                            (self.focus_hero_height_ratio - ratio).abs() > 0.00005
+                        } else {
+                            (self.focus_hero_width_ratio - ratio).abs() > 0.00005
+                        };
+                        if changed {
+                            if portrait {
+                                self.focus_hero_height_ratio = ratio;
+                            } else {
+                                self.focus_hero_width_ratio = ratio;
+                            }
+                            self.focus_template = None;
+                            self.focus_grip_hit = None;
+                            self.dirty = true;
+                        }
+                        self.hover_pos = Some((x, y));
+                        continue;
+                    }
                     self.hover_pos = Some((x, y));
                     let sig = if let Some(idx) = self.hits.iter().rposition(|(r, h)| {
                         r.contains(x, y)
@@ -2038,22 +2651,57 @@ impl StageWallView {
                         }
                     }
                 }
+                WindowEvent::PointerUp { .. } => {
+                    self.commit_focus_resize_drag(actions);
+                }
+                WindowEvent::CaptureLost => {
+                    self.commit_focus_resize_drag(actions);
+                }
                 WindowEvent::DoubleClick { x, y } => {
-                    let target = self
-                        .card_headers
-                        .iter()
-                        .chain(self.card_viewports.iter())
-                        .find(|(r, _)| r.contains(x, y))
-                        .map(|(_, h)| *h);
-                    if let Some(hwnd) = target {
-                        self.layout_mode = CockpitLayoutMode::Focus;
-                        self.focus_rail_offset = 0;
-                        self.focused_hero_hwnd = hwnd;
-                        self.selected_hwnd = hwnd;
-                        self.pending_activate_hwnd = Some(hwnd);
-                        self.scroll_offset = 0;
-                        self.needs_z_sync = true;
+                    if self.layout_mode == CockpitLayoutMode::Focus
+                        && self.focus_grip_hit.is_some_and(|r| r.contains(x, y))
+                    {
+                        // Double-click on the resize grip: back to the automatic content-derived size.
+                        self.focus_hero_width_ratio = 0.0;
+                        self.focus_hero_height_ratio = 0.0;
+                        self.focus_hero_width_locked = false;
+                        self.focus_hero_height_locked = false;
+                        self.focus_template = None;
+                        self.focus_resize_drag = None;
+                        actions.push(AppAction::ResetStageFocusHeroSize);
                         self.dirty = true;
+                    } else {
+                        let on_size_control = self
+                            .hits
+                            .iter()
+                            .rev()
+                            .find(|(r, _)| r.contains(x, y))
+                            .is_some_and(|(_, h)| {
+                                matches!(
+                                    h,
+                                    CockpitHit::ToggleFocusSizeLock
+                                        | CockpitHit::FocusResizeFromHeader
+                                )
+                            });
+                        let target = if on_size_control {
+                            None
+                        } else {
+                            self.card_headers
+                                .iter()
+                                .chain(self.card_viewports.iter())
+                                .find(|(r, _)| r.contains(x, y))
+                                .map(|(_, h)| *h)
+                        };
+                        if let Some(hwnd) = target {
+                            self.layout_mode = CockpitLayoutMode::Focus;
+                            self.focus_rail_offset = 0;
+                            self.focused_hero_hwnd = hwnd;
+                            self.selected_hwnd = hwnd;
+                            self.pending_activate_hwnd = Some(hwnd);
+                            self.scroll_offset = 0;
+                            self.needs_z_sync = true;
+                            self.dirty = true;
+                        }
                     }
                 }
                 WindowEvent::PointerDown {
@@ -2066,7 +2714,7 @@ impl StageWallView {
                     {
                         match hit {
                             CockpitHit::CloseCockpit => {
-                                self.close();
+                                self.request_close(actions);
                                 return;
                             }
                             CockpitHit::UnmountAllRealWindows => {
@@ -2146,6 +2794,13 @@ impl StageWallView {
                                 self.focus_rail_offset = 0;
                                 self.dirty = true;
                             }
+                            CockpitHit::OpenLaunchpad => {
+                                self.search_focused = false;
+                                self.ime_preedit.clear();
+                                self.sync_click_raise_guard();
+                                actions.push(AppAction::ToggleLaunchpad);
+                                self.dirty = true;
+                            }
                             CockpitHit::PrevPage => {
                                 if self.scroll_offset > 0 {
                                     self.scroll_offset -= 1;
@@ -2175,12 +2830,12 @@ impl StageWallView {
                                 }
                             }
                             CockpitHit::OpenLatestDownload(p) => {
-                                self.close();
+                                self.request_close(actions);
                                 actions.push(AppAction::LaunchPath(p));
                                 return;
                             }
                             CockpitHit::OpenAiDetail => {
-                                self.close();
+                                self.request_close(actions);
                                 actions.push(AppAction::ToggleAiQuotaPopover(0.0));
                                 return;
                             }
@@ -2277,7 +2932,7 @@ impl StageWallView {
                             }
                             CockpitHit::CardSelectViewport(h) => {
                                 if self.native_paths.contains_key(&h) {
-                                    self.close();
+                                    self.request_close(actions);
                                     actions.push(AppAction::FocusWindow(h));
                                     continue;
                                 }
@@ -2319,6 +2974,76 @@ impl StageWallView {
                                     }
                                 }
                             }
+                            CockpitHit::FocusResizeHandle => {
+                                let portrait = focus_area.h > focus_area.w;
+                                let locked = if portrait {
+                                    self.focus_hero_height_locked
+                                } else {
+                                    self.focus_hero_width_locked
+                                };
+                                if !locked {
+                                    let ordered = self.ordered_windows(&all_windows);
+                                    self.begin_focus_resize(&ordered, focus_area, (x, y), false);
+                                }
+                            }
+                            CockpitHit::FocusResizeFromHeader => {
+                                let portrait = focus_area.h > focus_area.w;
+                                let locked = if portrait {
+                                    self.focus_hero_height_locked
+                                } else {
+                                    self.focus_hero_width_locked
+                                };
+                                if !locked {
+                                    let ordered = self.ordered_windows(&all_windows);
+                                    self.begin_focus_resize(&ordered, focus_area, (x, y), true);
+                                }
+                            }
+                            CockpitHit::ToggleFocusSizeLock => {
+                                let ordered = self.ordered_windows(&all_windows);
+                                let fl = self.focus_layout_for(&ordered, focus_area);
+                                let portrait = focus_area.h > focus_area.w;
+                                let currently_locked = if portrait {
+                                    self.focus_hero_height_locked
+                                } else {
+                                    self.focus_hero_width_locked
+                                };
+                                let locked = !currently_locked;
+                                let mut ratio = if portrait {
+                                    self.focus_hero_height_ratio
+                                } else {
+                                    self.focus_hero_width_ratio
+                                };
+                                if locked && ratio <= 0.0 {
+                                    let extent = if portrait {
+                                        fl.hero_rect.h
+                                    } else {
+                                        fl.hero_rect.w
+                                    };
+                                    let dim = if portrait { focus_area.h } else { focus_area.w };
+                                    ratio = if dim > 0.0 {
+                                        (extent / dim).clamp(0.0, 1.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    if portrait {
+                                        self.focus_hero_height_ratio = ratio;
+                                    } else {
+                                        self.focus_hero_width_ratio = ratio;
+                                    }
+                                }
+                                if portrait {
+                                    self.focus_hero_height_locked = locked;
+                                } else {
+                                    self.focus_hero_width_locked = locked;
+                                }
+                                self.focus_template = None;
+                                actions.push(AppAction::SetStageFocusHeroGeometry {
+                                    portrait,
+                                    ratio,
+                                    locked,
+                                });
+                                self.dirty = true;
+                            }
                         }
                     } else {
                         if self.search_focused {
@@ -2344,7 +3069,7 @@ impl StageWallView {
                         self.restore_all_real_windows();
                         self.dirty = true;
                     } else {
-                        self.close();
+                        self.request_close(actions);
                         return;
                     }
                 }
@@ -2401,13 +3126,71 @@ impl StageWallView {
         let focus_double = cfg.stage_wall.focus_columns == "double";
         let focus_hero_right = cfg.stage_wall.focus_hero_side == "right";
         let focus_hero_bottom = cfg.stage_wall.focus_hero_vertical == "bottom";
-        if focus_double != self.focus_double_columns
-            || focus_hero_right != self.focus_hero_right
-            || focus_hero_bottom != self.focus_hero_bottom
-        {
+        let focus_hud_bottom = if self.secondary {
+            cfg.stage_wall.focus_secondary_hud_vertical == "bottom"
+        } else {
+            cfg.stage_wall.focus_hud_vertical == "bottom"
+        };
+        let focus_rail_header_bottom = if self.secondary {
+            cfg.stage_wall.focus_secondary_rail_header_vertical == "bottom"
+        } else {
+            cfg.stage_wall.focus_rail_header_vertical == "bottom"
+        };
+        let cfg_focus_w_ratio = sanitize_focus_hero_ratio(cfg.stage_wall.focus_hero_width_ratio);
+        let cfg_focus_h_ratio = sanitize_focus_hero_ratio(cfg.stage_wall.focus_hero_height_ratio);
+        let cfg_focus_w_locked = cfg.stage_wall.focus_hero_width_locked;
+        let cfg_focus_h_locked = cfg.stage_wall.focus_hero_height_locked;
+        let mut focus_cfg_changed = false;
+        if focus_double != self.focus_double_columns {
             self.focus_double_columns = focus_double;
+            focus_cfg_changed = true;
+        }
+        if focus_hero_right != self.focus_hero_right {
             self.focus_hero_right = focus_hero_right;
+            focus_cfg_changed = true;
+        }
+        if focus_hero_bottom != self.focus_hero_bottom {
             self.focus_hero_bottom = focus_hero_bottom;
+            focus_cfg_changed = true;
+        }
+        if focus_hud_bottom != self.focus_hud_bottom {
+            self.focus_hud_bottom = focus_hud_bottom;
+            focus_cfg_changed = true;
+        }
+        if focus_rail_header_bottom != self.focus_rail_header_bottom {
+            self.focus_rail_header_bottom = focus_rail_header_bottom;
+            focus_cfg_changed = true;
+        }
+        if self.focus_resize_drag.is_none() {
+            // While a drag is active the local ratio is the source of truth until the
+            // PointerUp action is persisted. A locked view may also have captured its
+            // current automatic size locally for one frame before the config round-trip.
+            let keep_local_w = cfg_focus_w_locked
+                && self.focus_hero_width_locked
+                && cfg_focus_w_ratio == 0.0
+                && self.focus_hero_width_ratio > 0.0;
+            if !keep_local_w && (self.focus_hero_width_ratio - cfg_focus_w_ratio).abs() > 0.0005 {
+                self.focus_hero_width_ratio = cfg_focus_w_ratio;
+                focus_cfg_changed = true;
+            }
+            let keep_local_h = cfg_focus_h_locked
+                && self.focus_hero_height_locked
+                && cfg_focus_h_ratio == 0.0
+                && self.focus_hero_height_ratio > 0.0;
+            if !keep_local_h && (self.focus_hero_height_ratio - cfg_focus_h_ratio).abs() > 0.0005 {
+                self.focus_hero_height_ratio = cfg_focus_h_ratio;
+                focus_cfg_changed = true;
+            }
+            if cfg_focus_w_locked != self.focus_hero_width_locked {
+                self.focus_hero_width_locked = cfg_focus_w_locked;
+                focus_cfg_changed = true;
+            }
+            if cfg_focus_h_locked != self.focus_hero_height_locked {
+                self.focus_hero_height_locked = cfg_focus_h_locked;
+                focus_cfg_changed = true;
+            }
+        }
+        if focus_cfg_changed {
             self.focus_template = None;
         }
         let now = Local::now();
@@ -2415,7 +3198,14 @@ impl StageWallView {
 
         self.refresh_background_chat_apps(snap, false);
         self.refresh_handoffs(snap);
+        let known_before: HashSet<isize> = self.session_order.iter().copied().collect();
+        let had_known_windows = !known_before.is_empty();
         let all_windows = self.combined_windows(snap);
+        let new_hwnds: HashSet<isize> = all_windows
+            .iter()
+            .filter(|win| !known_before.contains(&win.hwnd))
+            .map(|win| win.hwnd)
+            .collect();
         self.sync_session_order(&all_windows);
 
         // Ensure app icons for real windows and background chat wake icons are cached.
@@ -2490,16 +3280,13 @@ impl StageWallView {
                 .to_string()
         };
 
-        let hud_top = 12.0f32;
-        let hud_h = 46.0f32;
-        let sub_y = hud_top + hud_h + 7.0;
-        let sub_h = 28.0f32;
-        let area = RectF::new(
-            16.0,
-            sub_y + sub_h + 10.0,
-            w - 32.0,
-            (h - (sub_y + sub_h + 24.0)).max(220.0),
+        let (hud_top, sub_y, area) = stage_chrome_geometry(
+            w,
+            h,
+            self.layout_mode == CockpitLayoutMode::Focus,
+            self.focus_hud_bottom,
         );
+        let sub_h = FOCUS_SUB_H;
         if self.layout_mode != CockpitLayoutMode::Focus {
             self.focus_template = None;
         }
@@ -2514,9 +3301,17 @@ impl StageWallView {
             } else {
                 let hero = ordered[0];
                 let remaining = &ordered[1..];
-                let fl = if remaining.is_empty() {
+                let mut fl = if remaining.is_empty() {
                     self.focus_template = None;
-                    compute_focus_layout(area, &[], self.focus_rail_offset)
+                    let opts = self.focus_layout_options(area);
+                    compute_focus_layout_ext(
+                        area,
+                        &[],
+                        self.focus_rail_offset,
+                        0,
+                        FOCUS_DEFAULT_ASPECT,
+                        opts,
+                    )
                 } else {
                     let hero_aspect = focus_window_aspect(hero);
                     self.ensure_focus_template(remaining, hero_aspect, area);
@@ -2524,10 +3319,86 @@ impl StageWallView {
                         Some(template) => {
                             template.layout(remaining.len(), self.focus_rail_offset)
                         }
-                        None => compute_focus_layout(area, &[], self.focus_rail_offset),
+                        None => {
+                            let opts = self.focus_layout_options(area);
+                            compute_focus_layout_ext(
+                                area,
+                                &[],
+                                self.focus_rail_offset,
+                                0,
+                                FOCUS_DEFAULT_ASPECT,
+                                opts,
+                            )
+                        }
                     }
                 };
+                // A newly opened window (including Chrome's drag-tab-out window) appends to the
+                // frozen order. When the rail is already full, page to the newest arrival instead
+                // of leaving it invisibly below the fold. Existing card geometry stays untouched.
+                if had_known_windows
+                    && !new_hwnds.is_empty()
+                    && self.search_query.trim().is_empty()
+                    && !self.agent_only
+                {
+                    if let Some(last_new) =
+                        remaining.iter().rposition(|win| new_hwnds.contains(&win.hwnd))
+                    {
+                        let shown = fl.side_rects.len();
+                        let next = focus_offset_to_reveal(
+                            fl.rail_offset,
+                            last_new,
+                            shown,
+                            fl.columns,
+                            fl.rail_total,
+                        );
+                        if next != fl.rail_offset {
+                            if let Some(template) = self.focus_template.as_ref() {
+                                let updated = template.layout(remaining.len(), next);
+                                if updated.rail_offset == next {
+                                    fl = updated;
+                                }
+                            }
+                        }
+                    }
+                }
                 self.focus_rail_offset = fl.rail_offset;
+                // A size lock requested from Settings (without a stored ratio yet) freezes
+                // the currently displayed automatic size. Persist that ratio once.
+                let portrait_now = area.h > area.w;
+                let locked_now = if portrait_now {
+                    self.focus_hero_height_locked
+                } else {
+                    self.focus_hero_width_locked
+                };
+                if locked_now && self.focus_resize_drag.is_none() {
+                    let portrait = portrait_now;
+                    let ratio_now = if portrait {
+                        self.focus_hero_height_ratio
+                    } else {
+                        self.focus_hero_width_ratio
+                    };
+                    if ratio_now <= 0.0 {
+                        let dim = if portrait { area.h } else { area.w };
+                        let extent = if portrait {
+                            fl.hero_rect.h
+                        } else {
+                            fl.hero_rect.w
+                        };
+                        if dim > 0.0 {
+                            let ratio = (extent / dim).clamp(0.0, 1.0);
+                            if portrait {
+                                self.focus_hero_height_ratio = ratio;
+                            } else {
+                                self.focus_hero_width_ratio = ratio;
+                            }
+                            actions.push(AppAction::SetStageFocusHeroGeometry {
+                                portrait,
+                                ratio,
+                                locked: true,
+                            });
+                        }
+                    }
+                }
                 let mut vis = Vec::with_capacity(1 + fl.side_rects.len());
                 let mut rects = Vec::with_capacity(1 + fl.side_rects.len());
                 vis.push(hero);
@@ -2634,6 +3505,70 @@ impl StageWallView {
         let mut card_headers: Vec<(RectF, isize)> = Vec::with_capacity(8);
         let mut thumb_slots: Vec<ThumbSlot> = Vec::with_capacity(8);
         let mut desired_mounts: Vec<(isize, ScreenRect)> = Vec::with_capacity(8);
+        let focus_resize_dragging = self.focus_resize_drag.is_some();
+        let focus_portrait = area.h > area.w;
+        let focus_size_locked = if focus_portrait {
+            self.focus_hero_height_locked
+        } else {
+            self.focus_hero_width_locked
+        };
+        let focus_has_manual = if focus_portrait {
+            self.focus_hero_height_ratio > 0.0
+        } else {
+            self.focus_hero_width_ratio > 0.0
+        };
+        let focus_pct = focus_layout_opt
+            .as_ref()
+            .map(|fl| {
+                let dim = if focus_portrait { area.h } else { area.w };
+                let extent = if focus_portrait {
+                    fl.hero_rect.h
+                } else {
+                    fl.hero_rect.w
+                };
+                if dim > 0.0 {
+                    extent / dim * 100.0
+                } else {
+                    0.0
+                }
+            })
+            .unwrap_or(0.0);
+        // Visible resize grip in the gap between the hero and the remaining-window rail.
+        // Hidden while locked; with zero remaining windows it only exists after a manual resize
+        // has already created free space.
+        let focus_grip: Option<(RectF, RectF)> = if layout_mode == CockpitLayoutMode::Focus
+            && !focus_size_locked
+        {
+            focus_layout_opt
+                .as_ref()
+                .filter(|fl| fl.rail_total > 0 || focus_has_manual)
+                .map(|fl| {
+                    if focus_portrait {
+                        let gy = if self.focus_hero_bottom {
+                            fl.hero_rect.y - 7.0
+                        } else {
+                            fl.hero_rect.bottom() + 7.0
+                        };
+                        (
+                            RectF::new(area.cx() - 30.0, gy - 4.0, 60.0, 8.0),
+                            RectF::new(area.cx() - 46.0, gy - 12.0, 92.0, 24.0),
+                        )
+                    } else {
+                        let gx = if self.focus_hero_right {
+                            fl.hero_rect.x - 7.0
+                        } else {
+                            fl.hero_rect.right() + 7.0
+                        };
+                        (
+                            RectF::new(gx - 4.0, area.cy() - 30.0, 8.0, 60.0),
+                            RectF::new(gx - 12.0, area.cy() - 46.0, 24.0, 92.0),
+                        )
+                    }
+                })
+        } else {
+            None
+        };
+        let mut focus_grip_hit_this: Option<RectF> = None;
 
         let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| {
             // 1. Direct zero-extra-bitmap Cosmic Sky Canvas (saves 8-16 MB RAM vs full-screen offscreen bake!)
@@ -3095,6 +4030,43 @@ impl StageWallView {
                 hits.push((clr.inset(-2.0, -2.0), CockpitHit::SearchClear));
             }
 
+            // Launchpad entry stays visible while Stage Wall hides the Dock/menubar, so a new app
+            // can be opened without leaving the cockpit (Alt+F1 still toggles the same overlay).
+            let launch_r = RectF::new(search_r.right() + 10.0, sub_y, 106.0, sub_h);
+            let hov_launch = hover_pos.is_some_and(|(hx, hy)| launch_r.contains(hx, hy));
+            c.fill_rounded_rect(
+                launch_r,
+                14.0,
+                if hov_launch {
+                    pal.gold
+                } else {
+                    pal.pill_bg
+                },
+            );
+            c.stroke_rounded_rect(
+                launch_r,
+                14.0,
+                if hov_launch {
+                    pal.gold
+                } else {
+                    pal.pill_rim
+                },
+                0.9,
+            );
+            c.draw_text(
+                "＋ 启动应用",
+                launch_r,
+                10.6,
+                TextWeight::SemiBold,
+                if hov_launch {
+                    pal.on_gold
+                } else {
+                    pal.text
+                },
+                TextAlign::Center,
+            );
+            hits.push((launch_r, CockpitHit::OpenLaunchpad));
+
             let arr_r = RectF::new(w - 112.0, sub_y, 96.0, sub_h);
             let hov_arr = hover_pos.is_some_and(|(hx, hy)| arr_r.contains(hx, hy));
             c.fill_rounded_rect(arr_r, 14.0, if hov_arr { pal.gold } else { pal.gold.with_alpha(0.90) });
@@ -3149,11 +4121,11 @@ impl StageWallView {
                 arr_r.x - 12.0
             };
 
-            let note_w = (right_anchor - search_r.right() - 12.0).max(0.0);
+            let note_w = (right_anchor - launch_r.right() - 12.0).max(0.0);
             if note_w > 220.0 {
                 c.draw_text_ex(
                     "退出自动无损还原桌面 | 单击卡片即可真窗实时互动 | Tab 切换模式",
-                    RectF::new(search_r.right() + 12.0, sub_y, note_w, sub_h),
+                    RectF::new(launch_r.right() + 12.0, sub_y, note_w, sub_h),
                     10.2,
                     TextWeight::Normal,
                     pal.muted.with_alpha(0.68),
@@ -3249,7 +4221,7 @@ impl StageWallView {
                             let hint_w = rh.right() - 10.0 - hint_x;
                             if hint_w >= 50.0 {
                                 c.draw_text(
-                                    "点击切换主窗",
+                                    "点击卡片切换",
                                     RectF::new(hint_x, rh.y, hint_w, rh.h),
                                     9.8,
                                     TextWeight::Normal,
@@ -3269,6 +4241,7 @@ impl StageWallView {
                     let is_hov = hover_pos.is_some_and(|(hx, hy)| card.contains(hx, hy));
                     let is_cropped = cropped.contains(&win.hwnd);
                     let is_focus_side = layout_mode == CockpitLayoutMode::Focus && idx > 0;
+                    let is_focus_hero = layout_mode == CockpitLayoutMode::Focus && idx == 0;
 
                     let (border_col, border_w) = if is_real {
                         (pal.gold, 1.8)
@@ -3305,28 +4278,20 @@ impl StageWallView {
                     c.draw_line(card.x, hdr.bottom(), card.right(), hdr.bottom(), pal.divider, 0.8);
 
                     let mut ix = hdr.x + 10.0;
-                    let mut ctrl_left = hdr.right() - 8.0;
+                    let mut ctrl_left: f32;
 
                     if is_focus_side {
                         // Compact Right-Column Card Header: clicking header OR viewport swaps into Left Hero!
                         hits.push((hdr, CockpitHit::CardSelectViewport(win.hwnd)));
-                        let act_w = 42.0f32;
-                        let act_r = RectF::new(ctrl_left - act_w, hdr.cy() - 9.0, act_w, 18.0);
-                        c.fill_rounded_rect(
-                            act_r,
-                            9.0,
-                            if is_hov { pal.gold } else { pal.gold_soft },
+                        let close_btn = draw_focus_close_button(
+                            c,
+                            hdr,
+                            win.hwnd,
+                            hover_pos,
+                            &pal,
+                            &mut hits,
                         );
-                        c.draw_text(
-                            "主窗",
-                            act_r,
-                            9.4,
-                            TextWeight::Bold,
-                            if is_hov { pal.on_gold } else { pal.gold },
-                            TextAlign::Center,
-                        );
-                        hits.push((act_r, CockpitHit::CardSelectViewport(win.hwnd)));
-                        ctrl_left = act_r.x - 5.0;
+                        ctrl_left = close_btn.x - 6.0;
 
                         let pin_btn = RectF::new(ctrl_left - 20.0, hdr.cy() - 9.0, 20.0, 18.0);
                         c.fill_rounded_rect(
@@ -3372,7 +4337,7 @@ impl StageWallView {
                             ctrl_left = transfer_btn.x - 6.0;
                         }
                     } else {
-                        // Full Card Header: Traffic lights + [自定景框] [★] [真窗 / 真窗中 × / 唤出真窗]
+                        // Full Card Header: Traffic lights + [自定景框] [★] [关闭 / 真窗中 × / 真窗]
                         let b_red = RectF::new(hdr.x + 11.0, hdr.cy() - 5.0, 10.0, 10.0);
                         let b_yel = RectF::new(hdr.x + 26.0, hdr.cy() - 5.0, 10.0, 10.0);
                         let b_grn = RectF::new(hdr.x + 41.0, hdr.cy() - 5.0, 10.0, 10.0);
@@ -3384,49 +4349,176 @@ impl StageWallView {
                         hits.push((b_grn.inset(-3.0, -4.0), CockpitHit::CardFocusHero(win.hwnd)));
                         ix = hdr.x + 58.0;
 
-                        let real_btn_w = if is_real {
-                            68.0
+                        if layout_mode == CockpitLayoutMode::Focus {
+                            let close_btn = draw_focus_close_button(
+                                c,
+                                hdr,
+                                win.hwnd,
+                                hover_pos,
+                                &pal,
+                                &mut hits,
+                            );
+                            ctrl_left = close_btn.x - 6.0;
+                            if is_focus_hero {
+                                // Size lock toggle: freezes the user-adjusted hero extent so
+                                // switching hero windows / rail changes never re-fit it.
+                                let lock_btn =
+                                    RectF::new(ctrl_left - 74.0, hdr.cy() - 10.5, 74.0, 21.0);
+                                let lock_hov = hover_pos
+                                    .is_some_and(|(hx, hy)| lock_btn.contains(hx, hy));
+                                c.fill_rounded_rect(
+                                    lock_btn,
+                                    10.5,
+                                    if focus_size_locked {
+                                        pal.gold
+                                    } else if lock_hov {
+                                        pal.gold_soft
+                                    } else {
+                                        pal.divider
+                                    },
+                                );
+                                c.stroke_rounded_rect(
+                                    lock_btn,
+                                    10.5,
+                                    if focus_size_locked {
+                                        pal.gold
+                                    } else {
+                                        pal.pill_rim
+                                    },
+                                    0.85,
+                                );
+                                c.draw_text(
+                                    if focus_size_locked {
+                                        "已锁大小"
+                                    } else {
+                                        "锁定大小"
+                                    },
+                                    lock_btn,
+                                    9.6,
+                                    TextWeight::SemiBold,
+                                    if focus_size_locked {
+                                        pal.on_gold
+                                    } else if lock_hov {
+                                        pal.gold
+                                    } else {
+                                        pal.muted
+                                    },
+                                    TextAlign::Center,
+                                );
+                                hits.push((lock_btn, CockpitHit::ToggleFocusSizeLock));
+                                ctrl_left = lock_btn.x - 6.0;
+                                if !focus_size_locked && card.w >= 500.0 {
+                                    // Drag this button to grow/shrink the hero along its
+                                    // adjustable axis (width on landscape, height on portrait).
+                                    let drag_btn = RectF::new(
+                                        ctrl_left - 70.0,
+                                        hdr.cy() - 10.5,
+                                        70.0,
+                                        21.0,
+                                    );
+                                    let drag_hov = hover_pos
+                                        .is_some_and(|(hx, hy)| drag_btn.contains(hx, hy));
+                                    c.fill_rounded_rect(
+                                        drag_btn,
+                                        10.5,
+                                        if focus_resize_dragging {
+                                            pal.ice
+                                        } else if drag_hov {
+                                            pal.ice_soft
+                                        } else {
+                                            pal.divider
+                                        },
+                                    );
+                                    c.stroke_rounded_rect(
+                                        drag_btn,
+                                        10.5,
+                                        pal.ice.with_alpha(if drag_hov
+                                            || focus_resize_dragging
+                                        {
+                                            0.8
+                                        } else {
+                                            0.3
+                                        }),
+                                        0.8,
+                                    );
+                                    c.draw_text(
+                                        if focus_portrait {
+                                            "↕ 调大小"
+                                        } else {
+                                            "↔ 调大小"
+                                        },
+                                        drag_btn,
+                                        9.6,
+                                        TextWeight::SemiBold,
+                                        if focus_resize_dragging {
+                                            Color::rgba(1.0, 1.0, 1.0, 0.98)
+                                        } else if drag_hov {
+                                            pal.ice
+                                        } else {
+                                            pal.muted
+                                        },
+                                        TextAlign::Center,
+                                    );
+                                    hits.push((drag_btn, CockpitHit::FocusResizeFromHeader));
+                                    ctrl_left = drag_btn.x - 6.0;
+                                }
+                            }
                         } else {
-                            48.0
-                        };
-                        let real_btn = RectF::new(
-                            hdr.right() - real_btn_w - 8.0,
-                            hdr.cy() - 10.5,
-                            real_btn_w,
-                            21.0,
-                        );
-                        let hov_real = hover_pos.is_some_and(|(hx, hy)| real_btn.contains(hx, hy));
-                        c.fill_rounded_rect(
-                            real_btn,
-                            10.5,
-                            if is_real {
-                                pal.gold
-                            } else if hov_real {
-                                pal.gold.with_alpha(0.32)
+                            let real_btn_w = if is_real {
+                                68.0
                             } else {
-                                pal.gold_soft
-                            },
-                        );
-                        c.stroke_rounded_rect(real_btn, 10.5, pal.gold.with_alpha(0.65), 0.85);
-                        c.draw_text(
-                            if native_only {
-                                "原生打开"
-                            } else if is_real {
-                                "真窗中 ×"
-                            } else {
-                                "真窗"
-                            },
-                            real_btn,
-                            10.0,
-                            TextWeight::Bold,
-                            if is_real { pal.on_gold } else { pal.gold },
-                            TextAlign::Center,
-                        );
-                        hits.push((real_btn, if native_only {
-                            CockpitHit::CardSelectViewport(win.hwnd)
-                        } else { CockpitHit::CardToggleReal(win.hwnd) }));
+                                48.0
+                            };
+                            let real_btn = RectF::new(
+                                hdr.right() - real_btn_w - 8.0,
+                                hdr.cy() - 10.5,
+                                real_btn_w,
+                                21.0,
+                            );
+                            let hov_real =
+                                hover_pos.is_some_and(|(hx, hy)| real_btn.contains(hx, hy));
+                            c.fill_rounded_rect(
+                                real_btn,
+                                10.5,
+                                if is_real {
+                                    pal.gold
+                                } else if hov_real {
+                                    pal.gold.with_alpha(0.32)
+                                } else {
+                                    pal.gold_soft
+                                },
+                            );
+                            c.stroke_rounded_rect(
+                                real_btn,
+                                10.5,
+                                pal.gold.with_alpha(0.65),
+                                0.85,
+                            );
+                            c.draw_text(
+                                if native_only {
+                                    "原生打开"
+                                } else if is_real {
+                                    "真窗中 ×"
+                                } else {
+                                    "真窗"
+                                },
+                                real_btn,
+                                10.0,
+                                TextWeight::Bold,
+                                if is_real { pal.on_gold } else { pal.gold },
+                                TextAlign::Center,
+                            );
+                            hits.push((
+                                real_btn,
+                                if native_only {
+                                    CockpitHit::CardSelectViewport(win.hwnd)
+                                } else {
+                                    CockpitHit::CardToggleReal(win.hwnd)
+                                },
+                            ));
 
-                        ctrl_left = real_btn.x - 6.0;
+                            ctrl_left = real_btn.x - 6.0;
+                        }
                         let pin_btn = RectF::new(ctrl_left - 24.0, hdr.cy() - 10.5, 24.0, 21.0);
                         c.fill_rounded_rect(
                             pin_btn,
@@ -3589,6 +4681,58 @@ impl StageWallView {
                         });
                     }
                 }
+                if let Some((g, hit)) = focus_grip {
+                    let hovered = hover_pos.is_some_and(|(hx, hy)| hit.contains(hx, hy));
+                    let active = focus_resize_dragging || hovered;
+                    c.fill_rounded_rect(g, 4.0, if active { pal.gold } else { pal.pill_bg });
+                    c.stroke_rounded_rect(
+                        g,
+                        4.0,
+                        if active { pal.gold } else { pal.pill_rim },
+                        1.0,
+                    );
+                    let dot_col = if active { pal.on_gold } else { pal.muted };
+                    for k in -1..=1 {
+                        let off = k as f32 * 12.0;
+                        if focus_portrait {
+                            c.fill_circle(g.cx() + off, g.cy(), 1.8, dot_col);
+                        } else {
+                            c.fill_circle(g.cx(), g.cy() + off, 1.8, dot_col);
+                        }
+                    }
+                    hits.push((hit, CockpitHit::FocusResizeHandle));
+                    focus_grip_hit_this = Some(hit);
+                    if hovered || focus_resize_dragging {
+                        let hint_w = 196.0f32;
+                        let hint_h = 22.0f32;
+                        let (hx, hy) = if focus_portrait {
+                            (
+                                (area.cx() - hint_w * 0.5)
+                                    .clamp(area.x, (area.right() - hint_w).max(area.x)),
+                                (g.y - 28.0).max(area.y),
+                            )
+                        } else {
+                            (
+                                (g.cx() + 12.0)
+                                    .min((area.right() - hint_w).max(area.x)),
+                                (g.cy() - hint_h * 0.5)
+                                    .clamp(area.y, (area.bottom() - hint_h).max(area.y)),
+                            )
+                        };
+                        let hint = RectF::new(hx, hy, hint_w, hint_h);
+                        c.fill_rounded_rect(hint, 8.0, pal.pill_bg);
+                        c.stroke_rounded_rect(hint, 8.0, pal.gold.with_alpha(0.55), 0.8);
+                        let dim_lbl = if focus_portrait { "高度" } else { "宽度" };
+                        c.draw_text(
+                            &format!("拖动调{dim_lbl} · {:.0}% · 双击恢复自动", focus_pct),
+                            hint,
+                            9.4,
+                            TextWeight::Medium,
+                            pal.text,
+                            TextAlign::Center,
+                        );
+                    }
+                }
             }
         });
 
@@ -3610,6 +4754,7 @@ impl StageWallView {
         self.bg_icon_hits = bg_chat_rects;
         self.card_viewports = card_viewports;
         self.card_headers = card_headers;
+        self.focus_grip_hit = focus_grip_hit_this;
         self.last_hover_paint_at = Instant::now();
         self.hover_repaint_due = None;
         self.mount_health_at = if self.mounted_order.is_empty() {
@@ -3656,6 +4801,85 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].hwnd, real.hwnd);
         Ok(())
+    }
+
+    #[test]
+    fn partially_offscreen_dragged_chrome_window_keeps_a_monitor_owner() {
+        let primary = ScreenRect {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        };
+        let secondary = ScreenRect {
+            left: -2160,
+            top: -1680,
+            right: 0,
+            bottom: 2160,
+        };
+        let monitors = [primary, secondary];
+        // Reproduced from Chrome dragging a tab out near the right edge: the window's centre
+        // (x≈4927) is beyond the primary monitor, but 514×1253 px of it is still visible there.
+        let dragged = ScreenRect {
+            left: 3326,
+            top: 907,
+            right: 6529,
+            bottom: 2835,
+        };
+        assert_eq!(best_visible_monitor(dragged, &monitors), Some(0));
+    }
+
+    #[test]
+    fn window_ownership_prefers_largest_visible_overlap_and_rejects_ghosts() {
+        let primary = ScreenRect {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        };
+        let secondary = ScreenRect {
+            left: -2160,
+            top: -1680,
+            right: 0,
+            bottom: 2160,
+        };
+        let monitors = [primary, secondary];
+        // Straddles the bezel: 2/3 of its width is visible on the secondary monitor.
+        let mostly_secondary = ScreenRect {
+            left: -1000,
+            top: 100,
+            right: 500,
+            bottom: 600,
+        };
+        assert_eq!(best_visible_monitor(mostly_secondary, &monitors), Some(1));
+        let mostly_primary = ScreenRect {
+            left: -500,
+            top: 100,
+            right: 1000,
+            bottom: 600,
+        };
+        assert_eq!(best_visible_monitor(mostly_primary, &monitors), Some(0));
+        // A fully off-screen parked window must not be pulled into either cockpit.
+        let ghost = ScreenRect {
+            left: 5000,
+            top: 100,
+            right: 6000,
+            bottom: 800,
+        };
+        assert_eq!(best_visible_monitor(ghost, &monitors), None);
+    }
+
+    #[test]
+    fn new_window_below_fold_scrolls_into_view_without_moving_existing_cards() {
+        // Single-column rail: 4 slots, the newly appended fifth card needs a one-row scroll.
+        assert_eq!(focus_offset_to_reveal(0, 4, 4, 1, 5), 1);
+        // Already visible: offset must not move.
+        assert_eq!(focus_offset_to_reveal(0, 2, 4, 1, 5), 0);
+        // Two-column overflow moves by whole rows (2 cards at a time).
+        assert_eq!(focus_offset_to_reveal(0, 6, 4, 2, 8), 4);
+        // Clamp to the final window when the total is not a multiple of the row width.
+        assert_eq!(focus_offset_to_reveal(0, 4, 4, 2, 5), 1);
+        assert_eq!(focus_offset_to_reveal(0, 4, 0, 2, 5), 0);
     }
 
     #[test]
@@ -4268,6 +5492,250 @@ mod tests {
     }
 
     #[test]
+    fn portrait_remaining_windows_can_dock_to_the_bottom_of_the_rail() {
+        let area = RectF::new(16.0, 103.0, 1408.0, 2450.0);
+        // Hero at the bottom, rail also docked at the bottom (just above the hero): cards grow
+        // upward from their header and the large empty space is at the top.
+        let opts = FocusLayoutOptions {
+            hero_bottom: true,
+            rail_header_bottom: true,
+            ..Default::default()
+        };
+        let bottom = FocusLayoutTemplate::build_with_options(
+            area,
+            &[16.0 / 9.0; 4],
+            0,
+            16.0 / 9.0,
+            opts,
+        )
+        .expect("bottom-docked portrait template");
+        let layout = bottom.layout(4, 0);
+        let header = layout.rail_header_rect.expect("rail header");
+        assert!((header.bottom() + FOCUS_HERO_GAP - bottom.hero_rect.y).abs() < 0.6);
+        assert!(header.y > area.y + area.h * 0.4, "header should sit near the bottom");
+        assert_eq!(layout.side_rects.len(), 4);
+        // Row 0 is the row adjacent to the header; later rows stack upward.
+        assert!((layout.side_rects[0].bottom() + FOCUS_RAIL_HEADER_GAP - header.y).abs() < 0.6);
+        assert!(layout.side_rects[2].y < layout.side_rects[0].y);
+        for card in &layout.side_rects {
+            assert!(card.y >= area.y - 0.5, "card above workspace: {card:?}");
+            assert!(card.bottom() <= header.y - FOCUS_RAIL_HEADER_GAP + 0.6);
+            assert!(card.right() <= area.right() + 0.5);
+        }
+        // The hero must not move when the user scrolls the bottom-docked grid.
+        let scrolled = bottom.layout(bottom.capacity + 1, 99);
+        assert_eq!(scrolled.rail_offset, 1);
+        assert_same_rect(scrolled.hero_rect, bottom.hero_rect);
+        assert!(scrolled
+            .side_rects
+            .iter()
+            .all(|card| card.y >= area.y - 0.5 && card.bottom() <= header.y));
+
+        // Hero at the top + rail docked bottom puts the header at the very bottom of the area.
+        let top_opts = FocusLayoutOptions {
+            rail_header_bottom: true,
+            ..Default::default()
+        };
+        let top = FocusLayoutTemplate::build_with_options(
+            area,
+            &[16.0 / 9.0; 4],
+            0,
+            16.0 / 9.0,
+            top_opts,
+        )
+        .expect("bottom-docked top-hero template");
+        let top_layout = top.layout(4, 0);
+        let top_header = top_layout.rail_header_rect.expect("rail header");
+        assert!((top_header.bottom() - area.bottom()).abs() < 0.6);
+        assert!(top_header.y > top.hero_rect.bottom());
+        for card in &top_layout.side_rects {
+            assert!(card.y > top.hero_rect.bottom());
+            assert!(card.bottom() <= top_header.y - FOCUS_RAIL_HEADER_GAP + 0.6);
+            assert!(card.bottom() <= area.bottom() + 0.5);
+        }
+    }
+
+    #[test]
+    fn landscape_remaining_windows_can_dock_to_the_bottom_of_the_rail() {
+        let area = RectF::new(16.0, 103.0, 2528.0, 1323.0);
+        let opts = FocusLayoutOptions {
+            rail_header_bottom: true,
+            ..Default::default()
+        };
+        let template = FocusLayoutTemplate::build_with_options(
+            area,
+            &[16.0 / 9.0; 3],
+            1,
+            FOCUS_DEFAULT_ASPECT,
+            opts,
+        )
+        .expect("landscape template");
+        let layout = template.layout(3, 0);
+        let header = layout.rail_header_rect.expect("rail header");
+        assert!((header.bottom() - area.bottom()).abs() < 0.6);
+        assert!(header.x > layout.hero_rect.right());
+        for card in &layout.side_rects {
+            assert!(card.x >= header.x - 0.5);
+            assert!(card.bottom() <= header.y - FOCUS_RAIL_HEADER_GAP + 0.6);
+            assert!(card.y >= area.y - 0.5);
+        }
+        assert!(layout.side_rects[1].y < layout.side_rects[0].y);
+    }
+
+    #[test]
+    fn manual_focus_hero_extent_is_respected_and_clamped() {
+        let portrait = RectF::new(16.0, 24.0, 1408.0, 2433.0);
+        let half = FocusLayoutOptions {
+            hero_bottom: true,
+            hero_extent: Some(portrait.h * 0.5),
+            ..Default::default()
+        };
+        let p = compute_focus_layout_ext(
+            portrait,
+            &[16.0 / 9.0; 4],
+            0,
+            0,
+            16.0 / 9.0,
+            half,
+        );
+        assert!((p.hero_rect.h - portrait.h * 0.5).abs() < 0.6);
+        assert!((p.hero_rect.bottom() - portrait.bottom()).abs() < 0.6);
+        for card in &p.side_rects {
+            assert!(card.y >= portrait.y - 0.5);
+            assert!(card.bottom() <= p.hero_rect.y - FOCUS_HERO_GAP + 0.6);
+            assert!(card.right() <= portrait.right() + 0.5);
+        }
+
+        // Extreme requested extents are clamped to safe bounds: the rail always stays usable
+        // and every rectangle remains inside the workspace.
+        for extent in [-100.0f32, 10.0, portrait.h, portrait.h * 99.0] {
+            let opts = FocusLayoutOptions {
+                hero_bottom: true,
+                hero_extent: Some(extent),
+                ..Default::default()
+            };
+            let fl = compute_focus_layout_ext(
+                portrait,
+                &[16.0 / 9.0; 6],
+                0,
+                0,
+                FOCUS_DEFAULT_ASPECT,
+                opts,
+            );
+            let (lo, hi) = manual_focus_hero_bounds(portrait, true);
+            assert!(fl.hero_rect.h >= lo - 0.5 && fl.hero_rect.h <= hi + 0.5);
+            assert!(!fl.side_rects.is_empty());
+            for card in &fl.side_rects {
+                assert!(card.y >= portrait.y - 0.5, "card outside area: {card:?}");
+                assert!(card.bottom() <= fl.hero_rect.y - FOCUS_HERO_GAP + 0.6);
+                assert!(card.bottom() <= portrait.bottom() + 0.5);
+            }
+        }
+
+        let landscape = RectF::new(16.0, 103.0, 2528.0, 1323.0);
+        for extent in [200.0f32, landscape.w * 0.5, landscape.w * 0.8, 100000.0] {
+            let opts = FocusLayoutOptions {
+                hero_extent: Some(extent),
+                ..Default::default()
+            };
+            let fl = compute_focus_layout_ext(
+                landscape,
+                &[16.0 / 9.0; 4],
+                0,
+                1,
+                FOCUS_DEFAULT_ASPECT,
+                opts,
+            );
+            let (lo, hi) = manual_focus_hero_bounds(landscape, false);
+            assert!(fl.hero_rect.w >= lo - 0.5 && fl.hero_rect.w <= hi + 0.5);
+            assert!((fl.hero_rect.x - landscape.x).abs() < 0.5);
+            assert!(!fl.side_rects.is_empty());
+            for card in &fl.side_rects {
+                assert!(card.x >= fl.hero_rect.right() + FOCUS_HERO_GAP - 0.6);
+                assert!(card.right() <= landscape.right() + 0.5);
+                assert!(card.bottom() <= landscape.bottom() + 0.5);
+            }
+            // A frozen template keeps the same hero when extra windows arrive.
+            if let Some(template) = FocusLayoutTemplate::build_with_options(
+                landscape,
+                &[16.0 / 9.0; 4],
+                1,
+                FOCUS_DEFAULT_ASPECT,
+                opts,
+            ) {
+                let more = template.layout(template.capacity + 3, 0);
+                assert_same_rect(more.hero_rect, template.hero_rect);
+                assert_eq!(more.rail_total, template.capacity + 3);
+            }
+        }
+    }
+
+    #[test]
+    fn focus_hud_can_move_to_the_bottom_and_only_in_focus_mode() {
+        let (w, h) = (1408.0, 2450.0);
+        let (top_hud, top_sub, top_area) = stage_chrome_geometry(w, h, true, false);
+        assert!((top_hud - 12.0).abs() < 0.01);
+        assert!((top_sub - 65.0).abs() < 0.01);
+        assert!((top_area.y - 103.0).abs() < 0.01);
+        assert!((top_area.bottom() - (h - 14.0)).abs() < 0.01);
+
+        let (bot_hud, bot_sub, bot_area) = stage_chrome_geometry(w, h, true, true);
+        assert!((bot_sub - (h - 40.0)).abs() < 0.01);
+        assert!((bot_hud - (h - 93.0)).abs() < 0.01);
+        assert!((bot_area.y - 14.0).abs() < 0.01);
+        assert!((bot_area.bottom() - (bot_hud - 10.0)).abs() < 0.01);
+        assert!((bot_area.bottom() - (h - 103.0)).abs() < 0.01);
+        assert_eq!(bot_area.w, top_area.w);
+        assert!((bot_area.h - top_area.h).abs() < 0.01);
+
+        // Spatial/Strip never move their HUD even if the Focus preference is "bottom".
+        let (_, _, spatial_area) = stage_chrome_geometry(w, h, false, true);
+        assert!((spatial_area.y - 103.0).abs() < 0.01);
+        assert!((spatial_area.bottom() - (h - 14.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn primary_and_secondary_focus_chrome_positions_are_independent() {
+        let mut view = StageWallView::new(1280, 720).expect("stage wall test view");
+        let mut cfg = MacDeskConfig::default();
+        cfg.stage_wall.focus_hud_vertical = "bottom".into();
+        cfg.stage_wall.focus_secondary_hud_vertical = "top".into();
+        cfg.stage_wall.focus_rail_header_vertical = "top".into();
+        cfg.stage_wall.focus_secondary_rail_header_vertical = "bottom".into();
+
+        view.open_with_config(&cfg);
+        assert!(!view.secondary);
+        assert!(view.focus_hud_bottom, "primary HUD should use the primary value");
+        assert!(!view.focus_rail_header_bottom, "primary rail should use the primary value");
+
+        view.secondary = true;
+        view.open_with_config(&cfg);
+        assert!(!view.focus_hud_bottom, "secondary HUD should use the secondary value");
+        assert!(view.focus_rail_header_bottom, "secondary rail should use the secondary value");
+        view.close();
+    }
+
+    #[test]
+    fn cockpit_close_is_an_idempotent_controller_request_for_its_own_display() -> anyhow::Result<()> {
+        let mut view = StageWallView::new(1280, 720)?;
+        view.open_with_config(&MacDeskConfig::default());
+        let mut actions = Vec::new();
+        view.request_close(&mut actions);
+        assert!(view.open, "the view waits for the controller instead of tearing down alone");
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(
+            &actions[0],
+            AppAction::CloseStageWall { monitor, secondary: false }
+                if *monitor == view.monitor_rect()
+        ));
+        // The controller owns cleanup: a repeated close request is harmless and only this view
+        // has to be closed by its own request.
+        view.close();
+        assert!(!view.open);
+        Ok(())
+    }
+
+    #[test]
     fn portrait_cockpit_layouts_stay_inside_workspace_for_all_modes() {
         let area = RectF::new(16.0, 103.0, 1408.0, 2450.0);
         for (mode, n) in [
@@ -4294,7 +5762,9 @@ mod tests {
 
     #[test]
     fn explicit_transfer_handoff_hides_source_until_snapshot_center_moves_to_peer() {
-        let mut view = StageWallView::new(1920, 1080).expect("stage wall test view");
+        let (primary, _) = get_primary_monitor_rects();
+        let mut view =
+            StageWallView::new(primary.width(), primary.height()).expect("stage wall test view");
         view.open = true;
         view.filter_to_monitor = true;
         let hwnd = 4242;
@@ -4302,10 +5772,10 @@ mod tests {
         view.selected_hwnd = hwnd;
 
         let peer = ScreenRect {
-            left: 1920,
-            top: 0,
-            right: 3200,
-            bottom: 1200,
+            left: primary.right,
+            top: primary.top,
+            right: primary.right + 1280,
+            bottom: primary.bottom,
         };
         view.set_transfer_target(Some(peer));
         assert!(view.transfer_target.is_some());
@@ -4347,10 +5817,10 @@ mod tests {
         // Once the snapshot centers it on the peer monitor, the source releases its handoff;
         // geometry-based ownership now leaves the window only on the peer wall.
         snap.windows[0].rect = Some(ScreenRect {
-            left: 2400,
-            top: 200,
-            right: 3200,
-            bottom: 900,
+            left: peer.left + 100,
+            top: peer.top + 200,
+            right: peer.left + 900,
+            bottom: peer.top + 900,
         });
         view.refresh_handoffs(&snap);
         assert!(!view.handoff_out.contains(&hwnd));

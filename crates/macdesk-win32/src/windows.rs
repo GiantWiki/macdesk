@@ -24,7 +24,7 @@ use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, CreateRectRgn, DeleteDC, DeleteObject, GetDC,
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, RedrawWindow,
     ReleaseDC, SelectObject, GetWindowRgn, SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-    HDC, HMONITOR, MONITORINFO,
+    HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME,
     RDW_INVALIDATE, NULLREGION, SRCCOPY,
 };
@@ -147,6 +147,45 @@ pub fn monitor_rects_at(x: i32, y: i32) -> (ScreenRect, ScreenRect) {
         bottom: 1080,
     };
     (fallback, fallback)
+}
+
+/// Physical monitor rectangles paired with their Windows display-source names (`\\.\DISPLAY1`, ...).
+/// The device name stays stable across resolution/arrangement changes on the same output and is
+/// used as the identity for custom Stage Wall chain-launch rules.
+pub fn monitor_device_names() -> Vec<(ScreenRect, String)> {
+    unsafe extern "system" fn collect(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let monitors = unsafe { &mut *(data.0 as *mut Vec<(ScreenRect, String)>) };
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if unsafe { GetMonitorInfoW(hmon, &mut mi.monitorInfo) }.as_bool() {
+            monitors.push((
+                ScreenRect {
+                    left: mi.monitorInfo.rcMonitor.left,
+                    top: mi.monitorInfo.rcMonitor.top,
+                    right: mi.monitorInfo.rcMonitor.right,
+                    bottom: mi.monitorInfo.rcMonitor.bottom,
+                },
+                from_wide_slice(&mi.szDevice),
+            ));
+        }
+        BOOL(1)
+    }
+
+    let mut monitors = Vec::<(ScreenRect, String)>::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect),
+            LPARAM(&mut monitors as *mut _ as isize),
+        );
+    }
+    monitors
 }
 
 pub fn secondary_monitor_rects(taskbars_hidden: bool, include_lift: bool) -> Vec<(ScreenRect, i32)> {
