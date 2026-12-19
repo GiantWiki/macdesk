@@ -2296,17 +2296,15 @@ fn is_topmost_window(hwnd: HWND) -> bool {
 /// Put a widget in the topmost band (`topmost = true`) or back into the desktop layer.
 ///
 /// The desktop layer is **directly above the highest wallpaper host** — not `HWND_BOTTOM`, which is
-/// the absolute bottom of the Z-order (under `Progman`, painted over by the wallpaper), and not
-/// `HWND_NOTOPMOST`, which jumps the window to the TOP of the normal band and leaves it covering
-/// every app window (issue #19 follow-up: "小组件浮在我的窗口上面").
+/// the absolute bottom of the Z-order (under `Progman`, painted over by the wallpaper).
 ///
-/// The demote is a deliberate two-step hop, and both steps are required:
-/// `SetWindowPos(w, anchor)` puts `w` **below** the anchor when `w` is not topmost, and **above** it
-/// when `w` is — the direction depends on the window's current band. Relying on the one-step form
-/// therefore buried non-topmost widgets *under* the wallpaper (measured: step 0 above the widget was
-/// the host itself), the reconciler saw "covered" and re-pinned them every tick, and the widgets sat
-/// topmost over every app window forever. Entering the topmost band first makes the direction
-/// deterministic: from topmost, "after the anchor" always lands just above it.
+/// The demote takes two steps, and both are required:
+/// 1. `HWND_NOTOPMOST` — leave the topmost band explicitly. `SetWindowPos(w, <normal window>)` never
+///    clears `WS_EX_TOPMOST`, so any placement attempt that starts from a topmost window stays in
+///    the band, i.e. over every app window.
+/// 2. Insert after the lowest non-topmost window above the anchor. `SetWindowPos(w, H)` puts `w`
+///    **below** `H`, and the direction also depends on `w`'s band — hence step 1 first: from the
+///    normal band, "after the host's upper neighbour" always lands just above the host.
 ///
 /// The `topmost = false` path also re-checks the Z-order instead of trusting the `WS_EX_TOPMOST`
 /// flag. A window can lose its topmost bit yet end up at the top of the normal band (surface
@@ -2337,25 +2335,36 @@ pub fn set_widget_topmost(hwnd_id: isize, topmost: bool) -> bool {
             // The next reconcile tick retries once the shell has rebuilt its hosts.
             return false;
         }
-        if !is_top {
-            if SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags).is_err() {
-                return false;
-            }
+        // Step 1 — leave the topmost band explicitly. `SetWindowPos(w, normal_window)` does *not*
+        // clear `WS_EX_TOPMOST` (measured: a promoted widget inserted after a normal window stayed
+        // topmost), so the old "hop into the band, then insert above the anchor" sequence left the
+        // widget topmost over every application, and because the insert target below is always
+        // non-topmost the verification could then never pass: `reconcile_desktop_layer` retried
+        // every 120 ms forever and the widget kept covering app windows (issue #19 follow-up:
+        // "小组件还有时候会浮于顶部"). `HWND_NOTOPMOST` is the only documented way out of the band;
+        // it lands the window at the top of the normal band, which is already the right slot when
+        // nothing else lives above the anchor.
+        if SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags).is_err() {
+            return false;
         }
-        // In-process `SetWindowPos(w, H)` puts `w` BELOW `H` (measured: the widget ended up directly
-        // under the host and was painted over). Cross-process callers see the opposite, which is
-        // what made this look like a band-dependent behaviour. So to sit directly ABOVE the anchor
-        // we insert after the window that is directly above it.
+        // Step 2 — drop below the lowest non-topmost window above the anchor, i.e. directly into
+        // the desktop layer. In-process `SetWindowPos(w, H)` puts `w` BELOW `H` (measured: the
+        // widget ended up directly under the host and was painted over). Cross-process callers see
+        // the opposite, which is what made this look like band-dependent behaviour. So to sit
+        // directly ABOVE the anchor we insert after the window that is directly above it.
         //
-        // That window must not itself be topmost: inserting after a topmost window keeps `w` in the
-        // topmost band, i.e. over every app window. Z-order bands are absolute, so there is no
-        // non-topmost slot above a topmost window — walking further up cannot help. In that (rare)
-        // case `HWND_NOTOPMOST` is the correct answer: it clears the bit and lands `w` at the top of
-        // the normal band deterministically, without the churn of retrying every tick.
-        let mut above_anchor = HWND_NOTOPMOST;
+        // That window must not itself be topmost: inserting after a topmost window re-promotes `w`
+        // into the topmost band (measured). Z-order bands are absolute, so there is no non-topmost
+        // slot above a topmost window — walking up past them is the only option. Finding none means
+        // the step-1 landing spot is already correct.
+        let mut target = HWND(std::ptr::null_mut());
         if let Ok(mut prev) = GetWindow(anchor, GW_HWNDPREV) {
-            for _ in 0..8 {
-                if prev.0.is_null() || !is_topmost_window(prev) {
+            for _ in 0..16 {
+                if prev.0.is_null() {
+                    break;
+                }
+                if !is_topmost_window(prev) {
+                    target = prev;
                     break;
                 }
                 match GetWindow(prev, GW_HWNDPREV) {
@@ -2363,13 +2372,10 @@ pub fn set_widget_topmost(hwnd_id: isize, topmost: bool) -> bool {
                     _ => break,
                 }
             }
-            if !prev.0.is_null() && !is_topmost_window(prev) {
-                above_anchor = prev;
-            }
         }
-        SetWindowPos(hwnd, Some(above_anchor), 0, 0, 0, 0, flags).is_ok()
-            && !is_topmost_window(hwnd)
-            && widget_in_desktop_layer(hwnd_id)
+        let placed =
+            target.0.is_null() || SetWindowPos(hwnd, Some(target), 0, 0, 0, 0, flags).is_ok();
+        placed && !is_topmost_window(hwnd) && widget_in_desktop_layer(hwnd_id)
     }
 }
 
