@@ -76,7 +76,18 @@ pub(super) fn search<'a>(
     let category = category_id.and_then(|id| config.categories.iter().find(|c| c.id == id));
     let visible = catalog.iter().filter(|app| {
         let includes = |paths: &[String]| paths.iter().any(|p| p.eq_ignore_ascii_case(&app.path));
-        !includes(&config.hidden_apps) && category.is_none_or(|c| includes(&c.app_paths))
+        if includes(&config.hidden_apps) {
+            return false;
+        }
+        match category {
+            Some(category) => includes(&category.app_paths),
+            // "全部" is the uncategorized inbox. Once an app is filed under a category, it
+            // lives in that category's tab (or any other category it was also added to).
+            None => !config
+                .categories
+                .iter()
+                .any(|category| includes(&category.app_paths)),
+        }
     });
     let query = query.trim().to_lowercase();
     if query.is_empty() {
@@ -175,8 +186,45 @@ mod tests {
             let hits = search(&catalog, &config, Some("work"), query);
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].path, "B.exe");
-            assert_eq!(search(&catalog, &config, None, query).len(), 2);
+            // Filed apps leave "全部"; only the uncategorized C remains there.
+            let all = search(&catalog, &config, None, query);
+            assert_eq!(all.len(), 1);
+            assert_eq!(all[0].path, "C.exe");
         }
+    }
+
+    #[test]
+    fn categorized_apps_disappear_from_all_but_stay_in_each_assigned_category() {
+        let catalog = [
+            app("Steam", "steam.lnk"),
+            app("Browser", "chrome.exe"),
+            app("Inbox", "notes.exe"),
+        ];
+        let config = LaunchpadConfig {
+            categories: vec![
+                LaunchpadCategory {
+                    id: "games".into(),
+                    name: "游戏".into(),
+                    app_paths: vec!["STEAM.LNK".into()],
+                },
+                LaunchpadCategory {
+                    id: "daily".into(),
+                    name: "常用".into(),
+                    app_paths: vec!["steam.lnk".into(), "chrome.exe".into()],
+                },
+            ],
+            ..Default::default()
+        };
+        let paths = |category, query| {
+            search(&catalog, &config, category, query)
+                .iter()
+                .map(|app| app.path.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths(None, ""), ["notes.exe"]);
+        assert_eq!(paths(None, "steam"), Vec::<&str>::new());
+        assert_eq!(paths(Some("games"), ""), ["steam.lnk"]);
+        assert_eq!(paths(Some("daily"), ""), ["steam.lnk", "chrome.exe"]);
     }
 
     #[test]

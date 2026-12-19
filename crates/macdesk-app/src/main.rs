@@ -15,7 +15,7 @@ use crate::views::menubar::MenuBarView;
 use crate::views::overlays::{ActiveOverlay, OverlayHost};
 use crate::views::popovers::{ActivePopover, PopoverHost};
 use crate::views::settings::SettingsView;
-use crate::views::stage_wall::StageWallView;
+use crate::views::stage_wall::{stage_display_slots, StageDisplaySlot, StageWallView};
 use crate::views::todo::{todo_clear_done, todo_delete_at};
 use crate::views::widget_gallery::WidgetGalleryView;
 use crate::views::widgets::{next_widget_accent, next_widget_size, WidgetsView};
@@ -27,7 +27,7 @@ use macdesk_core::ai_quota::{merge_ai_quota_providers, AiProviderQuota};
 use macdesk_core::compatibility::{native_compatibility_app, native_system_surface, toggle_native_app};
 use macdesk_core::config::{
     should_reserve_menubar_work_area, AiRelayConfig, ConfigStore, DockPin, HotCornersConfig,
-    LaunchpadCategory, MacDeskConfig, SecondaryTaskbarMode, WidgetItemConfig,
+    LaunchpadCategory, MacDeskConfig, SecondaryTaskbarMode, StageChainRule, WidgetItemConfig,
 };
 use macdesk_core::dock_metrics::{should_reserve_dock_work_area, ScreenRect};
 use macdesk_core::island_model::format_net_speed_short;
@@ -86,6 +86,361 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
+fn secondary_stage_wall_monitors() -> Vec<ScreenRect> {
+    let mut monitors: Vec<ScreenRect> = secondary_monitor_rects(false, false)
+        .into_iter()
+        .map(|(rect, _)| rect)
+        .collect();
+    monitors.sort_by_key(|m| (m.left, m.top, m.right, m.bottom));
+    monitors.dedup();
+    monitors
+}
+
+fn stage_monitor_is_primary(monitor: ScreenRect) -> bool {
+    get_primary_monitor_rects().0 == monitor
+}
+
+fn stage_any_open(primary: &StageWallView, secondaries: &[StageWallView]) -> bool {
+    primary.open || secondaries.iter().any(|wall| wall.open)
+}
+
+fn mark_stage_walls_dirty(primary: &mut StageWallView, secondaries: &mut [StageWallView]) {
+    if primary.open {
+        primary.dirty = true;
+    }
+    for wall in secondaries.iter_mut().filter(|wall| wall.open) {
+        wall.dirty = true;
+    }
+}
+
+/// The primary cockpit lists every desktop window when it is the only cockpit. As soon as any
+/// secondary cockpit is open, each open cockpit owns only the windows on its own display.
+fn reconcile_stage_primary_filter(primary: &mut StageWallView, secondaries: &[StageWallView]) {
+    primary.set_filter_to_monitor(secondaries.iter().any(|wall| wall.open));
+}
+
+fn open_secondary_stage_wall(
+    monitor: ScreenRect,
+    cfg: &MacDeskConfig,
+    walls: &mut Vec<StageWallView>,
+    own_hwnd_set: &mut HashSet<isize>,
+    bg: &BackgroundRuntime,
+    logger: &Logger,
+) -> bool {
+    if stage_monitor_is_primary(monitor) || walls.iter().any(|wall| wall.monitor_rect() == monitor) {
+        return false;
+    }
+    match StageWallView::new_for_monitor(monitor) {
+        Ok(mut wall) => {
+            wall.open_with_config(cfg);
+            let hwnd = wall.win.hwnd_isize();
+            own_hwnd_set.insert(hwnd);
+            bg.register_own_hwnd(hwnd);
+            walls.push(wall);
+            walls.sort_by_key(|wall| {
+                let rect = wall.monitor_rect();
+                (rect.left, rect.top, rect.right, rect.bottom)
+            });
+            true
+        }
+        Err(err) => {
+            logger.warn(
+                "stage_wall",
+                format!("无法创建副屏台前驾驶舱 @{},{}: {err:#}", monitor.left, monitor.top),
+            );
+            false
+        }
+    }
+}
+
+fn remove_secondary_stage_wall(
+    monitor: ScreenRect,
+    walls: &mut Vec<StageWallView>,
+    own_hwnd_set: &mut HashSet<isize>,
+    bg: &BackgroundRuntime,
+) -> bool {
+    let Some(index) = walls.iter().position(|wall| wall.monitor_rect() == monitor) else {
+        return false;
+    };
+    let mut wall = walls.remove(index);
+    wall.close();
+    let hwnd = wall.win.hwnd_isize();
+    own_hwnd_set.remove(&hwnd);
+    bg.unregister_own_hwnd(hwnd);
+    true
+}
+
+/// After a display topology change, restore and release cockpits on monitors that disappeared.
+/// Existing cockpits stay open; a topology change must never re-open a cockpit the user closed,
+/// nor launch a linked cockpit that was not started by a primary launch.
+fn close_disconnected_stage_walls(
+    connected_secondaries: &[ScreenRect],
+    walls: &mut Vec<StageWallView>,
+    own_hwnd_set: &mut HashSet<isize>,
+    bg: &BackgroundRuntime,
+) {
+    let mut index = 0;
+    while index < walls.len() {
+        if connected_secondaries.contains(&walls[index].monitor_rect()) {
+            index += 1;
+            continue;
+        }
+        let mut wall = walls.remove(index);
+        wall.close();
+        let hwnd = wall.win.hwnd_isize();
+        own_hwnd_set.remove(&hwnd);
+        bg.unregister_own_hwnd(hwnd);
+    }
+}
+
+fn close_secondary_stage_walls(
+    walls: &mut Vec<StageWallView>,
+    own_hwnd_set: &mut HashSet<isize>,
+    bg: &BackgroundRuntime,
+) {
+    for mut wall in walls.drain(..) {
+        wall.close();
+        let hwnd = wall.win.hwnd_isize();
+        own_hwnd_set.remove(&hwnd);
+        bg.unregister_own_hwnd(hwnd);
+    }
+}
+
+/// Pairs each open cockpit with one open peer monitor for its card transfer button:
+/// main → first open secondary, secondary → main. With no peer wall the action is hidden.
+fn sync_stage_transfer_targets(
+    primary: &mut StageWallView,
+    secondaries: &mut [StageWallView],
+) {
+    let primary_rect = primary.monitor_rect();
+    let primary_target = if primary.open {
+        secondaries
+            .iter()
+            .find(|wall| wall.open)
+            .map(|wall| wall.monitor_rect())
+    } else {
+        None
+    };
+    primary.set_transfer_target(primary_target);
+    for wall in secondaries.iter_mut() {
+        wall.set_transfer_target((primary.open && wall.open).then_some(primary_rect));
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum StageTogglePlan {
+    Noop,
+    Close(ScreenRect),
+    Open {
+        trigger: ScreenRect,
+        cascade: Vec<ScreenRect>,
+    },
+}
+
+/// Resolve every automatic target reachable from `trigger_idx` under the selected chain mode.
+/// Presets are role-based so they adapt to any number of connected displays; custom rules are a
+/// directed graph and are traversed transitively (cycles launch each screen once). The traversal
+/// intentionally does not stop at screens that happen to be open already: rules describe what a
+/// launch reaches, independent of the transient open/closed state of intermediates.
+fn stage_chain_cascade(
+    slots: &[StageDisplaySlot],
+    trigger_idx: usize,
+    chain_mode: &str,
+    chain_rules: &[StageChainRule],
+) -> Vec<ScreenRect> {
+    let mut reached = vec![false; slots.len()];
+    reached[trigger_idx] = true;
+    match chain_mode {
+        "primary_all" if slots[trigger_idx].is_primary => {
+            for (index, slot) in slots.iter().enumerate() {
+                if !slot.is_primary {
+                    reached[index] = true;
+                }
+            }
+        }
+        "custom" => {
+            let mut queue = vec![trigger_idx];
+            let mut cursor = 0usize;
+            while cursor < queue.len() {
+                let from = queue[cursor];
+                cursor += 1;
+                for (to, slot) in slots.iter().enumerate() {
+                    if reached[to] {
+                        continue;
+                    }
+                    if chain_rules
+                        .iter()
+                        .any(|rule| rule.from == slots[from].id && rule.to == slot.id)
+                    {
+                        reached[to] = true;
+                        queue.push(to);
+                    }
+                }
+            }
+        }
+        // A secondary launch never summons primary/siblings in the primary_all preset;
+        // independent has no outgoing edges.
+        _ => {}
+    }
+    slots
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != trigger_idx && reached[*index])
+        .map(|(_, slot)| slot.rect)
+        .collect()
+}
+
+/// Pure launch matrix for one screen toggle. Closing always affects only the selected cockpit;
+/// opening resolves the chain from the selected display under the active mode.
+fn plan_stage_toggle(
+    target: ScreenRect,
+    slots: &[StageDisplaySlot],
+    open_rects: &[ScreenRect],
+    chain_mode: &str,
+    chain_rules: &[StageChainRule],
+) -> StageTogglePlan {
+    let Some(index) = slots.iter().position(|slot| slot.rect == target) else {
+        // A stale button/hotkey target (for example a monitor unplugged a moment ago) must not
+        // accidentally fall back to launching the primary cockpit.
+        return StageTogglePlan::Noop;
+    };
+    if open_rects.contains(&target) {
+        return StageTogglePlan::Close(target);
+    }
+    StageTogglePlan::Open {
+        trigger: target,
+        cascade: stage_chain_cascade(slots, index, chain_mode, chain_rules),
+    }
+}
+
+fn plan_stage_toggle_for_current_topology(
+    target: ScreenRect,
+    cfg: &MacDeskConfig,
+    primary: &StageWallView,
+    secondaries: &[StageWallView],
+) -> StageTogglePlan {
+    let slots = stage_display_slots();
+    let mut open_rects = Vec::with_capacity(secondaries.len() + 1);
+    if primary.open {
+        open_rects.push(primary.monitor_rect());
+    }
+    open_rects.extend(
+        secondaries
+            .iter()
+            .filter(|wall| wall.open)
+            .map(StageWallView::monitor_rect),
+    );
+    plan_stage_toggle(
+        target,
+        &slots,
+        &open_rects,
+        cfg.stage_wall.effective_chain_mode(),
+        &cfg.stage_wall.chain_rules,
+    )
+}
+
+fn apply_stage_toggle_plan(
+    plan: StageTogglePlan,
+    cfg: &MacDeskConfig,
+    primary: &mut StageWallView,
+    secondaries: &mut Vec<StageWallView>,
+    own_hwnd_set: &mut HashSet<isize>,
+    bg: &BackgroundRuntime,
+    logger: &Logger,
+) {
+    let mut opened = false;
+    match plan {
+        StageTogglePlan::Noop => return,
+        StageTogglePlan::Close(monitor) => {
+            if stage_monitor_is_primary(monitor) {
+                if primary.open {
+                    primary.close();
+                    logger.info("stage", "台前驾驶舱[主屏] -> 关闭（其他已打开的屏保持）");
+                }
+            } else if remove_secondary_stage_wall(monitor, secondaries, own_hwnd_set, bg) {
+                logger.info(
+                    "stage",
+                    format!(
+                        "台前驾驶舱[副屏 @{},{}] -> 关闭（其他已打开的屏保持）",
+                        monitor.left, monitor.top
+                    ),
+                );
+            }
+        }
+        StageTogglePlan::Open { trigger, cascade } => {
+            let slots = stage_display_slots();
+            let mut newly_opened = 0usize;
+            for monitor in std::iter::once(trigger).chain(cascade) {
+                let already_open = if stage_monitor_is_primary(monitor) {
+                    primary.open
+                } else {
+                    secondaries
+                        .iter()
+                        .any(|wall| wall.open && wall.monitor_rect() == monitor)
+                };
+                if already_open {
+                    continue;
+                }
+                let did_open = if stage_monitor_is_primary(monitor) {
+                    primary.open_with_config(cfg);
+                    true
+                } else {
+                    open_secondary_stage_wall(
+                        monitor,
+                        cfg,
+                        secondaries,
+                        own_hwnd_set,
+                        bg,
+                        logger,
+                    )
+                };
+                if did_open {
+                    opened = true;
+                    newly_opened += 1;
+                }
+            }
+            if newly_opened > 0 {
+                let slot_label = slots
+                    .iter()
+                    .find(|slot| slot.rect == trigger)
+                    .map(|slot| slot.label.as_str())
+                    .unwrap_or("目标屏");
+                logger.info(
+                    "stage",
+                    format!(
+                        "台前驾驶舱[{slot_label}] -> 打开（连锁共新开 {newly_opened} 块）"
+                    ),
+                );
+            }
+        }
+    }
+    reconcile_stage_primary_filter(primary, secondaries);
+    sync_stage_transfer_targets(primary, secondaries);
+    if opened {
+        bg.send(WorkerCommand::LoadDownloads);
+    }
+}
+
+/// After an explicit cross-monitor transfer, do not wait for the worker's next debounced
+/// snapshot: re-scan synchronously so both cockpits render the new ownership immediately.
+fn refresh_snapshot_after_stage_transfer(
+    snap: &mut AppSnapshot,
+    cfg: &MacDeskConfig,
+    own_hwnd_set: &HashSet<isize>,
+    dpi_scale: f32,
+) {
+    let dpi = dpi_scale.max(0.5);
+    let top_bar_h = if should_reserve_menubar_work_area(&cfg.menubar) {
+        (32.0 * dpi).round() as i32
+    } else {
+        0
+    };
+    let dock_zone_h = ((cfg.dock.icon_size + cfg.dock.bottom_offset + 24.0) * dpi)
+        .round() as i32;
+    let fresh = macdesk_win32::windows::scan_desktop_windows(own_hwnd_set, top_bar_h, dock_zone_h);
+    snap.windows = fresh.windows;
+}
+
 fn main() {
     if let Err(err) = run() {
         eprintln!("MacDesk Native fatal error: {err:#}");
@@ -129,6 +484,7 @@ fn wrap_actions_on_monitor(actions: &mut [AppAction], monitor: ScreenRect, botto
                 | AppAction::FocusWindow(_)
                 | AppAction::MinimizeWindow(_)
                 | AppAction::CycleAppWindow { .. }
+                | AppAction::ToggleStageWall
         );
         if window_action {
             let inner = std::mem::replace(action, AppAction::ClosePopovers);
@@ -402,6 +758,7 @@ fn run() -> anyhow::Result<()> {
     let mut popovers = PopoverHost::new(screen_w, screen_h)?;
     let mut overlays = OverlayHost::new(screen_w, screen_h)?;
     let mut stage_wall = StageWallView::new(screen_w, screen_h)?;
+    let mut secondary_stage_walls = Vec::<StageWallView>::new();
     let mut widget_gallery = WidgetGalleryView::new(screen_w, screen_h)?;
     let mut settings = SettingsView::new()?;
     settings.restore_window_size(&cfg_store.data);
@@ -657,6 +1014,7 @@ fn run() -> anyhow::Result<()> {
                 }
             }
             "updates" => settings.open_tab(8),
+            "stage" => settings.open_tab(6),
             "compat" => {
                 settings.open_tab(10);
             }
@@ -818,6 +1176,9 @@ fn run() -> anyhow::Result<()> {
                 DispatchMessageW(&msg);
             }
         }
+        if stage_wall.open || !secondary_stage_walls.is_empty() {
+            sync_stage_transfer_targets(&mut stage_wall, &mut secondary_stage_walls);
+        }
 
         if settings_request.take()? {
             // Apply the request before draining window events. A close or minimize in
@@ -871,7 +1232,7 @@ fn run() -> anyhow::Result<()> {
                                 a.hwnd != b.hwnd || a.minimized != b.minimized || a.is_active != b.is_active
                                     || a.title != b.title || a.app_name != b.app_name || a.exe_path != b.exe_path
                             });
-                    let stage_windows_changed = stage_wall.open && {
+                    let stage_windows_changed = stage_any_open(&stage_wall, &secondary_stage_walls) && {
                         if s.windows.len() != snap.windows.len() {
                             true
                         } else {
@@ -883,6 +1244,7 @@ fn run() -> anyhow::Result<()> {
                                         ow.title != nw.title
                                             || ow.app_name != nw.app_name
                                             || ow.minimized != nw.minimized
+                                            || ow.rect != nw.rect
                                     }
                                     None => true,
                                 }
@@ -919,7 +1281,7 @@ fn run() -> anyhow::Result<()> {
                         bg.set_fullscreen_active(next_fs || snap.native_compatibility);
                         set_fullscreen_bypass(session_locked || next_fs);
                         if !is_test_run {
-                            if next_fs || snap.native_compatibility || stage_wall.open {
+                            if next_fs || snap.native_compatibility || stage_any_open(&stage_wall, &secondary_stage_walls) {
                                 let _ = unregister_raw_mouse_sink();
                             } else if !session_locked && !is_raw_mouse_sink_active() {
                                 raw_sink_ok = register_raw_mouse_sink(menubar.win.hwnd());
@@ -952,7 +1314,7 @@ fn run() -> anyhow::Result<()> {
                         island.mark_state_dirty();
                     }
                     if stage_windows_changed {
-                        stage_wall.dirty = true;
+                        mark_stage_walls_dirty(&mut stage_wall, &mut secondary_stage_walls);
                     }
                     if matches!(overlays.active, ActiveOverlay::Switcher { .. }) {
                         overlays.dirty = true;
@@ -1018,9 +1380,9 @@ fn run() -> anyhow::Result<()> {
                     if bat_changed && matches!(popovers.active, ActivePopover::Battery { .. }) {
                         popovers.dirty = true;
                     }
-                    if stage_wall.open && stage_cpu_ram_changed {
+                    if stage_any_open(&stage_wall, &secondary_stage_walls) && stage_cpu_ram_changed {
                         last_stage_stats_paint = Instant::now();
-                        stage_wall.dirty = true;
+                        mark_stage_walls_dirty(&mut stage_wall, &mut secondary_stage_walls);
                     }
                     if settings.open && !settings.minimized && settings.active_tab == 8 && mem_changed {
                         settings.dirty = true;
@@ -1201,8 +1563,8 @@ fn run() -> anyhow::Result<()> {
                     if matches!(popovers.active, ActivePopover::AiQuota { .. }) {
                         popovers.dirty = true;
                     }
-                    if stage_wall.open && changed {
-                        stage_wall.dirty = true;
+                    if stage_any_open(&stage_wall, &secondary_stage_walls) && changed {
+                        mark_stage_walls_dirty(&mut stage_wall, &mut secondary_stage_walls);
                     }
                 }
                 WorkerEvent::RelaysUpdated(relays) => {
@@ -1229,8 +1591,8 @@ fn run() -> anyhow::Result<()> {
                     if matches!(popovers.active, ActivePopover::AiQuota { .. }) {
                         popovers.dirty = true;
                     }
-                    if stage_wall.open && changed {
-                        stage_wall.dirty = true;
+                    if stage_any_open(&stage_wall, &secondary_stage_walls) && changed {
+                        mark_stage_walls_dirty(&mut stage_wall, &mut secondary_stage_walls);
                     }
                 }
                 WorkerEvent::WeatherUpdated { key, weather } => {
@@ -1248,8 +1610,8 @@ fn run() -> anyhow::Result<()> {
                     snap.proxy = p;
                     if changed {
                         menubar.dirty = true;
-                        if stage_wall.open {
-                            stage_wall.dirty = true;
+                        if stage_any_open(&stage_wall, &secondary_stage_walls) {
+                            mark_stage_walls_dirty(&mut stage_wall, &mut secondary_stage_walls);
                         }
                     }
                 }
@@ -1270,6 +1632,9 @@ fn run() -> anyhow::Result<()> {
                 }
                 WorkerEvent::TrayUpdated(items) => {
                     snap.tray_items = items;
+                    if stage_any_open(&stage_wall, &secondary_stage_walls) {
+                        mark_stage_walls_dirty(&mut stage_wall, &mut secondary_stage_walls);
+                    }
                     if !cfg_store.data.tray.pinned_apps.is_empty() {
                         sync_pinned_gpu_keys(&mut gpu, &cfg_store.data, &snap);
                         menubar.dirty = true;
@@ -1284,8 +1649,8 @@ fn run() -> anyhow::Result<()> {
                     if matches!(popovers.active, ActivePopover::Downloads { .. }) {
                         popovers.dirty = true;
                     }
-                    if stage_wall.open && top_changed {
-                        stage_wall.dirty = true;
+                    if stage_any_open(&stage_wall, &secondary_stage_walls) && top_changed {
+                        mark_stage_walls_dirty(&mut stage_wall, &mut secondary_stage_walls);
                     }
                 }
                 WorkerEvent::FolderBoxLoaded { path, entries } => {
@@ -1426,8 +1791,8 @@ fn run() -> anyhow::Result<()> {
                         if widget_gallery.open {
                             widget_gallery.dirty = true;
                         }
-                        if stage_wall.open {
-                            stage_wall.dirty = true;
+                        if stage_any_open(&stage_wall, &secondary_stage_walls) {
+                            mark_stage_walls_dirty(&mut stage_wall, &mut secondary_stage_walls);
                         }
                         if settings.open && !settings.minimized {
                             settings.dirty = true;
@@ -1517,8 +1882,15 @@ fn run() -> anyhow::Result<()> {
                     if overlays.active != ActiveOverlay::None && !is_tray && !is_wall {
                         overlays.dirty = true;
                     }
-                    if stage_wall.open && !is_tray && !is_wall && stage_wall.wants_icon(&path) {
-                        stage_wall.dirty = true;
+                    if !is_tray && !is_wall {
+                        if stage_wall.open && stage_wall.wants_icon(&path) {
+                            stage_wall.dirty = true;
+                        }
+                        for wall in &mut secondary_stage_walls {
+                            if wall.open && wall.wants_icon(&path) {
+                                wall.dirty = true;
+                            }
+                        }
                     }
                     if settings.open
                         && !settings.minimized
@@ -1700,7 +2072,7 @@ fn run() -> anyhow::Result<()> {
             match hk {
                 HotkeyEvent::ToggleLaunchpad => actions.push(AppAction::ToggleLaunchpad),
                 HotkeyEvent::ToggleSwitcher => actions.push(AppAction::ToggleSwitcher),
-                HotkeyEvent::ToggleStageWall => actions.push(AppAction::ToggleStageWall),
+                HotkeyEvent::ToggleStageWall => actions.push(AppAction::ToggleStageWallAtCursor),
                 HotkeyEvent::StartColorPicker => actions.push(AppAction::StartColorPicker),
                 HotkeyEvent::ToggleTaskbar => actions.push(AppAction::ToggleTaskbarTemp),
                 HotkeyEvent::SnapLeft => actions.push(AppAction::SnapWindow(SnapLayout::Left)),
@@ -1884,12 +2256,13 @@ fn run() -> anyhow::Result<()> {
             && actions.is_empty()
             && !hot_corner_pending
             && !has_any_window_event()
-            && (stage_wall.open || (!menubar.dirty && !dock.dirty && !island.dirty
+            && (stage_any_open(&stage_wall, &secondary_stage_walls) || (!menubar.dirty && !dock.dirty && !island.dirty
                 && !secondary_menubars.iter().any(|bar| bar.dirty)))
             && !widgets.dirty
             && !popovers.dirty
             && !overlays.dirty
             && !stage_wall.dirty
+            && !secondary_stage_walls.iter().any(|wall| wall.dirty)
             && !widget_gallery.dirty
             && !settings.dirty
             && !matches!(overlays.active, ActiveOverlay::ColorPicker)
@@ -2080,6 +2453,9 @@ fn run() -> anyhow::Result<()> {
             }
             overlays.handle_events(&cfg_store.data, &snap, &mut actions);
             stage_wall.handle_events(&snap, &mut actions);
+            for wall in &mut secondary_stage_walls {
+                wall.handle_events(&snap, &mut actions);
+            }
             widget_gallery.handle_events(&mut actions);
             settings.handle_events(&mut cfg_store.data, &mut actions);
         }
@@ -2094,6 +2470,7 @@ fn run() -> anyhow::Result<()> {
         for bar in &mut secondary_menubars {
             bar.sync_tray_hover(&mut tray_hover_actions);
         }
+        stage_wall.sync_tray_hover(&snap, &mut tray_hover_actions);
         let (leaves, rest): (Vec<_>, Vec<_>) = tray_hover_actions
             .into_iter()
             .partition(|a| matches!(a, AppAction::TrayHover { entered: false, .. }));
@@ -3008,14 +3385,220 @@ fn run() -> anyhow::Result<()> {
                 AppAction::ToggleStageWall => {
                     overlays.close();
                     popovers.close();
-                    stage_wall.toggle(&cfg_store.data);
-                    if stage_wall.open {
-                        bg.send(WorkerCommand::LoadDownloads);
-                    }
-                    logger.debug(
-                        "stage",
-                        format!("台前驾驶舱 -> {}", if stage_wall.open { "打开" } else { "关闭" }),
+                    let target = dock_monitor
+                        .map(|(monitor, _)| monitor)
+                        .unwrap_or_else(|| get_primary_monitor_rects().0);
+                    let plan = plan_stage_toggle_for_current_topology(
+                        target,
+                        &cfg_store.data,
+                        &stage_wall,
+                        &secondary_stage_walls,
                     );
+                    apply_stage_toggle_plan(
+                        plan,
+                        &cfg_store.data,
+                        &mut stage_wall,
+                        &mut secondary_stage_walls,
+                        &mut own_hwnd_set,
+                        &bg,
+                        &logger,
+                    );
+                }
+                AppAction::ToggleStageWallOn { monitor } => {
+                    overlays.close();
+                    popovers.close();
+                    let plan = plan_stage_toggle_for_current_topology(
+                        monitor,
+                        &cfg_store.data,
+                        &stage_wall,
+                        &secondary_stage_walls,
+                    );
+                    apply_stage_toggle_plan(
+                        plan,
+                        &cfg_store.data,
+                        &mut stage_wall,
+                        &mut secondary_stage_walls,
+                        &mut own_hwnd_set,
+                        &bg,
+                        &logger,
+                    );
+                }
+                AppAction::ToggleStageWallAtCursor => {
+                    overlays.close();
+                    popovers.close();
+                    let (cursor_x, cursor_y) = get_cursor_pos();
+                    let (target, _) =
+                        macdesk_win32::windows::monitor_rects_at(cursor_x, cursor_y);
+                    let plan = plan_stage_toggle_for_current_topology(
+                        target,
+                        &cfg_store.data,
+                        &stage_wall,
+                        &secondary_stage_walls,
+                    );
+                    apply_stage_toggle_plan(
+                        plan,
+                        &cfg_store.data,
+                        &mut stage_wall,
+                        &mut secondary_stage_walls,
+                        &mut own_hwnd_set,
+                        &bg,
+                        &logger,
+                    );
+                }
+                AppAction::CloseStageWall { monitor, secondary } => {
+                    if secondary {
+                        let closed = remove_secondary_stage_wall(
+                            monitor,
+                            &mut secondary_stage_walls,
+                            &mut own_hwnd_set,
+                            &bg,
+                        );
+                        if closed {
+                            logger.info(
+                                "stage",
+                                format!(
+                                    "台前驾驶舱[副屏 @{},{}] -> 关闭（其他已打开的屏保持）",
+                                    monitor.left, monitor.top
+                                ),
+                            );
+                        }
+                    } else if stage_wall.open {
+                        stage_wall.close();
+                        logger.info("stage", "台前驾驶舱[主屏] -> 关闭（其他已打开的屏保持）");
+                    }
+                    reconcile_stage_primary_filter(&mut stage_wall, &secondary_stage_walls);
+                    sync_stage_transfer_targets(&mut stage_wall, &mut secondary_stage_walls);
+                }
+                AppAction::ToggleStageChainRule { from, to } => {
+                    if !from.is_empty() && !to.is_empty() && from != to {
+                        let rules = &mut cfg_store.data.stage_wall.chain_rules;
+                        if let Some(index) = rules
+                            .iter()
+                            .position(|rule| rule.from == from && rule.to == to)
+                        {
+                            rules.remove(index);
+                        } else {
+                            rules.push(StageChainRule { from, to });
+                        }
+                        cfg_store.data.stage_wall.set_chain_mode("custom");
+                        queue_save_cfg(&bg, &cfg_store);
+                        bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                        mark_stage_walls_dirty(&mut stage_wall, &mut secondary_stage_walls);
+                        if settings.open {
+                            settings.dirty = true;
+                        }
+                    }
+                }
+                AppAction::ResetStageChainRules => {
+                    cfg_store.data.stage_wall.chain_rules.clear();
+                    cfg_store.data.stage_wall.normalize_chain_settings();
+                    queue_save_cfg(&bg, &cfg_store);
+                    bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                    mark_stage_walls_dirty(&mut stage_wall, &mut secondary_stage_walls);
+                    if settings.open {
+                        settings.dirty = true;
+                    }
+                }
+                AppAction::TransferStageWindow { hwnd, target } => {
+                    let mut source_primary = false;
+                    let mut source_secondary: Option<usize> = None;
+                    if stage_wall.release_window_for_transfer(hwnd) {
+                        source_primary = true;
+                    } else {
+                        for (index, wall) in secondary_stage_walls.iter_mut().enumerate() {
+                            if wall.release_window_for_transfer(hwnd) {
+                                source_secondary = Some(index);
+                                break;
+                            }
+                        }
+                    }
+                    if source_primary || source_secondary.is_some() {
+                        macdesk_win32::windows::reveal_window_for_transfer(hwnd);
+                        let moved = macdesk_win32::windows::move_window_to_monitor(hwnd, target)
+                            || macdesk_win32::windows::force_move_window_to_monitor(hwnd, target);
+                        if moved {
+                            macdesk_win32::windows::schedule_monitor_correction(hwnd, target);
+                            refresh_snapshot_after_stage_transfer(
+                                &mut snap,
+                                &cfg_store.data,
+                                &own_hwnd_set,
+                                menubar.win.dpi_scale,
+                            );
+                            if stage_wall.monitor_rect() == target {
+                                stage_wall.reveal_incoming_window(hwnd);
+                            }
+                            for wall in &mut secondary_stage_walls {
+                                if wall.monitor_rect() == target {
+                                    wall.reveal_incoming_window(hwnd);
+                                    break;
+                                }
+                            }
+                            logger.info(
+                                "stage",
+                                format!(
+                                    "台前窗口 hwnd={hwnd} 已送往另一块显示器 @{},{}",
+                                    target.left, target.top
+                                ),
+                            );
+                            mark_stage_walls_dirty(&mut stage_wall, &mut secondary_stage_walls);
+                            bg.send(WorkerCommand::RefreshNow);
+                        } else {
+                            if source_primary {
+                                stage_wall.cancel_transfer_handoff(hwnd);
+                            } else if let Some(index) = source_secondary {
+                                if let Some(wall) = secondary_stage_walls.get_mut(index) {
+                                    wall.cancel_transfer_handoff(hwnd);
+                                }
+                            }
+                            logger.warn(
+                                "stage",
+                                format!("台前窗口 hwnd={hwnd} 跨屏移动失败，已保留原归属"),
+                            );
+                        }
+                    } else {
+                        logger.warn(
+                            "stage",
+                            format!("台前窗口 hwnd={hwnd} 不在任何打开驾驶舱的归属表中"),
+                        );
+                    }
+                }
+                AppAction::SetStageFocusHeroGeometry {
+                    portrait,
+                    ratio,
+                    locked,
+                } => {
+                    let ratio = if ratio.is_finite() {
+                        ratio.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let sw = &mut cfg_store.data.stage_wall;
+                    if portrait {
+                        sw.focus_hero_height_ratio = ratio;
+                        sw.focus_hero_height_locked = locked;
+                    } else {
+                        sw.focus_hero_width_ratio = ratio;
+                        sw.focus_hero_width_locked = locked;
+                    }
+                    queue_save_cfg(&bg, &cfg_store);
+                    bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                    mark_stage_walls_dirty(&mut stage_wall, &mut secondary_stage_walls);
+                    if settings.open {
+                        settings.dirty = true;
+                    }
+                }
+                AppAction::ResetStageFocusHeroSize => {
+                    let sw = &mut cfg_store.data.stage_wall;
+                    sw.focus_hero_width_ratio = 0.0;
+                    sw.focus_hero_height_ratio = 0.0;
+                    sw.focus_hero_width_locked = false;
+                    sw.focus_hero_height_locked = false;
+                    queue_save_cfg(&bg, &cfg_store);
+                    bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                    mark_stage_walls_dirty(&mut stage_wall, &mut secondary_stage_walls);
+                    if settings.open {
+                        settings.dirty = true;
+                    }
                 }
                 AppAction::StartColorPicker => {
                     overlays.open(ActiveOverlay::ColorPicker);
@@ -3212,7 +3795,7 @@ fn run() -> anyhow::Result<()> {
                     queue_save_cfg(&bg, &cfg_store);
                     bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
                     settings.dirty = true;
-                    stage_wall.dirty = true;
+                    mark_stage_walls_dirty(&mut stage_wall, &mut secondary_stage_walls);
                     popovers.close();
                 }
                 AppAction::ToggleDockAutoHide => {
@@ -3351,9 +3934,7 @@ fn run() -> anyhow::Result<()> {
                     if widget_gallery.open {
                         widget_gallery.dirty = true;
                     }
-                    if stage_wall.open {
-                        stage_wall.dirty = true;
-                    }
+                    mark_stage_walls_dirty(&mut stage_wall, &mut secondary_stage_walls);
                     if settings.open && !settings.minimized {
                         settings.dirty = true;
                     }
@@ -3382,9 +3963,7 @@ fn run() -> anyhow::Result<()> {
                     if widget_gallery.open {
                         widget_gallery.dirty = true;
                     }
-                    if stage_wall.open {
-                        stage_wall.dirty = true;
-                    }
+                    mark_stage_walls_dirty(&mut stage_wall, &mut secondary_stage_walls);
                     if settings.open && !settings.minimized {
                         settings.dirty = true;
                     }
@@ -3414,9 +3993,7 @@ fn run() -> anyhow::Result<()> {
                     if widget_gallery.open {
                         widget_gallery.dirty = true;
                     }
-                    if stage_wall.open {
-                        stage_wall.dirty = true;
-                    }
+                    mark_stage_walls_dirty(&mut stage_wall, &mut secondary_stage_walls);
                     if settings.open && !settings.minimized {
                         settings.dirty = true;
                     }
@@ -3439,9 +4016,7 @@ fn run() -> anyhow::Result<()> {
                     if widget_gallery.open {
                         widget_gallery.dirty = true;
                     }
-                    if stage_wall.open {
-                        stage_wall.dirty = true;
-                    }
+                    mark_stage_walls_dirty(&mut stage_wall, &mut secondary_stage_walls);
                     if settings.open && !settings.minimized {
                         settings.dirty = true;
                     }
@@ -3463,9 +4038,7 @@ fn run() -> anyhow::Result<()> {
                     if widget_gallery.open {
                         widget_gallery.dirty = true;
                     }
-                    if stage_wall.open {
-                        stage_wall.dirty = true;
-                    }
+                    mark_stage_walls_dirty(&mut stage_wall, &mut secondary_stage_walls);
                     if settings.open && !settings.minimized {
                         settings.dirty = true;
                     }
@@ -3992,8 +4565,10 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::SessionLocked(locked) => {
                     session_locked = locked;
-                    if locked && stage_wall.open {
+                    if locked && stage_any_open(&stage_wall, &secondary_stage_walls) {
+                        close_secondary_stage_walls(&mut secondary_stage_walls, &mut own_hwnd_set, &bg);
                         stage_wall.close();
+                        reconcile_stage_primary_filter(&mut stage_wall, &secondary_stage_walls);
                     }
                     bg.set_session_locked(locked);
                     set_fullscreen_bypass(locked || snap.fullscreen_active);
@@ -4044,6 +4619,7 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::EndSession => {
                     logger.info("lifecycle", "收到 Windows 关机/注销通知 (WM_ENDSESSION)，立即恢复系统状态");
+                    close_secondary_stage_walls(&mut secondary_stage_walls, &mut own_hwnd_set, &bg);
                     stage_wall.close();
                     if !is_test_run {
                         set_taskbar_guard_hidden(false);
@@ -4144,8 +4720,11 @@ fn run() -> anyhow::Result<()> {
                     if widget_gallery.open {
                         widget_gallery.dirty = true;
                     }
-                    if stage_wall.open {
-                        stage_wall.dirty = true;
+                    if stage_any_open(&stage_wall, &secondary_stage_walls) {
+                        mark_stage_walls_dirty(&mut stage_wall, &mut secondary_stage_walls);
+                        // Chain launch is an explicit startup decision, not a live binding:
+                        // changing this option never pops a closed cockpit back open.
+                        reconcile_stage_primary_filter(&mut stage_wall, &secondary_stage_walls);
                     }
                     if settings.open && !settings.minimized {
                         settings.dirty = true;
@@ -4220,8 +4799,14 @@ fn run() -> anyhow::Result<()> {
             bg.set_fullscreen_active(snap.shell_suspended());
             popovers.close();
             overlays.close();
-            if stage_wall.open {
+            if stage_any_open(&stage_wall, &secondary_stage_walls) {
+                logger.info(
+                    "stage",
+                    format!("原生兼容状态变化 (wants_native={wants_native})，关闭台前驾驶舱"),
+                );
+                close_secondary_stage_walls(&mut secondary_stage_walls, &mut own_hwnd_set, &bg);
                 stage_wall.close();
+                reconcile_stage_primary_filter(&mut stage_wall, &secondary_stage_walls);
             }
             if wants_native {
                 widget_gallery.close();
@@ -4294,6 +4879,17 @@ fn run() -> anyhow::Result<()> {
                 || enable_secondary_menubar != secondary_menubar_enabled;
             let monitors = secondary_monitor_rects(hide_secondary_taskbars, enable_secondary);
             has_secondary_display = !monitors.is_empty();
+            if !secondary_stage_walls.is_empty() {
+                let wall_monitors = secondary_stage_wall_monitors();
+                close_disconnected_stage_walls(
+                    &wall_monitors,
+                    &mut secondary_stage_walls,
+                    &mut own_hwnd_set,
+                    &bg,
+                );
+                reconcile_stage_primary_filter(&mut stage_wall, &secondary_stage_walls);
+                sync_stage_transfer_targets(&mut stage_wall, &mut secondary_stage_walls);
+            }
             let widget_monitor = if widgets_on_secondary {
                 monitors.first().map_or(mon_rect, |(rect, _)| *rect)
             } else {
@@ -4421,8 +5017,8 @@ fn run() -> anyhow::Result<()> {
                         widgets.mark_kind_dirty("calendar");
                         widgets.mark_kind_dirty("countdown");
                     }
-                    if stage_wall.open {
-                        stage_wall.dirty = true;
+                    if minute_changed {
+                        mark_stage_walls_dirty(&mut stage_wall, &mut secondary_stage_walls);
                     }
                 }
             }
@@ -4458,6 +5054,9 @@ fn run() -> anyhow::Result<()> {
             any_animating |= island.tick(dt, &cfg_store.data, &snap, media_widget_visible);
         } else {
             stage_wall.tick();
+        }
+        for wall in &mut secondary_stage_walls {
+            wall.tick();
         }
         if !cfg_store.data.island.auto_lyrics {
             island.cancel_lyrics_lookup();
@@ -4623,7 +5222,13 @@ fn run() -> anyhow::Result<()> {
         }
         if stage_wall.dirty {
             stage_wall.render(&gpu, &cfg_store.data, &snap, &theme, &mut actions);
-            rendered_any = true;
+            rendered_any |= stage_wall.open;
+        }
+        for wall in &mut secondary_stage_walls {
+            if wall.dirty {
+                wall.render(&gpu, &cfg_store.data, &snap, &theme, &mut actions);
+                rendered_any = true;
+            }
         }
         if widget_gallery.dirty {
             widget_gallery.render(&gpu, &cfg_store.data, &snap, &theme);
@@ -4654,6 +5259,7 @@ fn run() -> anyhow::Result<()> {
             || popovers.win.take_device_lost()
             || overlays.win.take_device_lost()
             || stage_wall.win.take_device_lost()
+            || secondary_stage_walls.iter_mut().any(|wall| wall.win.take_device_lost())
             || widget_gallery.win.take_device_lost()
             || settings.win.take_device_lost();
         if device_lost {
@@ -4673,6 +5279,9 @@ fn run() -> anyhow::Result<()> {
             popovers.win.drop_gpu_resources();
             overlays.win.drop_gpu_resources();
             stage_wall.drop_gpu_resources();
+            for wall in &mut secondary_stage_walls {
+                wall.drop_gpu_resources();
+            }
             widget_gallery.win.drop_gpu_resources();
             settings.win.drop_gpu_resources();
             if let Ok(new_gpu) = GpuDevice::new_with_mode(renderer_mode) {
@@ -4702,9 +5311,7 @@ fn run() -> anyhow::Result<()> {
                 if overlays.active != ActiveOverlay::None {
                     overlays.dirty = true;
                 }
-                if stage_wall.open {
-                    stage_wall.dirty = true;
-                }
+                mark_stage_walls_dirty(&mut stage_wall, &mut secondary_stage_walls);
                 if widget_gallery.open {
                     widget_gallery.dirty = true;
                 }
@@ -4768,7 +5375,7 @@ fn run() -> anyhow::Result<()> {
         // Ordinary menus release their surfaces on close. Trim shared caches only
         // after a larger view closes and the desktop has stopped receiving input.
         let heavy_open = (settings.open && !settings.minimized)
-            || stage_wall.open
+            || stage_any_open(&stage_wall, &secondary_stage_walls)
             || widget_gallery.open
             || matches!(overlays.active,
                 ActiveOverlay::Launchpad | ActiveOverlay::WidgetEditor { .. }
@@ -5040,6 +5647,11 @@ fn run() -> anyhow::Result<()> {
                     if let Some(d) = stage_wall.next_deadline_ms() {
                         ms = ms.min(d);
                     }
+                    for wall in &secondary_stage_walls {
+                        if let Some(d) = wall.next_deadline_ms() {
+                            ms = ms.min(d);
+                        }
+                    }
                     if let Some((_, since, false)) = hot_corner_dwell {
                         let rem = Duration::from_millis(220).saturating_sub(since.elapsed());
                         ms = ms.min(rem.as_millis().clamp(20, 220) as u32);
@@ -5098,6 +5710,7 @@ fn run() -> anyhow::Result<()> {
 
     // 9. Graceful shutdown: unregister listeners, stop hooks/workers cleanly, restore taskbar/gamma, and reap CrashGuard!
     macdesk_win32::live_wallpaper::stop_live_wallpaper();
+    close_secondary_stage_walls(&mut secondary_stage_walls, &mut own_hwnd_set, &bg);
     stage_wall.close();
     let _ = unregister_raw_mouse_sink();
     if wts_registered {
@@ -5286,6 +5899,7 @@ mod tests {
             AppAction::FocusWindow(42),
             AppAction::LaunchPath("C:////test.exe".into()),
             AppAction::OpenSettings(0),
+            AppAction::ToggleStageWall,
         ];
         wrap_actions_on_monitor(&mut actions, monitor, 12);
         // Only window-activating actions are re-tagged; the rest stay untouched.
@@ -5300,6 +5914,173 @@ mod tests {
             AppAction::DockOnMonitor { ref action, .. } if matches!(**action, AppAction::LaunchPath(_))
         ));
         assert!(matches!(actions[3], AppAction::OpenSettings(0)));
+        assert!(matches!(
+            actions[4],
+            AppAction::DockOnMonitor { monitor: m, ref action, .. }
+                if m == monitor && matches!(**action, AppAction::ToggleStageWall)
+        ));
+    }
+
+    #[test]
+    fn stage_wall_chain_modes_cover_presets_custom_graphs_and_independent_close() {
+        let primary = ScreenRect {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        };
+        let secondary = ScreenRect {
+            left: 3840,
+            top: 0,
+            right: 6000,
+            bottom: 2160,
+        };
+        let third = ScreenRect {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let slots = vec![
+            StageDisplaySlot {
+                rect: primary,
+                id: "display:primary".into(),
+                label: "主屏".into(),
+                is_primary: true,
+            },
+            StageDisplaySlot {
+                rect: secondary,
+                id: "display:secondary".into(),
+                label: "副屏 1".into(),
+                is_primary: false,
+            },
+            StageDisplaySlot {
+                rect: third,
+                id: "display:third".into(),
+                label: "副屏 2".into(),
+                is_primary: false,
+            },
+        ];
+        let rule = |from: &str, to: &str| StageChainRule {
+            from: from.into(),
+            to: to.into(),
+        };
+
+        // Independent: every launch opens only the selected screen, regardless of count.
+        for monitor in [primary, secondary, third] {
+            assert_eq!(
+                plan_stage_toggle(monitor, &slots, &[], "independent", &[]),
+                StageTogglePlan::Open {
+                    trigger: monitor,
+                    cascade: Vec::new(),
+                }
+            );
+        }
+
+        // Primary-all: main launches every connected secondary, a secondary launches only itself.
+        assert_eq!(
+            plan_stage_toggle(primary, &slots, &[], "primary_all", &[]),
+            StageTogglePlan::Open {
+                trigger: primary,
+                cascade: vec![secondary, third],
+            }
+        );
+        assert_eq!(
+            plan_stage_toggle(secondary, &slots, &[], "primary_all", &[]),
+            StageTogglePlan::Open {
+                trigger: secondary,
+                cascade: Vec::new(),
+            }
+        );
+
+        // Closing always affects only the selected screen, even in a chained state.
+        assert_eq!(
+            plan_stage_toggle(
+                primary,
+                &slots,
+                &[primary, secondary],
+                "primary_all",
+                &[],
+            ),
+            StageTogglePlan::Close(primary)
+        );
+        assert_eq!(
+            plan_stage_toggle(
+                secondary,
+                &slots,
+                &[secondary],
+                "primary_all",
+                &[],
+            ),
+            StageTogglePlan::Close(secondary)
+        );
+
+        // Custom graph supports arbitrary directed edges, transitive launches and reverse edges.
+        let custom = vec![
+            rule("display:primary", "display:secondary"),
+            rule("display:secondary", "display:third"),
+            rule("display:third", "display:primary"),
+        ];
+        assert_eq!(
+            plan_stage_toggle(primary, &slots, &[], "custom", &custom),
+            StageTogglePlan::Open {
+                trigger: primary,
+                cascade: vec![secondary, third],
+            }
+        );
+        assert_eq!(
+            plan_stage_toggle(secondary, &slots, &[], "custom", &custom),
+            StageTogglePlan::Open {
+                trigger: secondary,
+                cascade: vec![primary, third],
+            }
+        );
+        // Cycles terminate; every reachable screen is included exactly once.
+        let cycle = vec![
+            rule("display:primary", "display:secondary"),
+            rule("display:secondary", "display:primary"),
+            rule("display:secondary", "display:third"),
+            rule("display:third", "display:secondary"),
+        ];
+        assert_eq!(
+            plan_stage_toggle(secondary, &slots, &[], "custom", &cycle),
+            StageTogglePlan::Open {
+                trigger: secondary,
+                cascade: vec![primary, third],
+            }
+        );
+        // Rules to an unplugged display are ignored; a secondary can be configured to summon main.
+        let partial = vec![
+            rule("display:secondary", "display:primary"),
+            rule("display:secondary", "display:gone"),
+            rule("display:primary", "display:secondary"),
+        ];
+        assert_eq!(
+            plan_stage_toggle(third, &slots, &[], "custom", &partial),
+            StageTogglePlan::Open {
+                trigger: third,
+                cascade: Vec::new(),
+            }
+        );
+        assert_eq!(
+            plan_stage_toggle(secondary, &slots, &[], "custom", &partial),
+            StageTogglePlan::Open {
+                trigger: secondary,
+                cascade: vec![primary],
+            }
+        );
+
+        // A stale target for an unplugged monitor is a no-op, not a fallback that launches main.
+        let unplugged = ScreenRect {
+            left: 8000,
+            top: 0,
+            right: 9280,
+            bottom: 1024,
+        };
+        assert_eq!(
+            plan_stage_toggle(unplugged, &slots, &[], "primary_all", &[]),
+            StageTogglePlan::Noop
+        );
     }
 
     #[test]
