@@ -36,6 +36,45 @@ pub enum StageThemeMode {
     Dawn, // 温润晨光浅色
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StageCardContentMode {
+    NativeOpen,
+    MinimizedFrame,
+    DwmLive,
+}
+
+fn stage_card_content_mode(win: &WindowInfo, native_only: bool) -> StageCardContentMode {
+    if native_only {
+        StageCardContentMode::NativeOpen
+    } else if win.minimized {
+        StageCardContentMode::MinimizedFrame
+    } else {
+        StageCardContentMode::DwmLive
+    }
+}
+
+/// Fits a cached last-visible frame inside a card viewport without cropping or stretching it.
+fn fit_stage_preview_rect(vp: RectF, source_w: f32, source_h: f32) -> Option<RectF> {
+    if !source_w.is_finite()
+        || !source_h.is_finite()
+        || source_w <= 0.0
+        || source_h <= 0.0
+        || vp.w <= 0.0
+        || vp.h <= 0.0
+    {
+        return None;
+    }
+    let scale = (vp.w / source_w).min(vp.h / source_h);
+    let w = (source_w * scale).max(1.0).min(vp.w);
+    let h = (source_h * scale).max(1.0).min(vp.h);
+    Some(RectF::new(
+        vp.x + (vp.w - w) * 0.5,
+        vp.y + (vp.h - h) * 0.5,
+        w,
+        h,
+    ))
+}
+
 #[derive(Clone)]
 enum CockpitHit {
     CloseCockpit,
@@ -328,26 +367,28 @@ fn sanitize_focus_hero_ratio(ratio: f32) -> f32 {
         0.0
     }
 }
-/// Content aspect ratio (`w / h`) of a real window, used to size Focus-mode rail cards so
-/// DWM live thumbnails are not letterboxed inside a much wider slot. Falls back to 16:9 for
-/// minimized/uninitialized windows whose saved rect is unusable.
-pub fn focus_window_aspect(win: &WindowInfo) -> f32 {
-    let Some(rect) = win.rect else {
-        return FOCUS_DEFAULT_ASPECT;
-    };
+fn focus_rect_aspect(rect: Option<ScreenRect>) -> Option<f32> {
+    let rect = rect?;
     let w = rect.width() as f32;
     let h = rect.height() as f32;
-    if w.is_finite()
-        && h.is_finite()
-        && w >= 160.0
-        && h >= 120.0
-        && w <= 16384.0
-        && h <= 16384.0
-    {
-        (w / h).clamp(0.35, 5.0)
+    if w.is_finite() && h.is_finite() && w >= 160.0 && h >= 120.0 && w <= 16384.0 && h <= 16384.0 {
+        Some((w / h).clamp(0.35, 5.0))
     } else {
-        FOCUS_DEFAULT_ASPECT
+        None
     }
+}
+
+/// Content aspect ratio (`w / h`) of a real window, used to size Focus-mode rail cards so
+/// previews are not letterboxed inside a much wider slot. Minimized windows are parked at
+/// -32000 with a tiny placeholder rect, so use their saved restore placement before falling
+/// back to 16:9.
+pub fn focus_window_aspect(win: &WindowInfo) -> f32 {
+    if win.minimized {
+        if let Some(aspect) = focus_rect_aspect(window_restore_rect(win.hwnd)) {
+            return aspect;
+        }
+    }
+    focus_rect_aspect(win.rect).unwrap_or(FOCUS_DEFAULT_ASPECT)
 }
 
 /// Median aspect ratio minimizes total letterboxed area across mixed-size windows and keeps
@@ -1166,6 +1207,9 @@ pub struct StageWallView {
     /// Session-frozen window order so clicking real windows never re-sorts or swaps columns!
     session_order: Vec<isize>,
     cropped_hwnds: HashSet<isize>,
+    /// Minimized-card preview requests already sent in this open session. Cleared when the
+    /// window is restored so a later minimize can fetch a fresh frame if the cache is empty.
+    minimized_preview_requested: HashSet<isize>,
     hits: Vec<(RectF, CockpitHit)>,
     card_viewports: Vec<(RectF, isize)>,
     card_headers: Vec<(RectF, isize)>,
@@ -1368,6 +1412,7 @@ impl StageWallView {
             pinned_order: Vec::new(),
             session_order: Vec::new(),
             cropped_hwnds: HashSet::new(),
+            minimized_preview_requested: HashSet::new(),
             hits: Vec::new(),
             card_viewports: Vec::new(),
             card_headers: Vec::new(),
@@ -1432,6 +1477,7 @@ impl StageWallView {
         self.last_bg_chat_scan_sig = 0;
         self.last_bg_chat_scan_at = None;
         self.session_order.clear();
+        self.minimized_preview_requested.clear();
         self.handoff_out.clear();
         self.pending_reveal_hwnd = None;
         self.pending_reveal_until = None;
@@ -3250,6 +3296,13 @@ impl StageWallView {
         }
         // Re-evaluate `ordered` if hero just changed so Hero is guaranteed index 0 in Focus mode!
         let ordered = self.ordered_windows(&all_windows);
+        let minimized_hwnds: HashSet<isize> = all_windows
+            .iter()
+            .filter(|window| window.minimized)
+            .map(|window| window.hwnd)
+            .collect();
+        self.minimized_preview_requested
+            .retain(|hwnd| minimized_hwnds.contains(hwnd));
         if self.selected_hwnd == 0 || !ordered.iter().any(|win| win.hwnd == self.selected_hwnd) {
             self.selected_hwnd = ordered
                 .get(self.scroll_offset)
@@ -3504,6 +3557,7 @@ impl StageWallView {
         let mut card_viewports: Vec<(RectF, isize)> = Vec::with_capacity(8);
         let mut card_headers: Vec<(RectF, isize)> = Vec::with_capacity(8);
         let mut thumb_slots: Vec<ThumbSlot> = Vec::with_capacity(8);
+        let mut requested_minimized_previews: Vec<(isize, f32)> = Vec::new();
         let mut desired_mounts: Vec<(isize, ScreenRect)> = Vec::with_capacity(8);
         let focus_resize_dragging = self.focus_resize_drag.is_some();
         let focus_portrait = area.h > area.w;
@@ -4660,25 +4714,72 @@ impl StageWallView {
                                 bottom: self.screen_top + (mount_vp.bottom() * dpi).round() as i32,
                             },
                         ));
-                    } else if native_only {
-                        c.draw_text("原生窗口 · 点击打开", vp.inset(8.0, 8.0), 12.0,
-                            TextWeight::Medium, pal.muted, TextAlign::Center);
                     } else {
-                        let src_crop = if is_cropped {
-                            Some((0.18, 0.08, 0.98, 0.94))
-                        } else {
-                            None
-                        };
-                        thumb_slots.push(ThumbSlot {
-                            src_hwnd: win.hwnd,
-                            dst_rect: ScreenRect {
-                                left: (vp.x * dpi).round() as i32,
-                                top: (vp.y * dpi).round() as i32,
-                                right: (vp.right() * dpi).round() as i32,
-                                bottom: (vp.bottom() * dpi).round() as i32,
-                            },
-                            src_crop,
-                        });
+                        match stage_card_content_mode(win, native_only) {
+                            StageCardContentMode::NativeOpen => {
+                                c.draw_text(
+                                    "原生窗口 · 点击打开",
+                                    vp.inset(8.0, 8.0),
+                                    12.0,
+                                    TextWeight::Medium,
+                                    pal.muted,
+                                    TextAlign::Center,
+                                );
+                            }
+                            StageCardContentMode::MinimizedFrame => {
+                                if !cfg.dock.minimized_preview {
+                                    c.draw_text(
+                                        "窗口已最小化 · 点击卡片恢复",
+                                        vp.inset(8.0, 8.0),
+                                        11.0,
+                                        TextWeight::Medium,
+                                        pal.muted,
+                                        TextAlign::Center,
+                                    );
+                                } else {
+                                    let mut drew_preview = false;
+                                    if let Some(bmp) = gpu.get_window_preview(win.hwnd) {
+                                        let sz = unsafe { bmp.GetSize() };
+                                        if let Some(dst) = fit_stage_preview_rect(vp, sz.width, sz.height) {
+                                            c.draw_bitmap_rounded(&bmp, dst, 8.0, 1.0);
+                                            c.stroke_rounded_rect(dst, 8.0, pal.pill_rim, 0.8);
+                                            drew_preview = true;
+                                        }
+                                    }
+                                    if !drew_preview {
+                                        c.draw_text(
+                                            "正在准备最小化前预览…",
+                                            vp.inset(8.0, 8.0),
+                                            11.0,
+                                            TextWeight::Medium,
+                                            pal.muted,
+                                            TextAlign::Center,
+                                        );
+                                        if !self.minimized_preview_requested.contains(&win.hwnd) {
+                                            requested_minimized_previews
+                                                .push((win.hwnd, vp.w / vp.h));
+                                        }
+                                    }
+                                }
+                            }
+                            StageCardContentMode::DwmLive => {
+                                let src_crop = if is_cropped {
+                                    Some((0.18, 0.08, 0.98, 0.94))
+                                } else {
+                                    None
+                                };
+                                thumb_slots.push(ThumbSlot {
+                                    src_hwnd: win.hwnd,
+                                    dst_rect: ScreenRect {
+                                        left: (vp.x * dpi).round() as i32,
+                                        top: (vp.y * dpi).round() as i32,
+                                        right: (vp.right() * dpi).round() as i32,
+                                        bottom: (vp.bottom() * dpi).round() as i32,
+                                    },
+                                    src_crop,
+                                });
+                            }
+                        }
                     }
                 }
                 if let Some((g, hit)) = focus_grip {
@@ -4735,6 +4836,15 @@ impl StageWallView {
                 }
             }
         });
+
+        for (hwnd, target_aspect) in requested_minimized_previews {
+            if self.minimized_preview_requested.insert(hwnd) {
+                actions.push(AppAction::RequestWindowPreview {
+                    hwnd,
+                    target_aspect_milli: (target_aspect.clamp(0.35, 5.0) * 1000.0).round() as u32,
+                });
+            }
+        }
 
         if let Some((cx, cy, ch)) = ime_caret {
             self.win.set_ime_caret(cx, cy, ch);
@@ -5927,6 +6037,103 @@ mod tests {
         assert!(stage_window_is_mounted_in_slot(id, target));
 
         view.restore_all_real_windows();
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn minimized_stage_cards_use_last_visible_frame_instead_of_dwm() {
+        let mut discord = WindowInfo {
+            hwnd: 0x1234,
+            title: "好友 - Discord".into(),
+            minimized: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            stage_card_content_mode(&discord, false),
+            StageCardContentMode::MinimizedFrame
+        );
+        discord.minimized = false;
+        assert_eq!(
+            stage_card_content_mode(&discord, false),
+            StageCardContentMode::DwmLive
+        );
+        assert_eq!(
+            stage_card_content_mode(&discord, true),
+            StageCardContentMode::NativeOpen
+        );
+    }
+
+    #[test]
+    fn minimized_preview_fits_inside_card_without_cropping_or_stretching() {
+        let vp = RectF::new(20.0, 30.0, 380.0, 220.0);
+        let tall = fit_stage_preview_rect(vp, 238.0, 320.0).expect("fit tall preview");
+        assert!((tall.h - 220.0).abs() < 0.01);
+        assert!((tall.w - 163.625).abs() < 0.05);
+        assert!((tall.cx() - vp.cx()).abs() < 0.01);
+        assert!((tall.cy() - vp.cy()).abs() < 0.01);
+        assert!((tall.w / tall.h - 238.0 / 320.0).abs() < 0.001);
+
+        let wide = fit_stage_preview_rect(vp, 480.0, 200.0).expect("fit wide preview");
+        assert!((wide.w - 380.0).abs() < 0.01);
+        assert!((wide.h - 158.333).abs() < 0.05);
+        assert!((wide.x - vp.x).abs() < 0.01);
+        assert!((wide.cy() - vp.cy()).abs() < 0.01);
+
+        assert!(fit_stage_preview_rect(vp, 0.0, 320.0).is_none());
+        assert!(fit_stage_preview_rect(vp, f32::NAN, 320.0).is_none());
+    }
+
+    #[test]
+    fn minimized_focus_aspect_reads_restore_placement_not_parked_rect() {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, ShowWindow, SW_MINIMIZE, SW_SHOWNOACTIVATE,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+        };
+
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                PCWSTR(class.as_ptr()),
+                PCWSTR::null(),
+                WS_OVERLAPPEDWINDOW,
+                -2000,
+                -2000,
+                400,
+                800,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create minimized aspect fixture")
+        };
+        let id = hwnd.0 as isize;
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        }
+        let win = WindowInfo {
+            hwnd: id,
+            minimized: true,
+            // Deliberately mirror the live minimized GetWindowRect: the parked placeholder
+            // is not the real aspect and must not win over WINDOWPLACEMENT.rcNormalPosition.
+            rect: Some(ScreenRect {
+                left: -32000,
+                top: -32000,
+                right: -31763,
+                bottom: -31961,
+            }),
+            ..Default::default()
+        };
+        let aspect = focus_window_aspect(&win);
+        assert!(
+            (aspect - 0.5).abs() < 0.05,
+            "expected the 400x800 restore aspect, got {aspect}"
+        );
         unsafe {
             let _ = DestroyWindow(hwnd);
         }

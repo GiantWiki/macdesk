@@ -1907,6 +1907,20 @@ fn run() -> anyhow::Result<()> {
                         if matches!(popovers.active, ActivePopover::DockPreview { .. }) {
                             popovers.dirty = true;
                         }
+                        if snap
+                            .windows
+                            .iter()
+                            .any(|window| window.hwnd == hwnd && window.minimized)
+                        {
+                            if stage_wall.open {
+                                stage_wall.dirty = true;
+                            }
+                            for wall in &mut secondary_stage_walls {
+                                if wall.open {
+                                    wall.dirty = true;
+                                }
+                            }
+                        }
                     }
                 }
                 WorkerEvent::RecycleCountUpdated(count) => {
@@ -1919,6 +1933,14 @@ fn run() -> anyhow::Result<()> {
                     gpu.clear_window_previews();
                     if matches!(popovers.active, ActivePopover::DockPreview { .. }) {
                         popovers.dirty = true;
+                    }
+                    if stage_wall.open {
+                        stage_wall.dirty = true;
+                    }
+                    for wall in &mut secondary_stage_walls {
+                        if wall.open {
+                            wall.dirty = true;
+                        }
                     }
                 }
                 WorkerEvent::PruneTrayIcons(active_keys) => {
@@ -2628,6 +2650,17 @@ fn run() -> anyhow::Result<()> {
                         app_name,
                         hwnds,
                     }, dock_monitor);
+                }
+                AppAction::RequestWindowPreview {
+                    hwnd,
+                    target_aspect_milli,
+                } => {
+                    if cfg_store.data.dock.minimized_preview {
+                        bg.send(WorkerCommand::RequestStageWallPreview {
+                            hwnd,
+                            target_aspect_milli,
+                        });
+                    }
                 }
                 AppAction::ShowDockContextMenu { anchor_x, entry } => {
                     popovers.toggle_on_dock_monitor(ActivePopover::DockContextMenu { anchor_x, entry }, dock_monitor);

@@ -65,6 +65,12 @@ pub enum AppAction {
     },
     /// Return the Focus-mode main window to its content-derived automatic size.
     ResetStageFocusHeroSize,
+    /// Fetch the last visible frame for a minimized Stage Wall card, composed at the target
+    /// card aspect so the first preview fills the card instead of arriving as a narrow portrait.
+    RequestWindowPreview {
+        hwnd: isize,
+        target_aspect_milli: u32,
+    },
     StartColorPicker,
     StartScreenshot,
     ShowDockPreview {

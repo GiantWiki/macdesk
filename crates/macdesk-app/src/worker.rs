@@ -43,7 +43,9 @@ use macdesk_win32::wallpapers::{
 };
 use macdesk_win32::wallhaven::fetch_featured_wallpapers;
 use macdesk_win32::weather::{fetch_weather_for_city, normalize_weather_city_key};
-use macdesk_win32::window_preview::{capture_window_print, capture_window_snapshot};
+use macdesk_win32::window_preview::{
+    capture_minimized_window_preview, capture_window_print, capture_window_snapshot,
+};
 use macdesk_win32::windows::{
     foreground_window_geom_sig, foreground_window_hwnd, get_desktop_icons_visible,
     get_primary_monitor_rects, open_native_system_tray, scan_desktop_windows,
@@ -422,6 +424,12 @@ pub enum WorkerCommand {
     PulseTrayHover { item: TrayAppItem },
     /// Provide a cached last frame (or an on-demand offscreen capture) for a minimized window.
     RequestWindowPreview(isize),
+    /// Stage Wall misses already-minimized Electron windows and may briefly restore them under
+    /// the topmost cockpit to get a real frame instead of DWM's minimized screenshot artifact.
+    RequestStageWallPreview {
+        hwnd: isize,
+        target_aspect_milli: u32,
+    },
     CheckUpdate { current_version: String },
     DownloadUpdate { asset: AssetIdentity, mirror: String },
     InstallUpdate(InstallRequest),
@@ -601,6 +609,8 @@ impl BackgroundRuntime {
         let cfg_shared = Arc::new(Mutex::new(Arc::new(store.data.clone())));
         let window_previews: Arc<Mutex<WindowPreviewCache>> =
             Arc::new(Mutex::new(WindowPreviewCache::new()));
+        let preview_capture_inflight: Arc<Mutex<HashSet<isize>>> =
+            Arc::new(Mutex::new(HashSet::new()));
         let shared_dpi = Arc::new(Mutex::new(dpi_scale.max(0.5)));
         let backdrop_sig: Arc<Mutex<Option<(String, u64, u64, i32, i32, u8)>>> = Arc::new(Mutex::new(None));
 
@@ -682,8 +692,7 @@ impl BackgroundRuntime {
             let notify = make_notify();
             let notify_bg = make_notify();
             let notify_preview = make_notify();
-            let preview_capture_inflight: Arc<Mutex<HashSet<isize>>> =
-                Arc::new(Mutex::new(HashSet::new()));
+            let preview_capture_inflight = preview_capture_inflight.clone();
 
             if let Ok(h) = std::thread::Builder::new()
                 .name("macdesk-cmd-worker".into())
@@ -1668,6 +1677,45 @@ impl BackgroundRuntime {
                                             .ok();
                                     }
                                 }
+                                WorkerCommand::RequestStageWallPreview {
+                                    hwnd,
+                                    target_aspect_milli,
+                                } => {
+                                    if !cfg_c.lock().dock.minimized_preview {
+                                        continue;
+                                    }
+                                    let cached = preview_cache_c.lock().get(hwnd);
+                                    if let Some(bmp) = cached {
+                                        let _ = ev_tx.send(WorkerEvent::WindowPreviewReady { hwnd, bmp });
+                                        notify();
+                                    } else if preview_capture_inflight.lock().insert(hwnd) {
+                                        let cache = preview_cache_c.clone();
+                                        let ev = ev_tx.clone();
+                                        let notify = notify_preview.clone();
+                                        let inflight = preview_capture_inflight.clone();
+                                        std::thread::Builder::new()
+                                            .name("macdesk-stage-preview".into())
+                                            .spawn(move || {
+                                                let bmp = capture_minimized_window_preview(
+                                                    hwnd,
+                                                    target_aspect_milli as f32 / 1000.0,
+                                                )
+                                                .or_else(|| capture_window_print(hwnd));
+                                                inflight.lock().remove(&hwnd);
+                                                if let Some(bmp) = bmp {
+                                                    let fp = preview_fingerprint(&bmp);
+                                                    let bmp = Arc::new(bmp);
+                                                    cache.lock().insert(hwnd, bmp.clone(), fp);
+                                                    let _ = ev.send(WorkerEvent::WindowPreviewReady {
+                                                        hwnd,
+                                                        bmp,
+                                                    });
+                                                    notify();
+                                                }
+                                            })
+                                            .ok();
+                                    }
+                                }
                                 WorkerCommand::UpdateConfig(c) => {
                                     let was_enabled = cfg_c.lock().dock.minimized_preview;
                                     *cfg_c.lock() = Arc::new(*c);
@@ -1765,6 +1813,7 @@ impl BackgroundRuntime {
             let seen_h = seen_icons.clone();
             let cfg_h = cfg_shared.clone();
             let preview_cache_h = window_previews.clone();
+            let preview_capture_inflight_h = preview_capture_inflight.clone();
             let dpi_h = shared_dpi.clone();
             let bsig_h = backdrop_sig.clone();
             let locked_h = session_locked.clone();
@@ -2054,6 +2103,12 @@ impl BackgroundRuntime {
                                 .collect();
                             for hwnd in due {
                                 pending_previews.remove(&hwnd);
+                                // A Stage Wall frame recovery briefly restores the window under
+                                // the topmost cockpit; never BitBlt that covered surface into the
+                                // preview cache while the dedicated worker owns the capture.
+                                if preview_capture_inflight_h.lock().contains(&hwnd) {
+                                    continue;
+                                }
                                 if !Arc::clone(&cfg_h.lock()).dock.minimized_preview {
                                     break;
                                 }

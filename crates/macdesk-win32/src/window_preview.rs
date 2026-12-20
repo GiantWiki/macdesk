@@ -9,6 +9,7 @@ use crate::icons::IconBitmap;
 use crate::util::hwnd_from_isize;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::time::Duration;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
@@ -16,10 +17,13 @@ use windows::Win32::Graphics::Gdi::{
     SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, ROP_CODE, SRCCOPY,
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, GetWindowPlacement, GetWindowRect, IsHungAppWindow, IsIconic, IsWindow,
-    IsWindowVisible, PW_RENDERFULLCONTENT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WINDOWPLACEMENT,
+    GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, SetWindowPlacement, SetWindowPos,
+    ShowWindow, GWL_EXSTYLE, PW_RENDERFULLCONTENT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, WINDOWPLACEMENT, WS_EX_TOPMOST,
 };
 
 /// Longest edge keeps thumbnails crisp at high DPI without wasting VRAM.
@@ -363,6 +367,130 @@ pub fn capture_window_print(hwnd_id: isize) -> Option<IconBitmap> {
         drop(dib);
         let _ = DeleteDC(mem);
         bmp
+    }
+}
+
+struct MinimizedPlacementGuard {
+    hwnd: HWND,
+    placement: WINDOWPLACEMENT,
+    restore: bool,
+}
+
+impl Drop for MinimizedPlacementGuard {
+    fn drop(&mut self) {
+        if self.restore {
+            unsafe {
+                let _ = SetWindowPlacement(self.hwnd, &self.placement);
+            }
+        }
+    }
+}
+
+/// Last-resort capture for an already-minimized GPU window whose cached frame was never
+/// collected (e.g. the app was minimized before MacDesk started). Briefly restores the window
+/// without activation while the topmost Stage Wall still covers it, lets it lay out at the
+/// target card aspect so the preview fills the card rather than arriving as a narrow portrait,
+/// asks it to paint through PrintWindow, then restores its exact minimized placement. Ordinary
+/// Dock previews never call this; only an explicit Stage Wall request does. Returns `None` for
+/// topmost/hung windows and backs off if the user activates the window during the capture.
+pub fn capture_minimized_window_preview(hwnd_id: isize, target_aspect: f32) -> Option<IconBitmap> {
+    if hwnd_id == 0 {
+        return None;
+    }
+    unsafe {
+        let hwnd = hwnd_from_isize(hwnd_id);
+        if hwnd.0.is_null()
+            || !IsWindow(Some(hwnd)).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || !IsIconic(hwnd).as_bool()
+            || IsHungAppWindow(hwnd).as_bool()
+        {
+            return None;
+        }
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return None;
+        }
+        // A topmost target could rise above the Stage Wall during its brief restore; skip it
+        // and let the caller keep the legible placeholder instead.
+        if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) != 0 {
+            return None;
+        }
+        let mut placement = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if GetWindowPlacement(hwnd, &mut placement).is_err()
+            || (placement.showCmd != SW_SHOWMINIMIZED.0 as u32
+                && placement.showCmd != SW_SHOWMINNOACTIVE.0 as u32)
+        {
+            return None;
+        }
+        let mut guard = MinimizedPlacementGuard {
+            hwnd,
+            placement,
+            restore: true,
+        };
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        let normal_w = placement.rcNormalPosition.right - placement.rcNormalPosition.left;
+        if target_aspect.is_finite() && (0.35..=5.0).contains(&target_aspect) && normal_w >= 160 {
+            // Use a roomy desktop-width layout (about 1200 logical px, matching a real Stage
+            // Wall hero) instead of the portrait window's narrow minimum width. Otherwise
+            // Electron reflows into a squeezed column and the preview still looks cut off.
+            let dpi = GetDpiForWindow(hwnd);
+            let dpi_scale: f32 = if dpi >= 96 { dpi as f32 / 96.0 } else { 1.0 };
+            let desired_w = ((1200.0 * dpi_scale).round() as i32).max(normal_w);
+            let width = desired_w.clamp(640, 2600);
+            let mut height = ((width as f32) / target_aspect).round() as i32;
+            let mut resized_width = width;
+            if height > 2400 {
+                height = 2400;
+                resized_width = ((height as f32) * target_aspect).round() as i32;
+            } else if height < 320 {
+                height = 320;
+                resized_width = ((height as f32) * target_aspect).round() as i32;
+            }
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                resized_width,
+                height,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            // Let Electron/Chromium reflow to the temporary card-like size before the first paint.
+            std::thread::sleep(Duration::from_millis(240));
+        }
+        // The restored window stays beneath the full-screen topmost Stage Wall; never activate
+        // it or bring it above the cockpit while waiting for a fresh GPU frame.
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(100));
+            if GetForegroundWindow() == hwnd {
+                // The user took over while it was briefly visible; never yank it back.
+                guard.restore = false;
+                return None;
+            }
+            if let Some(bmp) = capture_window_print(hwnd_id) {
+                return Some(bmp);
+            }
+            if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+                guard.restore = false;
+                return None;
+            }
+        }
+        None
     }
 }
 
