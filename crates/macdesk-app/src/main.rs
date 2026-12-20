@@ -3060,6 +3060,78 @@ fn run() -> anyhow::Result<()> {
                     mark_docks_dirty(&mut dock, &mut secondary_docks);
                     settings.dirty = true;
                 }
+                AppAction::MoveFilesIntoBox { box_id, dir, paths } => {
+                    let mut moved = 0_usize;
+                    let mut failed: Vec<String> = Vec::new();
+                    for p in &paths {
+                        let src = std::path::Path::new(p);
+                        if !src.exists() {
+                            failed.push(p.clone());
+                            continue;
+                        }
+                        let Some(name) = src.file_name().and_then(|s| s.to_str()) else {
+                            failed.push(p.clone());
+                            continue;
+                        };
+                        let mut target = std::path::Path::new(&dir).join(name);
+                        // 同名冲突：依次尝试「名字 (2)」「名字 (3)」…
+                        if target.exists() {
+                            let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+                            let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("");
+                            let mut i = 2;
+                            loop {
+                                let candidate = if ext.is_empty() {
+                                    format!("{stem} ({i})")
+                                } else {
+                                    format!("{stem} ({i}).{ext}")
+                                };
+                                target = std::path::Path::new(&dir).join(candidate);
+                                if !target.exists() || i > 500 {
+                                    break;
+                                }
+                                i += 1;
+                            }
+                        }
+                        let is_dir = src.is_dir();
+                        // 同盘直接 rename；跨盘（rename 失败）对文件退化为 copy + delete。
+                        let mut ok = std::fs::rename(src, &target).is_ok();
+                        if !ok && !is_dir {
+                            ok = std::fs::copy(src, &target).is_ok()
+                                && std::fs::remove_file(src).is_ok();
+                        }
+                        if ok {
+                            moved += 1;
+                        } else {
+                            failed.push(name.to_string());
+                        }
+                    }
+                    let box_name = cfg_store
+                        .data
+                        .dock
+                        .custom_boxes
+                        .iter()
+                        .find(|b| b.id == box_id)
+                        .map(|b| b.name.clone())
+                        .unwrap_or_else(|| "收纳盒".into());
+                    overlays.open(ActiveOverlay::Notice {
+                        title: if failed.is_empty() {
+                            format!("已移动 {moved} 项到「{box_name}」")
+                        } else {
+                            format!("已移动 {moved} 项，{} 项失败", failed.len())
+                        },
+                        subtitle: if failed.is_empty() {
+                            dir.clone()
+                        } else {
+                            format!("失败：{}", failed.join("、"))
+                        },
+                        expires_at: Instant::now() + Duration::from_secs(6),
+                    });
+                    overlays.dirty = true;
+                    // 这个收纳盒正开着就立刻刷新，避免看着还是旧列表。
+                    if matches!(&popovers.active, ActivePopover::FolderBox { path, .. } if path.eq_ignore_ascii_case(&dir)) {
+                        bg.send(WorkerCommand::ListFolderBox { path: dir.clone() });
+                    }
+                }
                 AppAction::ToggleDockSystemIcon(which) => {
                     match which {
                         "finder" => cfg_store.data.dock.show_finder = !cfg_store.data.dock.show_finder,

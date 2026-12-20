@@ -881,11 +881,32 @@ impl DockView {
                     }
                 }
                 WindowEvent::DroppedFiles(paths) => {
-                    for p in paths {
-                        if std::path::Path::new(&p).is_dir() {
-                            actions.push(AppAction::AddDockBox(p));
-                        } else {
-                            actions.push(AppAction::PinFileToDock(p));
+                    // 落在「收纳盒」图标上 = 把这些文件/文件夹移进该目录；否则维持原有行为
+                    // （拖文件夹新建收纳盒、拖文件钉到程序坞）。
+                    let target_box = self
+                        .layout
+                        .iter()
+                        .find(|l| l.entry.kind == DockEntryKind::FolderBox)
+                        .filter(|l| {
+                            self.last_local_x
+                                .map(|x| x >= l.rect.x && x <= l.rect.right())
+                                .unwrap_or(false)
+                        })
+                        .map(|l| l.entry.clone());
+                    if let Some(box_entry) = target_box {
+                        let box_id = box_entry.uid.trim_start_matches("box:").to_string();
+                        actions.push(AppAction::MoveFilesIntoBox {
+                            box_id,
+                            dir: box_entry.exe_path.clone(),
+                            paths: paths.clone(),
+                        });
+                    } else {
+                        for p in paths {
+                            if std::path::Path::new(&p).is_dir() {
+                                actions.push(AppAction::AddDockBox(p));
+                            } else {
+                                actions.push(AppAction::PinFileToDock(p));
+                            }
                         }
                     }
                 }

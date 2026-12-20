@@ -122,6 +122,8 @@ pub enum AppAction {
     PickFolderBoxForDock,
     AddDockBox(String),
     RemoveDockBox(String),
+    /// 把拖到程序坞收纳盒图标上的文件/文件夹移动进该收纳盒目录。
+    MoveFilesIntoBox { box_id: String, dir: String, paths: Vec<String> },
     ToggleDockSystemIcon(&'static str),
     RequestCatalogIcons(Vec<String>),
     LaunchpadCreateCategory(String),
