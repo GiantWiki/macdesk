@@ -372,9 +372,11 @@ pub fn reveal_window_for_transfer(hwnd_id: isize) -> bool {
             return false;
         }
         if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            // ShowWindow 会同步等目标线程处理 WM_SHOWWINDOW；目标挂起时会把主循环冻住几秒。
+            // 这里只需要"让它开始恢复"，用异步版本即可。
+            let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
             if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
             }
         }
         IsWindowVisible(hwnd).as_bool()
@@ -849,16 +851,16 @@ fn confine_real_window_to_slot(hwnd_id: isize, slot: ScreenRect) {
         }
         let zoomed = IsZoomed(hwnd).as_bool();
         if zoomed {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
             if IsZoomed(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
             }
             let (pl, pt, pr, pb) = dwm_invisible_border_insets(hwnd);
             let x = slot.left - pl;
             let y = slot.top - pt;
             let w = (slot.width() + pl + pr).max(160);
             let h = (slot.height() + pt + pb).max(120);
-            let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
             if let Some(after) = query_visible_window_rect(hwnd) {
                 stage_confinement()
                     .lock()
@@ -888,7 +890,7 @@ fn confine_real_window_to_slot(hwnd_id: isize, slot: ScreenRect) {
         let y = clamped.top - pt;
         let w = (clamped.width() + pl + pr).max(160);
         let h = (clamped.height() + pt + pb).max(120);
-        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
         if let Some(after) = query_visible_window_rect(hwnd) {
             stage_confinement()
                 .lock()
@@ -2918,7 +2920,7 @@ pub fn position_window_rect(hwnd_id: isize, target: ScreenRect) {
         let y = target.top - dt;
         let w = (target.width() + dl + dr).max(160);
         let h = (target.height() + dt + db).max(120);
-        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
     }
 }
 

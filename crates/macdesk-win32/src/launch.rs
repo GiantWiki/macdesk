@@ -413,7 +413,8 @@ fn place_new_launch_window(outcome: &LaunchOutcome, monitor: ScreenRect, existin
     if outcome.pid == 0 && !outcome.packaged && !outcome.target.eq_ignore_ascii_case("explorer.exe") {
         return;
     }
-    let deadline = Instant::now() + Duration::from_secs(3);
+    // 只在 1.2s 内等新窗口出现：这段在后台线程上跑，但拖太久会让快照/坞状态迟到。
+    let deadline = Instant::now() + Duration::from_millis(1200);
     while Instant::now() < deadline && crate::windows::monitor_handle(monitor).is_some() {
         let candidates = visible_launch_windows(Some(outcome), existing);
         // Multiple new windows can be startup dialogs. Wait for one unambiguous app window.
