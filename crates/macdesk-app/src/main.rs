@@ -1050,6 +1050,20 @@ fn run() -> anyhow::Result<()> {
     // Throttle for "widget refuses the desktop layer" diagnostics: a widget that never settles
     // would otherwise log twice a second forever.
     let mut last_widget_layer_log = Instant::now() - Duration::from_secs(10);
+    // 帧看门狗：记录真实帧间隔。单帧 >200ms 直接 WARN（带上下文），并每 30s 汇总一次，
+    // 这样"卡死几秒"能在日志里留下现场，而不是只能靠用户描述。
+    let mut watchdog_last_report = Instant::now();
+    let mut watchdog_frames: u32 = 0;
+    let mut watchdog_slow: u32 = 0;
+    let mut watchdog_max_ms: f32 = 0.0;
+    // 空闲不睡（一直 60fps）时，用它记录"到底是哪个视图在动"，写进 30s 汇总。
+    let mut anim_menubar = false;
+    let mut anim_dock = false;
+    let mut anim_island = false;
+    let mut anim_overlays = false;
+    // 桌面层 reconcile 连续失败时降频：失败的窗口每轮都会重来一遍 SetWindowPos + 校验，
+    // 维持 120ms 的频率等于把主循环持续拖慢。
+    let mut widget_layer_fail_streak: u32 = 0;
     let mut widget_anchor_burst_until: Option<Instant> = None;
     // Hook writes a burst timestamp directly at the Win+D keypress (channel events can be
     // coalesced/delayed); track the rising/falling edge so the tight probe ends cleanly.
@@ -1165,6 +1179,8 @@ fn run() -> anyhow::Result<()> {
     let mut latest_relay_providers: Vec<AiProviderQuota> = Vec::new();
 
     'main: loop {
+        // 帧看门狗用的迭代起点：只统计"这一轮主循环真正干活的时间"，不包含后面的休眠。
+        let iter_t0 = Instant::now();
         // Pump all pending Win32 messages without blocking
         unsafe {
             let mut msg = MSG::default();
@@ -2157,6 +2173,10 @@ fn run() -> anyhow::Result<()> {
         // Z-order without sending an event to one of our HWNDs.
         let anchor_interval = if in_anchor_burst {
             Duration::from_millis(16)
+        } else if widget_layer_fail_streak >= 3 {
+            // 连续失败 = 这些窗口压根进不了桌面层（宿主判定不到等），退避到 1s：
+            // 每 120ms 一轮 SetWindowPos + 校验只会白烧 CPU 并拖慢主循环。
+            Duration::from_secs(1)
         } else {
             Duration::from_millis(120)
         };
@@ -2173,6 +2193,11 @@ fn run() -> anyhow::Result<()> {
             // lands in the right layer within a frame of the shell's state changing (that state
             // settles ~26 ms after the keypress), instead of up to a probe interval later.
             let (layer_moved, layer_failed) = widgets.reconcile_desktop_layer();
+            if layer_failed > 0 {
+                widget_layer_fail_streak = widget_layer_fail_streak.saturating_add(1);
+            } else {
+                widget_layer_fail_streak = 0;
+            }
             if layer_failed > 0 && last_widget_layer_log.elapsed() >= Duration::from_secs(5) {
                 last_widget_layer_log = Instant::now();
                 logger.debug(
@@ -4967,12 +4992,11 @@ fn run() -> anyhow::Result<()> {
 
         // Advance 180Hz spring animations (NEVER inject a 50ms dt teleport spike on Frame 1 waking from 0Hz sleep!)
         let now = Instant::now();
+        let raw_dt = now.duration_since(last_frame);
         let dt = if woke_from_sleep {
             1.0 / 180.0
         } else {
-            now.duration_since(last_frame)
-                .as_secs_f32()
-                .clamp(0.001, 0.033)
+            raw_dt.as_secs_f32().clamp(0.001, 0.033)
         };
         last_frame = now;
         if dt > 0.001 {
@@ -5038,11 +5062,14 @@ fn run() -> anyhow::Result<()> {
             });
             any_animating |=
                 menubar.tick(dt, &cfg_store.data, &snap, popovers.is_top_popover_open() && popovers.dock_monitor().is_none());
+            anim_menubar = any_animating;
             for bar in &mut secondary_menubars {
                 any_animating |= bar.tick(dt, &cfg_store.data, &snap,
                     popovers.is_top_popover_open() && popovers.dock_monitor() == bar.monitor_rect());
             }
+            anim_menubar |= any_animating;
             any_animating |= dock.tick(dt, &cfg_store.data.dock, &mut actions);
+            anim_dock = any_animating && !anim_menubar;
             for secondary in &mut secondary_docks {
                 secondary.set_active_preview(if popovers.dock_monitor() == Some(secondary.monitor_rect()) {
                     popovers.dock_preview_source_uid()
@@ -5052,6 +5079,7 @@ fn run() -> anyhow::Result<()> {
                 any_animating |= secondary.tick(dt, &secondary_config, &mut actions);
             }
             any_animating |= island.tick(dt, &cfg_store.data, &snap, media_widget_visible);
+            anim_island = any_animating && !anim_menubar && !anim_dock;
         } else {
             stage_wall.tick();
         }
@@ -5080,6 +5108,7 @@ fn run() -> anyhow::Result<()> {
         popovers.tick();
         widget_gallery.tick();
         any_animating |= overlays.tick();
+        anim_overlays = overlays.dirty;
 
         // Resolve expiring overlays before relaunch and render any due offer in this frame.
         if let Some(exe) = update_flow.take_restart(!matches!(overlays.active, ActiveOverlay::None)) {
@@ -5544,6 +5573,49 @@ fn run() -> anyhow::Result<()> {
                     ),
                 );
                 break;
+            }
+        }
+
+        // 帧看门狗：统计"这一轮真正干活的时间"（不含休眠）。
+        {
+            let work_ms = iter_t0.elapsed().as_secs_f32() * 1000.0;
+            watchdog_frames += 1;
+            if work_ms > 50.0 {
+                watchdog_slow += 1;
+            }
+            if work_ms > watchdog_max_ms {
+                watchdog_max_ms = work_ms;
+            }
+            if work_ms > 200.0 {
+                logger.warn(
+                    "perf",
+                    format!(
+                        "帧看门狗: 本轮耗时 {work_ms:.0}ms（animating={} menubar={anim_menubar} dock={anim_dock} island={anim_island} overlays={anim_overlays} stage={} settings={} gallery={} popover={} windows={}）",
+                        anim_menubar || anim_dock || anim_island || anim_overlays,
+                        stage_wall.open,
+                        settings.win.visible,
+                        widget_gallery.open,
+                        popovers.is_top_popover_open(),
+                        snap.windows.len()
+                    ),
+                );
+            }
+            if watchdog_last_report.elapsed() >= Duration::from_secs(30) {
+                logger.debug(
+                    "perf",
+                    format!(
+                        "帧看门狗汇总: {} 轮 / 慢轮(>50ms) {} / 最长 {:.0}ms / 平均 {:.1}ms",
+                        watchdog_frames,
+                        watchdog_slow,
+                        watchdog_max_ms,
+                        watchdog_last_report.elapsed().as_secs_f32() * 1000.0
+                            / watchdog_frames.max(1) as f32
+                    ),
+                );
+                watchdog_last_report = Instant::now();
+                watchdog_frames = 0;
+                watchdog_slow = 0;
+                watchdog_max_ms = 0.0;
             }
         }
 
