@@ -3,7 +3,7 @@
   <h1>MacDesk</h1>
   <p><strong>纯 Rust + DirectComposition 原生渲染的 Windows 10 / 11 液态玻璃桌面外壳与效率套件</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/Version-v1.8.2-007aff?style=flat-square" alt="Version v1.8.2" />
+    <img src="https://img.shields.io/badge/Version-v1.8.4-007aff?style=flat-square" alt="Version v1.8.4" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?style=flat-square&logo=windows" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/Engine-Pure%20Rust%20%2B%20D3D11%20%2F%20DComp-e45a28?style=flat-square&logo=rust" alt="Pure Rust + DirectComposition" />
     <img src="https://img.shields.io/badge/UI-No%20WebView-34c759?style=flat-square" alt="原生界面，无 WebView" />
@@ -32,6 +32,8 @@ MacDesk v1.3.0 完成了从 Electron 到 **纯 Rust + Windows 原生绘图管线
 ## v1.3.0 纯 Rust 重构亮点
 
 以下为 v1.3.0 发布时期的历史对比，未代表当前版本重新实测的结果。当前社区反馈的核对、修复及待验证项见[社区反馈记录](docs/community-feedback-2026-12-10.md)。
+
+[v1.8.4](docs/releases/v1.8.4.md) 支持将文件拖入程序坞收纳盒，优化了最小化窗口预览和空闲资源占用。[v1.8.3](docs/releases/v1.8.3.md) 改进了台前驾驶舱的多屏联动、输入框编辑和程序坞窗口识别。
 
 [v1.8.2](docs/releases/v1.8.2.md) 合并了社区贡献（@GiantWiki）：修复 Dock 运行中应用识别、最小化窗口预览、事件枢纽卡死与退出挂起，设置窗口可缩放；[v1.8.1](docs/releases/v1.8.1.md) 修复了偏好设置快速设置页重叠与无法滚动的问题，新增本地 MP4 / GIF 动态壁纸，并精简壁纸画廊为本地高清壁纸。
 
@@ -91,7 +93,7 @@ MacDesk 内置纯 MIT 原生外设电量引擎（无需安装厂商驱动、零�
 
 ### 直接下载便携版（推荐）
 
-前往 [Releases 最新版本](https://github.com/ibi6/macdesk/releases/latest) 下载 **`MacDesk-1.8.2-x64-Portable.zip`**（仅支持 Windows 10 / 11 64 位，解压即用，无需安装任何运行库）：
+前往 [Releases 最新版本](https://github.com/ibi6/macdesk/releases/latest) 下载 **`MacDesk-1.8.4-x64-Portable.zip`**（仅支持 Windows 10 / 11 64 位，解压即用，无需安装任何运行库）：
 
 1. 解压压缩包，双击运行 **`macdesk.exe`** 即可启动。
 2. 正常退出时自动完整恢复 Windows 原生任务栏与色温；若遇到异常退出，`macdesk-guard.exe` 会在毫秒内自动复原，也可随时双击同目录的 **`恢复Windows任务栏.bat`** 手动还原。
@@ -102,7 +104,8 @@ MacDesk 内置纯 MIT 原生外设电量引擎（无需安装厂商驱动、零�
 
 ## 使用技巧
 
-以下改进已进入 v1.8.2 便携版，可从当前源码构建体验。
+- **收纳盒**　将文件拖到程序坞的收纳盒图标即可移入对应目录。同名文件自动加序号。
+- **低内存模式**　在偏好设置的「图形渲染」中选择「低内存」，重启后生效。
 
 - **找回偏好设置**　关闭顶栏和程序坞后，右键单击任意桌面小组件，选择「MacDesk 偏好设置…」。如果桌面上也没有小组件，MacDesk 运行时再双击一次 `macdesk.exe` 就能打开设置。也可直接运行 `macdesk.exe --settings`。这些操作会保留原有的显示设置。
 

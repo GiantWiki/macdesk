@@ -1060,7 +1060,6 @@ fn run() -> anyhow::Result<()> {
     let mut anim_menubar = false;
     let mut anim_dock = false;
     let mut anim_island = false;
-    let mut anim_overlays = false;
     // 桌面层 reconcile 连续失败时降频：失败的窗口每轮都会重来一遍 SetWindowPos + 校验，
     // 维持 120ms 的频率等于把主循环持续拖慢。
     let mut widget_layer_fail_streak: u32 = 0;
@@ -1124,6 +1123,8 @@ fn run() -> anyhow::Result<()> {
     let mut woke_from_sleep = true;
     let mut smoke_baseline: Option<(Instant, ProcessTelemetry)> = None;
     let mut bench_done = false;
+    let mut preview_uploads = 0u64;
+    let mut has_preview_textures = false;
     let mut lyrics_lookup_in_flight = None;
     let mut media_track_generation = 0u64;
     let boot_at = Instant::now();
@@ -1290,6 +1291,19 @@ fn run() -> anyhow::Result<()> {
                     snap.primary_has_maximized = s.primary_has_maximized;
                     snap.foreground_overlaps_menubar = s.foreground_overlaps_menubar;
                     snap.dock_overlapped = s.dock_overlapped;
+                    // A window may minimize while its preview is already open.
+                    if cfg_store.data.dock.minimized_preview {
+                        if let ActivePopover::DockPreview { hwnds, .. } = &popovers.active {
+                            for &(hwnd, _, _) in hwnds.iter().take(5) {
+                                let minimized = s.windows.iter().any(|w| w.hwnd == hwnd && w.minimized);
+                                let was_minimized = snap.windows.iter().any(|w| w.hwnd == hwnd && w.minimized);
+                                if minimized && !was_minimized {
+                                    bg.send(WorkerCommand::RequestWindowPreview(hwnd));
+                                }
+                                popovers.dirty |= minimized != was_minimized;
+                            }
+                        }
+                    }
                     snap.windows = s.windows;
 
                     if fs_changed {
@@ -1920,11 +1934,14 @@ fn run() -> anyhow::Result<()> {
                 }
                 WorkerEvent::WindowPreviewReady { hwnd, bmp } => {
                     if cfg_store.data.dock.minimized_preview
+                        && matches!(&popovers.active, ActivePopover::DockPreview { hwnds, .. }
+                            if hwnds.iter().any(|item| item.0 == hwnd))
+                        && snap.windows.iter().any(|w| w.hwnd == hwnd && w.minimized)
                         && gpu.put_window_preview(hwnd, bmp.width, bmp.height, &bmp.pixels)
                     {
-                        if matches!(popovers.active, ActivePopover::DockPreview { .. }) {
-                            popovers.dirty = true;
-                        }
+                        preview_uploads += 1;
+                        has_preview_textures = true;
+                        popovers.dirty = true;
                     }
                 }
                 WorkerEvent::RecycleCountUpdated(count) => {
@@ -1935,6 +1952,7 @@ fn run() -> anyhow::Result<()> {
                 }
                 WorkerEvent::WindowPreviewsCleared => {
                     gpu.clear_window_previews();
+                    has_preview_textures = false;
                     if matches!(popovers.active, ActivePopover::DockPreview { .. }) {
                         popovers.dirty = true;
                     }
@@ -2639,7 +2657,7 @@ fn run() -> anyhow::Result<()> {
                     hwnds,
                 } => {
                     if cfg_store.data.dock.minimized_preview {
-                        for (hwnd, _, _) in &hwnds {
+                        for (hwnd, _, _) in hwnds.iter().take(5) {
                             if snap
                                 .windows
                                 .iter()
@@ -3073,33 +3091,7 @@ fn run() -> anyhow::Result<()> {
                             failed.push(p.clone());
                             continue;
                         };
-                        let mut target = std::path::Path::new(&dir).join(name);
-                        // 同名冲突：依次尝试「名字 (2)」「名字 (3)」…
-                        if target.exists() {
-                            let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
-                            let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("");
-                            let mut i = 2;
-                            loop {
-                                let candidate = if ext.is_empty() {
-                                    format!("{stem} ({i})")
-                                } else {
-                                    format!("{stem} ({i}).{ext}")
-                                };
-                                target = std::path::Path::new(&dir).join(candidate);
-                                if !target.exists() || i > 500 {
-                                    break;
-                                }
-                                i += 1;
-                            }
-                        }
-                        let is_dir = src.is_dir();
-                        // 同盘直接 rename；跨盘（rename 失败）对文件退化为 copy + delete。
-                        let mut ok = std::fs::rename(src, &target).is_ok();
-                        if !ok && !is_dir {
-                            ok = std::fs::copy(src, &target).is_ok()
-                                && std::fs::remove_file(src).is_ok();
-                        }
-                        if ok {
+                        if macdesk_win32::apps::move_into_box(src, std::path::Path::new(&dir)) {
                             moved += 1;
                         } else {
                             failed.push(name.to_string());
@@ -5182,7 +5174,7 @@ fn run() -> anyhow::Result<()> {
         popovers.tick();
         widget_gallery.tick();
         any_animating |= overlays.tick();
-        anim_overlays = overlays.dirty;
+        let anim_overlays = overlays.dirty;
 
         // Resolve expiring overlays before relaunch and render any due offer in this frame.
         if let Some(exe) = update_flow.take_restart(!matches!(overlays.active, ActiveOverlay::None)) {
@@ -5316,6 +5308,10 @@ fn run() -> anyhow::Result<()> {
                 queue_save_cfg(&bg, &cfg_store);
             }
             rendered_any = true;
+        }
+        if has_preview_textures && !matches!(popovers.active, ActivePopover::DockPreview { .. }) {
+            gpu.clear_window_previews();
+            has_preview_textures = false;
         }
         if popovers.dirty {
             popovers.render(&gpu, &cfg_store.data, &snap, &theme);
@@ -5515,10 +5511,12 @@ fn run() -> anyhow::Result<()> {
                 );
             }
         }
-        if panel_open || any_animating || had_hotkey || raw_click {
+        // Passive animations postpone reclamation only until they stop. They
+        // should not restart the entire user inactivity timer.
+        if panel_open || had_hotkey || raw_click {
             last_memory_activity = now;
         }
-        let reclaim_due_at = if reclaim_pending && !panel_open && !session_locked && !snap.shell_suspended() {
+        let reclaim_due_at = if reclaim_pending && !panel_open && !any_animating && !session_locked && !snap.shell_suspended() {
             let idle_at = last_memory_activity + LOW_MEMORY_IDLE_DELAY;
             Some(last_memory_reclaim_at.map_or(idle_at, |t| idle_at.max(t + LOW_MEMORY_RECLAIM_INTERVAL)))
         } else {
@@ -5581,6 +5579,9 @@ fn run() -> anyhow::Result<()> {
             }
         }
 
+        // Exclude the synthetic 360-frame batch from single-frame diagnostics.
+        let t_render_ms = iter_t0.elapsed().as_secs_f32() * 1000.0;
+
         // Automated 180Hz Dock Benchmark (--bench-dock)
         if bench_dock && !bench_done && boot_at.elapsed() >= Duration::from_millis(1200) {
             bench_done = true;
@@ -5629,6 +5630,7 @@ fn run() -> anyhow::Result<()> {
                     } else {
                         (0.0, 0.0, 0.0, 0, 0)
                     };
+                logger.info("smoke", format!("{} preview_uploads={preview_uploads}", worker::smoke_counters()));
                 logger.info(
                     "smoke",
                     format!(
@@ -5653,9 +5655,8 @@ fn run() -> anyhow::Result<()> {
         }
 
         // 帧看门狗：统计"这一轮真正干活的时间"（不含休眠）。
-        let t_render_ms = iter_t0.elapsed().as_secs_f32() * 1000.0;
         {
-            let work_ms = iter_t0.elapsed().as_secs_f32() * 1000.0;
+            let work_ms = t_render_ms;
             watchdog_frames += 1;
             if work_ms > 50.0 {
                 watchdog_slow += 1;

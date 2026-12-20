@@ -12,7 +12,7 @@ use std::mem::size_of;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC, ReleaseDC,
     SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, ROP_CODE, SRCCOPY,
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
@@ -61,13 +61,21 @@ impl Dib {
                 return None;
             }
             let old = SelectObject(mem, bitmap.into());
+            if old.is_invalid() {
+                let _ = DeleteObject(bitmap.into());
+                return None;
+            }
             Some(Self { dc: mem, bitmap, old, bits, width, height })
         }
     }
 
-    fn pixels(&self) -> Vec<u8> {
+    // Complete queued GDI writes before borrowing the selected bitmap.
+    fn pixels(&self) -> Option<&[u8]> {
+        if !unsafe { GdiFlush() }.as_bool() {
+            return None;
+        }
         let len = self.width as usize * self.height as usize * 4;
-        unsafe { std::slice::from_raw_parts(self.bits as *const u8, len) }.to_vec()
+        Some(unsafe { std::slice::from_raw_parts(self.bits as *const u8, len) })
     }
 }
 
@@ -75,7 +83,13 @@ impl Drop for Dib {
     fn drop(&mut self) {
         unsafe {
             SelectObject(self.dc, self.old);
-            let _ = DeleteObject(self.bitmap.into());
+            let _bitmap_deleted = DeleteObject(self.bitmap.into());
+            let _dc_deleted = DeleteDC(self.dc);
+            #[cfg(test)]
+            {
+                assert!(_bitmap_deleted.as_bool());
+                assert!(_dc_deleted.as_bool());
+            }
         }
     }
 }
@@ -90,32 +104,34 @@ fn scaled_size(width: u32, height: u32) -> Option<(u32, u32)> {
     Some(((width as f32 * scale).round().max(1.0) as u32, (height as f32 * scale).round().max(1.0) as u32))
 }
 
+// Precompute horizontal samples once per frame. 12 fractional bits per axis
+// keep a weighted 8-bit channel plus rounding within u32.
 fn opaque_bilinear(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
-    let mut out = vec![0u8; dw as usize * dh as usize * 4];
-    if sw == 0 || sh == 0 {
+    const ONE: u32 = 4096;
+    let axis = |i: u32, from: u32, to: u32| {
+        let pos = ((i as f64 + 0.5) * from as f64 / to as f64 - 0.5)
+            .clamp(0.0, (from - 1) as f64);
+        let lo = pos as usize;
+        (lo, (lo + 1).min(from as usize - 1), ((pos - lo as f64) * ONE as f64).round() as u32)
+    };
+    let mut out = vec![255; dw as usize * dh as usize * 4];
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
         return out;
     }
-    for y in 0..dh {
-        let fy = ((y as f32 + 0.5) * sh as f32 / dh as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
-        let y0 = fy.floor() as u32;
-        let y1 = (y0 + 1).min(sh - 1);
-        let ty = fy - y0 as f32;
-        for x in 0..dw {
-            let fx = ((x as f32 + 0.5) * sw as f32 / dw as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
-            let x0 = fx.floor() as u32;
-            let x1 = (x0 + 1).min(sw - 1);
-            let tx = fx - x0 as f32;
-            let i00 = ((y0 * sw + x0) * 4) as usize;
-            let i10 = ((y0 * sw + x1) * 4) as usize;
-            let i01 = ((y1 * sw + x0) * 4) as usize;
-            let i11 = ((y1 * sw + x1) * 4) as usize;
-            let di = ((y * dw + x) * 4) as usize;
+    let xs: Vec<_> = (0..dw).map(|x| axis(x, sw, dw)).collect();
+    let stride = sw as usize * 4;
+    for (y, row) in out.chunks_exact_mut(dw as usize * 4).enumerate() {
+        let (y0, y1, ty) = axis(y as u32, sh, dh);
+        let top = &src[y0 * stride..(y0 + 1) * stride];
+        let bottom = &src[y1 * stride..(y1 + 1) * stride];
+        for (pixel, &(x0, x1, tx)) in row.chunks_exact_mut(4).zip(&xs) {
             for c in 0..3 {
-                let top = src[i00 + c] as f32 * (1.0 - tx) + src[i10 + c] as f32 * tx;
-                let bot = src[i01 + c] as f32 * (1.0 - tx) + src[i11 + c] as f32 * tx;
-                out[di + c] = (top * (1.0 - ty) + bot * ty).round().clamp(0.0, 255.0) as u8;
+                let l = x0 * 4 + c;
+                let r = x1 * 4 + c;
+                let a = top[l] as u32 * (ONE - tx) + top[r] as u32 * tx;
+                let b = bottom[l] as u32 * (ONE - tx) + bottom[r] as u32 * tx;
+                pixel[c] = ((a * (ONE - ty) + b * ty + (1 << 23)) >> 24) as u8;
             }
-            out[di + 3] = 255;
         }
     }
     out
@@ -135,12 +151,12 @@ fn crop_opaque(src: &[u8], sw: i32, sh: i32, x: i32, y: i32, w: i32, h: i32) -> 
     Some((out, w, h))
 }
 
-fn make_bitmap(pixels: Vec<u8>, width: u32, height: u32) -> Option<IconBitmap> {
+fn make_bitmap(pixels: &[u8], width: u32, height: u32) -> Option<IconBitmap> {
     let (dw, dh) = scaled_size(width, height)?;
     let out = if dw != width || dh != height {
-        opaque_bilinear(&pixels, width, height, dw, dh)
+        opaque_bilinear(pixels, width, height, dw, dh)
     } else {
-        let mut pixels = pixels;
+        let mut pixels = pixels.to_vec();
         for p in pixels.chunks_exact_mut(4) {
             p[3] = 255;
         }
@@ -189,6 +205,20 @@ fn looks_like_unpainted_body(pixels: &[u8], width: u32, height: u32) -> bool {
         })
         .count();
     blank.saturating_mul(1000) >= total.saturating_mul(998)
+}
+
+/// Last input in this session. The two 32-bit tick values wrap together.
+pub fn session_input_idle_ms() -> u32 {
+    use windows::Win32::System::SystemInformation::GetTickCount;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut info = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, ..Default::default() };
+    unsafe {
+        if GetLastInputInfo(&mut info).as_bool() {
+            GetTickCount().wrapping_sub(info.dwTime)
+        } else {
+            0
+        }
+    }
 }
 
 /// Captures what is currently visible on the desktop for `hwnd` (ignored while minimized).
@@ -244,12 +274,11 @@ pub fn capture_window_snapshot(hwnd_id: isize) -> Option<IconBitmap> {
         // A screen DC is origin-anchored at the primary monitor; virtual-desktop
         // coordinates (negative on monitors left/above the primary) go straight in.
         let copied = BitBlt(dib.dc, 0, 0, width, height, Some(screen), left, top, SRCCOPY | ROP_CODE(CAPTUREBLT)).is_ok();
-        let pixels = if copied { Some(dib.pixels()) } else { None };
-        drop(dib);
-        let _ = DeleteDC(mem);
         ReleaseDC(None, screen);
-        let pixels = pixels?;
-        make_bitmap(pixels, width as u32, height as u32)
+        if !copied {
+            return None;
+        }
+        make_bitmap(dib.pixels()?, width as u32, height as u32)
     }
 }
 
@@ -330,10 +359,10 @@ pub fn capture_window_print(hwnd_id: isize) -> Option<IconBitmap> {
         if !ok {
             ok = PrintWindow(hwnd, dib.dc, PRINT_WINDOW_FLAGS(0)).as_bool();
         }
-        let raw = if ok { Some(dib.pixels()) } else { None };
+        if !ok { return None; }
 
         // Trim the invisible DWM resize borders when their geometry is sane.
-        let raw = raw?;
+        let raw = dib.pixels()?;
         let mut er = RECT::default();
         let (mut crop_x, mut crop_y, mut crop_w, mut crop_h) = (0, 0, width, height);
         if DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut er as *mut RECT as *mut c_void, size_of::<RECT>() as u32).is_ok() {
@@ -350,7 +379,7 @@ pub fn capture_window_print(hwnd_id: isize) -> Option<IconBitmap> {
                 crop_h = rh;
             }
         }
-        let (pixels, pw, ph) = crop_opaque(&raw, width, height, crop_x, crop_y, crop_w, crop_h)?;
+        let (pixels, pw, ph) = crop_opaque(raw, width, height, crop_x, crop_y, crop_w, crop_h)?;
         // Minimized Qt/Electron windows often paint only the title strip (≈98% black body).
         // Do not hand that back as a preview; the worker keeps the last visible frame instead.
         if near_black_ratio(&pixels) > 0.95
@@ -359,10 +388,7 @@ pub fn capture_window_print(hwnd_id: isize) -> Option<IconBitmap> {
         {
             return None;
         }
-        let bmp = make_bitmap(pixels, pw as u32, ph as u32);
-        drop(dib);
-        let _ = DeleteDC(mem);
-        bmp
+        make_bitmap(&pixels, pw as u32, ph as u32)
     }
 }
 
@@ -375,6 +401,30 @@ pub fn window_hwnd(hwnd_id: isize) -> HWND {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_preview_releases_dc_and_bitmap() {
+        use windows::Win32::Graphics::Gdi::{GetCurrentObject, OBJ_BITMAP};
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let dib = Dib::new(dc, 32, 32).unwrap();
+            let bitmap = dib.bitmap;
+            assert_eq!(dib.pixels().unwrap().len(), 32 * 32 * 4);
+            assert_eq!(GetCurrentObject(dc, OBJ_BITMAP), bitmap.into());
+            drop(dib);
+            assert!(GetCurrentObject(dc, OBJ_BITMAP).is_invalid());
+        }
+    }
+
+    #[test]
+    fn borrowed_frame_produces_owned_opaque_thumbnail() {
+        let src = [12, 34, 56, 0].repeat(960 * 640);
+        let bmp = make_bitmap(&src, 960, 640).unwrap();
+        assert_eq!((bmp.width, bmp.height), (480, 320));
+        assert_eq!(bmp.pixels, [12, 34, 56, 255].repeat(480 * 320));
+        assert!(make_bitmap(&[0; 4], 1, 1).is_none());
+        assert_eq!(make_bitmap(&src[..4], 1, 1).unwrap().pixels, [12, 34, 56, 255]);
+    }
 
     #[test]
     fn near_black_ratio_rejects_titlebar_only_frames() {
@@ -422,6 +472,15 @@ mod tests {
         assert!(!looks_like_unpainted_body(&stub, w, h));
         let white_stub = vec![255u8; (w * h * 4) as usize];
         assert!(looks_like_unpainted_body(&white_stub, w, h));
+    }
+
+    #[test]
+    fn bilinear_preserves_edges_rounding_and_opaque_alpha() {
+        let pixels = [0, 255, 0, 0, 255, 0, 255, 0, 255, 0, 255, 0, 0, 255, 0, 0];
+        assert_eq!(opaque_bilinear(&pixels, 2, 2, 1, 1), [128, 128, 128, 255]);
+        assert_eq!(opaque_bilinear(&[255; 16], 2, 2, 1, 1), [255; 4]);
+        assert_eq!(opaque_bilinear(&pixels[..8], 1, 2, 1, 1), [128, 128, 128, 255]);
+        assert_eq!(opaque_bilinear(&pixels[..8], 2, 1, 2, 1), [0, 255, 0, 255, 255, 0, 255, 255]);
     }
 
     #[test]

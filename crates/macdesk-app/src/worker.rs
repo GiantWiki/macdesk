@@ -43,7 +43,7 @@ use macdesk_win32::wallpapers::{
 };
 use macdesk_win32::wallhaven::fetch_featured_wallpapers;
 use macdesk_win32::weather::{fetch_weather_for_city, normalize_weather_city_key};
-use macdesk_win32::window_preview::{capture_window_print, capture_window_snapshot};
+use macdesk_win32::window_preview::{capture_window_print, capture_window_snapshot, session_input_idle_ms};
 use macdesk_win32::windows::{
     foreground_window_geom_sig, foreground_window_hwnd, get_desktop_icons_visible,
     get_primary_monitor_rects, open_native_system_tray, scan_desktop_windows,
@@ -72,6 +72,74 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 struct ComGuard(bool);
+
+// Process-wide counters for isolated smoke runs. No per-frame tracing or disk I/O.
+static SCANS: AtomicU64 = AtomicU64::new(0);
+static SCAN_US: AtomicU64 = AtomicU64::new(0);
+static SCAN_CHANGES: AtomicU64 = AtomicU64::new(0);
+static CAPTURES: AtomicU64 = AtomicU64::new(0);
+static CAPTURE_US: AtomicU64 = AtomicU64::new(0);
+
+pub fn smoke_counters() -> String {
+    format!("scans={} scan_us={} changed={} captures={} capture_us={}",
+        SCANS.load(Ordering::Relaxed), SCAN_US.load(Ordering::Relaxed),
+        SCAN_CHANGES.load(Ordering::Relaxed), CAPTURES.load(Ordering::Relaxed),
+        CAPTURE_US.load(Ordering::Relaxed))
+}
+
+// PrintWindow can block in another application. Limit outstanding calls even
+// across different HWNDs, and release the slot if thread creation fails.
+#[derive(Default)]
+struct PreviewJobs {
+    active: HashSet<isize>,
+    pending: std::collections::VecDeque<isize>,
+}
+
+struct PreviewSlot {
+    jobs: Arc<Mutex<PreviewJobs>>,
+    hwnd: isize,
+}
+
+impl PreviewSlot {
+    fn reserve(jobs: &Arc<Mutex<PreviewJobs>>, hwnd: isize) -> Option<Self> {
+        let mut state = jobs.lock();
+        if state.active.contains(&hwnd) || state.pending.contains(&hwnd) {
+            return None;
+        }
+        if state.active.len() >= 4 {
+            // Keep only the latest popover's worth of outstanding requests.
+            if state.pending.len() >= 5 {
+                state.pending.pop_front();
+            }
+            state.pending.push_back(hwnd);
+            return None;
+        }
+        state.active.insert(hwnd);
+        Some(Self { jobs: jobs.clone(), hwnd })
+    }
+
+    // Hand off under the same lock so a fifth request cannot be stranded
+    // between checking the queue and dropping the worker's slot.
+    fn advance(&mut self) -> bool {
+        let mut state = self.jobs.lock();
+        state.active.remove(&self.hwnd);
+        let Some(next) = state.pending.pop_front() else {
+            self.hwnd = 0;
+            return false;
+        };
+        self.hwnd = next;
+        state.active.insert(next);
+        true
+    }
+}
+
+impl Drop for PreviewSlot {
+    fn drop(&mut self) {
+        if self.hwnd != 0 {
+            self.jobs.lock().active.remove(&self.hwnd);
+        }
+    }
+}
 
 /// Small RAM LRU of minimized-window last frames. Kept outside the app-icon cache so
 /// large previews never evict Dock/Launchpad icons.
@@ -138,25 +206,25 @@ impl WindowPreviewCache {
     }
 }
 
-fn publish_window_preview(
+// Rolling frames stay in RAM. Only RequestWindowPreview should wake the UI
+// and upload a bitmap for an actually minimized window.
+fn cache_window_preview(
     cache: &Mutex<WindowPreviewCache>,
-    tx: &Sender<WorkerEvent>,
     hwnd: isize,
     bmp: IconBitmap,
 ) -> bool {
     let fp = preview_fingerprint(&bmp);
-    let bmp = Arc::new(bmp);
-    if !cache.lock().insert_if_changed(hwnd, bmp.clone(), fp) {
-        return false;
-    }
-    let _ = tx.send(WorkerEvent::WindowPreviewReady { hwnd, bmp });
-    true
+    cache.lock().insert_if_changed(hwnd, Arc::new(bmp), fp)
 }
 
 /// Captures the visible frame of `hwnd` with a non-blocking screen BitBlt. Never use
 /// `PrintWindow` here: it can block forever on some Electron windows and freeze the event hub.
 fn capture_live_preview(hwnd: isize) -> Option<IconBitmap> {
-    capture_window_snapshot(hwnd)
+    let started = Instant::now();
+    let result = capture_window_snapshot(hwnd);
+    CAPTURES.fetch_add(1, Ordering::Relaxed);
+    CAPTURE_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    result
 }
 
 /// Full-frame content fingerprint. Hashing every pixel is cheap at preview resolution and
@@ -228,8 +296,29 @@ fn spawn_peripheral_query(
 /// Safety-net rescan period in case a shell/WinEvent notification is missed (the event hub
 /// still reacts immediately to hooks; this only bounds the worst-case Dock lag).
 const WINDOW_SCAN_FALLBACK_INTERVAL: Duration = Duration::from_millis(800);
-/// Rolling last-visible-frame cadence: foreground first, then one other visible window.
+
+fn scan_fallback(unchanged: u8, hook_running: bool) -> Duration {
+    if hook_running && unchanged >= 3 {
+        Duration::from_millis(1600)
+    } else {
+        WINDOW_SCAN_FALLBACK_INTERVAL
+    }
+}
+
+/// Rolling last-visible-frame cadence for the foreground window.
 const PREVIEW_ROLL_INTERVAL: Duration = Duration::from_millis(350);
+
+const IDLE_PREVIEW_INTERVAL: Duration = Duration::from_secs(3);
+
+fn preview_interval(unchanged: u8, idle_ms: u32) -> Duration {
+    // A playing video changes every frame even when nobody is interacting.
+    if idle_ms >= 5_000 {
+        return IDLE_PREVIEW_INTERVAL;
+    }
+    // Keep moving windows responsive. After three identical samples, bound
+    // the age of a static preview to ~1 s until the next change or focus event.
+    if unchanged >= 3 { PREVIEW_ROLL_INTERVAL * 3 } else { PREVIEW_ROLL_INTERVAL }
+}
 
 struct AppIconCacheEntry {
     bmp: Arc<IconBitmap>,
@@ -675,6 +764,7 @@ impl BackgroundRuntime {
             let seen_c = seen_icons.clone();
             let app_icons_c = app_icons.clone();
             let cfg_c = cfg_shared.clone();
+            let locked_c = session_locked.clone();
             let preview_cache_c = window_previews.clone();
             let dpi_c = shared_dpi.clone();
             let bsig_c = backdrop_sig.clone();
@@ -682,8 +772,8 @@ impl BackgroundRuntime {
             let notify = make_notify();
             let notify_bg = make_notify();
             let notify_preview = make_notify();
-            let preview_capture_inflight: Arc<Mutex<HashSet<isize>>> =
-                Arc::new(Mutex::new(HashSet::new()));
+            let preview_capture_inflight = Arc::new(Mutex::new(PreviewJobs::default()));
+            let preview_stop = stop.clone();
 
             if let Ok(h) = std::thread::Builder::new()
                 .name("macdesk-cmd-worker".into())
@@ -1634,35 +1724,57 @@ impl BackgroundRuntime {
                                     }
                                 }
                                 WorkerCommand::RequestWindowPreview(hwnd) => {
-                                    if !cfg_c.lock().dock.minimized_preview {
+                                    if locked_c.load(Ordering::Relaxed) || !cfg_c.lock().dock.minimized_preview {
                                         continue;
                                     }
                                     let cached = preview_cache_c.lock().get(hwnd);
                                     if let Some(bmp) = cached {
                                         let _ = ev_tx.send(WorkerEvent::WindowPreviewReady { hwnd, bmp });
                                         notify();
-                                    } else if preview_capture_inflight.lock().insert(hwnd) {
+                                    } else if let Some(slot) = PreviewSlot::reserve(&preview_capture_inflight, hwnd) {
                                         // PrintWindow fallback is intentionally off the shared
                                         // worker: a single unresponsive Electron window must
                                         // never stall app launches, tray clicks or previews.
                                         let cache = preview_cache_c.clone();
                                         let ev = ev_tx.clone();
                                         let notify = notify_preview.clone();
-                                        let inflight = preview_capture_inflight.clone();
+                                        let config = cfg_c.clone();
+                                        let locked = locked_c.clone();
+                                        let stopping = preview_stop.clone();
                                         std::thread::Builder::new()
                                             .name("macdesk-preview-fallback".into())
                                             .spawn(move || {
-                                                let bmp = capture_window_print(hwnd);
-                                                inflight.lock().remove(&hwnd);
-                                                if let Some(bmp) = bmp {
-                                                    let fp = preview_fingerprint(&bmp);
-                                                    let bmp = Arc::new(bmp);
-                                                    cache.lock().insert(hwnd, bmp.clone(), fp);
-                                                    let _ = ev.send(WorkerEvent::WindowPreviewReady {
-                                                        hwnd,
-                                                        bmp,
+                                                let mut slot = slot;
+                                                loop {
+                                                    let hwnd = slot.hwnd;
+                                                    if stopping.load(Ordering::Relaxed) || locked.load(Ordering::Relaxed)
+                                                        || !config.lock().dock.minimized_preview
+                                                    {
+                                                        slot.jobs.lock().pending.clear();
+                                                        break;
+                                                    }
+                                                    let cached = cache.lock().get(hwnd);
+                                                    let bmp = cached.or_else(|| {
+                                                        let frame = capture_window_print(hwnd)?;
+                                                        let fp = preview_fingerprint(&frame);
+                                                        let mut current = cache.lock();
+                                                        if locked.load(Ordering::Relaxed) || !config.lock().dock.minimized_preview {
+                                                            return None;
+                                                        }
+                                                        if let Some(newer) = current.get(hwnd) {
+                                                            return Some(newer);
+                                                        }
+                                                        let bmp = Arc::new(frame);
+                                                        current.insert(hwnd, bmp.clone(), fp);
+                                                        Some(bmp)
                                                     });
-                                                    notify();
+                                                    if let Some(bmp) = bmp {
+                                                        let _ = ev.send(WorkerEvent::WindowPreviewReady { hwnd, bmp });
+                                                        notify();
+                                                    }
+                                                    if !slot.advance() {
+                                                        break;
+                                                    }
                                                 }
                                             })
                                             .ok();
@@ -1673,6 +1785,7 @@ impl BackgroundRuntime {
                                     *cfg_c.lock() = Arc::new(*c);
                                     let now_enabled = cfg_c.lock().dock.minimized_preview;
                                     if was_enabled && !now_enabled {
+                                        preview_capture_inflight.lock().pending.clear();
                                         preview_cache_c.lock().clear();
                                         let _ = ev_tx.send(WorkerEvent::WindowPreviewsCleared);
                                         notify_bg();
@@ -1857,6 +1970,7 @@ impl BackgroundRuntime {
                     // extraction storm on every window title/focus event!
                     let mut icon_fail_retries: HashMap<String, (u8, Instant)> = HashMap::new();
                     let mut last_win_sig: u64 = 0;
+                    let mut unchanged_scans = 0u8;
                     // DWM keeps freshly shown windows cloaked for a few hundred ms and clears
                     // the flag without a shell event; a scan that hit one asks for another
                     // (bounded) instead of quietly dropping the app from the Dock.
@@ -1875,6 +1989,9 @@ impl BackgroundRuntime {
                     // are captured when they come to the front; live non-minimized previews use
                     // DWM thumbnails, so their cached last frame only matters once minimized.
                     let mut next_preview_capture: Option<Instant> = None;
+                    let mut unchanged_frames = 0u8;
+                    let mut preview_idle = false;
+                    let mut preview_fg = 0isize;
                     let mut last_window_scan_at =
                         Instant::now() - WINDOW_SCAN_FALLBACK_INTERVAL;
                     let mut notif_dirty = false;
@@ -1889,10 +2006,11 @@ impl BackgroundRuntime {
 
                     while !stop_h.load(Ordering::Relaxed) {
                         let cfg = Arc::clone(&cfg_h.lock());
-                        if !cfg.dock.minimized_preview {
+                        let is_locked = locked_h.load(Ordering::Relaxed);
+                        if !cfg.dock.minimized_preview || is_locked {
+                            unchanged_frames = 0;
                             pending_previews.clear();
                         }
-                        let is_locked = locked_h.load(Ordering::Relaxed);
                         let is_fullscreen = fs_h.load(Ordering::Relaxed);
                         let need_live_stats = needs_live_stats(&cfg, is_locked);
                         let stats_interval_ms: u64 = if is_fullscreen { 5_000 } else { 1_500 };
@@ -1937,12 +2055,14 @@ impl BackgroundRuntime {
                         } else {
                             15_000
                         };
+                        let fallback = scan_fallback(unchanged_scans,
+                            win_hook_handle.as_ref().is_some_and(|handle| !handle.is_finished()));
                         if !is_locked && !win_dirty {
-                            let rem = WINDOW_SCAN_FALLBACK_INTERVAL
+                            let rem = fallback
                                 .saturating_sub(last_window_scan_at.elapsed());
                             timeout_ms = timeout_ms.min(
                                 rem.as_millis()
-                                    .clamp(1, WINDOW_SCAN_FALLBACK_INTERVAL.as_millis() as u128)
+                                    .clamp(1, fallback.as_millis())
                                     as u32,
                             );
                         }
@@ -1953,15 +2073,18 @@ impl BackgroundRuntime {
                         }
                         for due in pending_previews.values() {
                             let rem = due.saturating_duration_since(Instant::now());
-                            timeout_ms = timeout_ms.min(rem.as_millis().min(1000) as u32);
+                            timeout_ms = timeout_ms.min(rem.as_millis().clamp(1, 1000) as u32);
                         }
                         if !is_locked && cfg.dock.minimized_preview {
                             let at = *next_preview_capture
                                 .get_or_insert_with(|| Instant::now());
                             let rem = at.saturating_duration_since(Instant::now());
-                            timeout_ms = timeout_ms.min(rem.as_millis().min(1000) as u32);
+                            // Detect resumed input cheaply, without grabbing screen pixels.
+                            let cap = if preview_idle { PREVIEW_ROLL_INTERVAL.as_millis() } else { 1000 };
+                            timeout_ms = timeout_ms.min(rem.as_millis().clamp(1, cap) as u32);
                         } else {
                             next_preview_capture = None;
+                            preview_idle = false;
                         }
                         if !is_locked {
                             if !stage2_done {
@@ -1982,31 +2105,39 @@ impl BackgroundRuntime {
                         }
                         // ---- Minimized-window last-frame previews (opt-out in Dock settings) ----
                         let window_events = take_desktop_window_events();
-                        let preview_enabled = Arc::clone(&cfg_h.lock()).dock.minimized_preview;
+                        let preview_enabled = !locked_h.load(Ordering::Relaxed) && cfg_h.lock().dock.minimized_preview;
                         if preview_enabled {
                             let now = Instant::now();
                             // Rolling capture of the foreground app while it is visible. This is
                             // the frame later shown after that window is minimized.
-                            if next_preview_capture.is_some_and(|at| now >= at) {
-                                next_preview_capture = Some(now + PREVIEW_ROLL_INTERVAL);
+                            let due = next_preview_capture.is_some_and(|at| now >= at);
+                            let idle_ms = if due || preview_idle { session_input_idle_ms() } else { 0 };
+                            let resumed = preview_idle && idle_ms < 5_000;
+                            if due || resumed {
                                 let fg = foreground_window_hwnd();
-                                let own = hwnds_h.lock().contains(&fg);
-                                if fg != 0 && !own {
+                                if resumed || fg != preview_fg {
+                                    preview_fg = fg;
+                                    unchanged_frames = 0;
+                                }
+                                let mut unchanged = false;
+                                if fg != 0 && !hwnds_h.lock().contains(&fg) {
                                     if let Some(bmp) = capture_live_preview(fg) {
-                                        if publish_window_preview(
-                                            &preview_cache_h,
-                                            &ev_tx_h,
-                                            fg,
-                                            bmp,
-                                        ) {
-                                            notify_h();
-                                        }
+                                        unchanged = !cache_window_preview(&preview_cache_h, fg, bmp);
                                     }
                                 }
+                                unchanged_frames = if unchanged { unchanged_frames.saturating_add(1) } else { 0 };
+                                let interval = preview_interval(unchanged_frames, idle_ms);
+                                preview_idle = interval == IDLE_PREVIEW_INTERVAL;
+                                next_preview_capture = Some(Instant::now() + interval);
                             }
                             for (event, hwnd) in window_events {
                                 if hwnd == 0 {
                                     continue;
+                                }
+                                if matches!(event, EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MOVESIZEEND | EVENT_SYSTEM_MINIMIZEEND) {
+                                    unchanged_frames = 0;
+                                    preview_idle = false;
+                                    next_preview_capture = Some(now + PREVIEW_ROLL_INTERVAL);
                                 }
                                 match event {
                                     EVENT_SYSTEM_FOREGROUND => {
@@ -2015,14 +2146,7 @@ impl BackgroundRuntime {
                                         // rolling tick or the 180ms debounce fires.
                                         if !hwnds_h.lock().contains(&hwnd) {
                                             if let Some(bmp) = capture_live_preview(hwnd) {
-                                                if publish_window_preview(
-                                                    &preview_cache_h,
-                                                    &ev_tx_h,
-                                                    hwnd,
-                                                    bmp,
-                                                ) {
-                                                    notify_h();
-                                                }
+                                                cache_window_preview(&preview_cache_h, hwnd, bmp);
                                             }
                                         }
                                         pending_previews
@@ -2058,14 +2182,7 @@ impl BackgroundRuntime {
                                     break;
                                 }
                                 if let Some(bmp) = capture_live_preview(hwnd) {
-                                    if publish_window_preview(
-                                        &preview_cache_h,
-                                        &ev_tx_h,
-                                        hwnd,
-                                        bmp,
-                                    ) {
-                                        notify_h();
-                                    }
+                                    cache_window_preview(&preview_cache_h, hwnd, bmp);
                                 }
                             }
                             // Bound the pending set if events arrive for many short-lived windows.
@@ -2074,7 +2191,7 @@ impl BackgroundRuntime {
                             }
                         }
                         if !is_locked
-                            && last_window_scan_at.elapsed() >= WINDOW_SCAN_FALLBACK_INTERVAL
+                            && last_window_scan_at.elapsed() >= fallback
                             && !win_dirty
                         {
                             win_dirty = true;
@@ -2267,7 +2384,7 @@ impl BackgroundRuntime {
                             }
                         }
 
-                        // 1. Debounced desktop window scan (ONLY triggered by OS SetWinEventHook!)
+                        // 1. Debounced desktop window scan with a bounded fallback.
                         if win_dirty && win_dirty_since.elapsed() >= Duration::from_millis(65) {
                             win_dirty = false;
                             last_window_scan_at = Instant::now();
@@ -2282,7 +2399,10 @@ impl BackgroundRuntime {
                             let dock_zone_h = ((cfg.dock.icon_size + cfg.dock.bottom_offset + 24.0)
                                 * dpi_s)
                                 .round() as i32;
+                            let started = Instant::now();
                             let scan = scan_desktop_windows(&own, top_bar_h, dock_zone_h);
+                            SCANS.fetch_add(1, Ordering::Relaxed);
+                            SCAN_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
 
                             // Prune stale per-HWND keys & retry entries so long sessions stay bounded
                             if icon_fail_retries.len() > 256 {
@@ -2360,8 +2480,14 @@ impl BackgroundRuntime {
 
                             let saw_cloaked = scan.saw_cloaked;
                             let sig = compute_window_scan_sig(&scan);
+                            unchanged_scans = if sig == last_win_sig && !saw_cloaked {
+                                unchanged_scans.saturating_add(1)
+                            } else {
+                                0
+                            };
                             if sig != last_win_sig {
                                 last_win_sig = sig;
+                                SCAN_CHANGES.fetch_add(1, Ordering::Relaxed);
                                 let _ = ev_tx_h.send(WorkerEvent::WindowsUpdated(Box::new(scan)));
                                 notify_h();
                             } else if new_icon_sent {
@@ -2897,6 +3023,48 @@ mod cloak_rescan_tests {
 mod window_preview_tests {
     use super::*;
 
+    #[test]
+    fn preview_backoff_is_bounded_and_resets_on_change() {
+        assert_eq!(preview_interval(2, 0), Duration::from_millis(350));
+        assert_eq!(preview_interval(3, 0), Duration::from_millis(1050));
+        assert_eq!(preview_interval(u8::MAX, 0), preview_interval(3, 0));
+        assert_eq!(preview_interval(0, 0), PREVIEW_ROLL_INTERVAL);
+        assert_eq!(preview_interval(0, 4999), PREVIEW_ROLL_INTERVAL);
+        assert_eq!(preview_interval(0, 5000), Duration::from_secs(3));
+        assert_eq!(preview_interval(255, 60_000), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn preview_fallback_slots_are_bounded_and_reusable() {
+        let jobs = Arc::new(Mutex::new(PreviewJobs::default()));
+        let mut slots: Vec<_> = (1..=4).map(|id| PreviewSlot::reserve(&jobs, id).unwrap()).collect();
+        for hwnd in [5, 5, 1] {
+            assert!(PreviewSlot::reserve(&jobs, hwnd).is_none());
+        }
+        assert_eq!(jobs.lock().pending.len(), 1);
+        assert!(slots[0].advance());
+        assert_eq!(slots[0].hwnd, 5);
+        assert_eq!(jobs.lock().active.len(), 4);
+        assert!(!slots[0].advance());
+        let next = PreviewSlot::reserve(&jobs, 5).unwrap();
+        drop(slots);
+        assert!(jobs.lock().active.contains(&5));
+        drop(next);
+        assert!(jobs.lock().active.is_empty());
+    }
+
+    #[test]
+    fn preview_backlog_keeps_only_five_recent_windows() {
+        let jobs = Arc::new(Mutex::new(PreviewJobs::default()));
+        let mut slots: Vec<_> = (1..=20).filter_map(|id| PreviewSlot::reserve(&jobs, id)).collect();
+        assert_eq!(slots.len(), 4);
+        for hwnd in 16..=20 {
+            assert!(slots[0].advance());
+            assert_eq!(slots[0].hwnd, hwnd);
+        }
+        assert!(!slots[0].advance());
+    }
+
     fn solid_preview(byte: u8) -> IconBitmap {
         IconBitmap {
             width: 2,
@@ -2906,20 +3074,37 @@ mod window_preview_tests {
     }
 
     #[test]
-    fn preview_cache_only_publishes_changed_frames_and_fingerprints_every_pixel() {
+    fn stable_scans_back_off_only_with_a_live_hook() {
+        assert_eq!(scan_fallback(2, true), Duration::from_millis(800));
+        assert_eq!(scan_fallback(3, true), Duration::from_millis(1600));
+        assert_eq!(scan_fallback(u8::MAX, false), Duration::from_millis(800));
+        assert_eq!(scan_fallback(0, true), Duration::from_millis(800));
+    }
+
+    #[test]
+    fn cached_preview_can_be_uploaded_on_demand_then_released() {
+        use macdesk_gfx::device::{GpuDevice, RendererMode};
+        let gpu = GpuDevice::new_with_mode(RendererMode::Warp).expect("WARP GPU");
         let cache = Mutex::new(WindowPreviewCache::new());
-        let (tx, rx) = unbounded();
-        let first = solid_preview(10);
-        assert!(publish_window_preview(&cache, &tx, 77, first));
-        assert!(rx.try_recv().is_ok());
+        assert!(cache_window_preview(&cache, 77, solid_preview(12)));
+        assert!(gpu.get_window_preview(77).is_none());
+        let frame = cache.lock().get(77).unwrap();
+        assert!(gpu.put_window_preview(77, frame.width, frame.height, &frame.pixels));
+        assert!(gpu.get_window_preview(77).is_some());
+        gpu.clear_window_previews();
+        assert!(gpu.get_window_preview(77).is_none());
+        assert!(Arc::ptr_eq(&frame, &cache.lock().get(77).unwrap()));
+    }
 
-        // Identical content must not spam the UI or reset an already-good thumbnail.
-        assert!(!publish_window_preview(&cache, &tx, 77, solid_preview(10)));
-        assert!(rx.try_recv().is_err());
-
-        // A real repaint replaces the cached frame and notifies the UI.
-        assert!(publish_window_preview(&cache, &tx, 77, solid_preview(11)));
-        assert!(rx.try_recv().is_ok());
+    #[test]
+    fn rolling_cache_serves_latest_frame_on_demand() {
+        let cache = Mutex::new(WindowPreviewCache::new());
+        assert!(cache_window_preview(&cache, 77, solid_preview(10)));
+        let first = cache.lock().get(77).unwrap();
+        assert!(!cache_window_preview(&cache, 77, solid_preview(10)));
+        assert!(Arc::ptr_eq(&first, &cache.lock().get(77).unwrap()));
+        assert!(cache_window_preview(&cache, 77, solid_preview(11)));
+        assert_eq!(cache.lock().get(77).unwrap().pixels, solid_preview(11).pixels);
 
         // Even a change in the very last pixel of the final row must change the fingerprint.
         let mut a = solid_preview(1);
