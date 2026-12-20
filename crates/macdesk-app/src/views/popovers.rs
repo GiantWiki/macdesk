@@ -1379,8 +1379,9 @@ impl PopoverHost {
             }
             ActivePopover::FolderBox { anchor_x, items, .. } => {
                 let w = 340;
-                let rows = items.len().clamp(2, 8) as i32;
-                let h = (rows * 36 + 74).clamp(186, 376);
+                // 收纳盒一页最多 12 项：原来只显示 8 项，目录稍大就"看不到后面的东西"。
+                let rows = items.len().clamp(2, 12) as i32;
+                let h = (rows * 36 + 78).clamp(186, 528);
                 let ax = if self.dock_monitor.is_none() && *anchor_x <= 1.0 {
                     log_screen_w * 0.74
                 } else {
@@ -3004,8 +3005,14 @@ impl PopoverHost {
                 }
                 ActivePopover::FolderBox { title, path, items, .. } => {
                     let inner = panel.inset(14.0, 14.0);
+                    // 标题带上条目数，一眼就知道这个文件夹里有多少东西（最多列出 12 项）。
+                    let head = if items.is_empty() {
+                        title.clone()
+                    } else {
+                        format!("{title} · {} 项", items.len())
+                    };
                     c.draw_text_ex(
-                        title,
+                        &head,
                         RectF::new(inner.x, inner.y, inner.w - 92.0, 22.0),
                         14.5,
                         TextWeight::Bold,
@@ -3038,7 +3045,7 @@ impl PopoverHost {
                             TextAlign::Center,
                         );
                     } else {
-                        for (idx, (p, is_dir)) in items.iter().take(8).enumerate() {
+                        for (idx, (p, is_dir)) in items.iter().take(12).enumerate() {
                             let is_dir = *is_dir;
                             let row = RectF::new(inner.x, inner.y + 34.0 + idx as f32 * 36.0, inner.w, 32.0);
                             let hov = hover_pos.is_some_and(|(x, y)| row.contains(x, y));
