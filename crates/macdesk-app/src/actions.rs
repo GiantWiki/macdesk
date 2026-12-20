@@ -119,6 +119,8 @@ pub enum AppAction {
     PickCustomAppForLaunchpad,
     RemoveLaunchpadApp(String),
     RestoreLaunchpadApps,
+    NewDockBox,
+    CreateDockBox(String),
     PickFolderBoxForDock,
     AddDockBox(String),
     RemoveDockBox(String),

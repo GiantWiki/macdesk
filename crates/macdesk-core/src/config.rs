@@ -1483,6 +1483,10 @@ pub struct ConfigStore {
 }
 
 impl ConfigStore {
+    pub fn dock_box_root() -> Option<PathBuf> {
+        dirs::document_dir().map(|dir| dir.join("MacDesk").join("收纳盒"))
+    }
+
     pub fn default_data_dir() -> PathBuf {
         dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))

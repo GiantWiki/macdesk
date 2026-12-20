@@ -22,6 +22,9 @@ enum SettingHit {
     ClearSearch,
     DisplayBarTab(bool),
     DockMetersTab(bool),
+    Boxes,
+    BoxName,
+    SubmitBox,
     Close,
     Minimize,
     ToggleMaximize,
@@ -69,6 +72,15 @@ pub struct SettingsView {
     pub active_tab: usize,
     display_bar_tab: bool,
     dock_meters_tab: bool,
+    boxes_tab: bool,
+    box_focus: bool,
+    box_name: String,
+    box_cursor: usize,
+    box_select_all: bool,
+    box_bounds: Vec<f32>,
+    box_preedit: String,
+    box_error: Option<&'static str>,
+    box_offset: usize,
     needs_front: bool,
     maximized: bool,
     content_scale: f32,
@@ -136,7 +148,7 @@ impl SettingsView {
     /// Additional searchable control names that do not appear in the tab title/subtitle.
     fn tab_keywords() -> [&'static str; Self::TAB_COUNT] {
         [
-            "", "", "", "", "", "",
+            "", "", "新建收纳盒 文件夹 整理", "", "", "",
             "台前 连锁 连锁启动 连锁模式 联动 分离启动 独立启动 自定义规则 主屏启动 副屏启动 切换主屏 切换副屏",
             "", "", "", "", "", "",
         ]
@@ -182,6 +194,15 @@ impl SettingsView {
             active_tab: 0,
             display_bar_tab: false,
             dock_meters_tab: false,
+            boxes_tab: false,
+            box_focus: false,
+            box_name: String::new(),
+            box_cursor: 0,
+            box_select_all: false,
+            box_bounds: Vec::new(),
+            box_preedit: String::new(),
+            box_error: None,
+            box_offset: 0,
             needs_front: false,
             maximized: false,
             content_scale: 1.0,
@@ -220,6 +241,8 @@ impl SettingsView {
     /// Opens or restores Settings and ALWAYS raises it cleanly to the foreground Z-order!
     pub fn open_tab(&mut self, tab: usize) {
         self.stop_recording();
+        self.box_focus = false;
+        self.boxes_tab = false;
         self.active_tab = tab.min(Self::TAB_COUNT - 1);
         self.search_query.clear();
         self.search_preedit.clear();
@@ -231,6 +254,44 @@ impl SettingsView {
         self.quick_scroll = 0.0;
         self.fit_monitor(false);
         self.last_hover_sig = None;
+        self.dirty = true;
+    }
+
+    fn insert_box_text(&mut self, text: &str) {
+        let used = if self.box_select_all { 0 } else { self.box_name.chars().count() };
+        let value: String = text.chars().filter(|c| !c.is_control()).take(20 - used).collect();
+        if value.is_empty() {
+            return;
+        }
+        if self.box_select_all {
+            self.box_name.clear();
+            self.box_cursor = 0;
+            self.box_select_all = false;
+        }
+        self.box_cursor = crate::text_caret::insert_at(&mut self.box_name, self.box_cursor, &value);
+        self.box_error = None;
+    }
+
+    pub fn start_new_box(&mut self) {
+        self.dock_meters_tab = false;
+        self.boxes_tab = true;
+        self.box_focus = true;
+        self.box_offset = 0;
+        self.search_focused = false;
+        self.box_error = None;
+        self.box_preedit.clear();
+        self.dirty = true;
+    }
+
+    pub fn box_result(&mut self, error: Option<&'static str>) {
+        self.box_error = error;
+        if error.is_none() {
+            self.box_name.clear();
+            self.box_cursor = 0;
+            self.box_select_all = false;
+            self.box_offset = 0;
+        }
+        self.box_focus = self.active_tab == 2 && self.boxes_tab;
         self.dirty = true;
     }
 
@@ -388,6 +449,82 @@ impl SettingsView {
 
     pub fn handle_events(&mut self, cfg: &mut MacDeskConfig, actions: &mut Vec<AppAction>) {
         for ev in self.win.drain_events() {
+            if self.box_focus && self.active_tab == 2 && self.boxes_tab {
+                match &ev {
+                    WindowEvent::KeyDown { vk } => {
+                        use crate::text_caret as edit;
+                        // The IME owns Enter, Backspace and navigation during composition.
+                        if !self.box_preedit.is_empty() {
+                            continue;
+                        }
+                        let ctrl = current_modifier_state().0;
+                        match *vk {
+                            0x41 if ctrl => self.box_select_all = !self.box_name.is_empty(),
+                            0x56 if ctrl => {
+                                if let Some(text) = macdesk_win32::windows::get_clipboard_text() {
+                                    self.insert_box_text(&text);
+                                }
+                            }
+                            0x08 | 0x2E => {
+                                if self.box_select_all {
+                                    self.box_name.clear();
+                                    self.box_cursor = 0;
+                                    self.box_select_all = false;
+                                } else if *vk == 0x08 {
+                                    self.box_cursor = edit::backspace(&mut self.box_name, self.box_cursor);
+                                } else {
+                                    edit::delete_forward(&mut self.box_name, self.box_cursor);
+                                }
+                                self.box_error = None;
+                            }
+                            0x23..=0x25 | 0x27 => {
+                                self.box_cursor = match *vk {
+                                    0x24 => 0,
+                                    0x23 => self.box_name.len(),
+                                    0x25 if self.box_select_all => 0,
+                                    0x25 => edit::prev_boundary(&self.box_name, self.box_cursor),
+                                    _ if self.box_select_all => self.box_name.len(),
+                                    _ => edit::next_boundary(&self.box_name, self.box_cursor),
+                                };
+                                self.box_select_all = false;
+                            }
+                            0x1B => {
+                                self.box_focus = false;
+                                self.box_select_all = false;
+                                self.box_error = None;
+                            }
+                            0x0D => actions.push(AppAction::CreateDockBox(self.box_name.clone())),
+                            _ => {}
+                        }
+                        self.dirty = true;
+                        continue;
+                    }
+                    WindowEvent::Char { ch } if !ch.is_control() => {
+                        self.insert_box_text(ch.encode_utf8(&mut [0; 4]));
+                        self.dirty = true;
+                        continue;
+                    }
+                    WindowEvent::ImePreedit(text) => {
+                        self.box_preedit.clone_from(text);
+                        self.dirty = true;
+                        continue;
+                    }
+                    WindowEvent::ImeCommit(text) => {
+                        self.insert_box_text(text);
+                        self.box_preedit.clear();
+                        self.box_error = None;
+                        self.dirty = true;
+                        continue;
+                    }
+                    WindowEvent::PointerDown { .. } => {
+                        self.box_focus = false;
+                        self.box_select_all = false;
+                        self.box_preedit.clear();
+                        self.dirty = true;
+                    }
+                    _ => {}
+                }
+            }
             match ev {
                 WindowEvent::CloseRequested => {
                     self.close();
@@ -451,6 +588,7 @@ impl SettingsView {
                                 let matches = Self::search_matches(&query);
                                 if let Some(&tab) = matches.get(self.search_selected.min(5)) {
                                     self.active_tab = tab;
+                                    self.boxes_tab = tab == 2 && ["收纳", "文件夹", "整理"].iter().any(|k| query.contains(k));
                                     self.search_query.clear();
                                     self.search_preedit.clear();
                                     self.search_selected = 0;
@@ -513,6 +651,13 @@ impl SettingsView {
                     self.quick_scroll_drag = None;
                 }
                 WindowEvent::Wheel { delta, .. } => {
+                    if self.active_tab == 2 && self.boxes_tab {
+                        self.box_offset = if delta > 0 { self.box_offset.saturating_sub(1) } else {
+                            (self.box_offset + 1).min(cfg.dock.custom_boxes.len().saturating_sub(1))
+                        };
+                        self.dirty = true;
+                        continue;
+                    }
                     if self.active_tab == 11 {
                         self.ai_scroll = if delta > 0 { self.ai_scroll.saturating_sub(1) } else { self.ai_scroll.saturating_add(1) };
                         self.dirty = true;
@@ -791,7 +936,22 @@ impl SettingsView {
                                 self.display_bar_tab = enabled;
                                 self.dirty = true;
                             }
+                            SettingHit::Boxes => {
+                                self.start_new_box();
+                                self.win.focus_for_typing();
+                            }
+                            SettingHit::BoxName => {
+                                self.box_cursor = crate::text_caret::caret_from_x(&self.box_name, &self.box_bounds, x);
+                                self.search_focused = false;
+                                self.box_focus = true;
+                                self.win.focus_for_typing();
+                                self.dirty = true;
+                            }
+                            SettingHit::SubmitBox => {
+                                actions.push(AppAction::CreateDockBox(self.box_name.clone()));
+                            }
                             SettingHit::DockMetersTab(open) => {
+                                self.boxes_tab = false;
                                 self.dock_meters_tab = open;
                                 self.dirty = true;
                             }
@@ -1117,6 +1277,12 @@ impl SettingsView {
         let active_tab = self.active_tab;
         let display_bar_tab = self.display_bar_tab;
         let dock_meters_tab = self.dock_meters_tab;
+        let boxes_tab = self.boxes_tab;
+        let mut ime_anchor = None;
+        let mut box_bounds = Vec::new();
+        let box_focus = self.box_focus;
+        let box_error = self.box_error;
+        let box_offset = self.box_offset.min(cfg.dock.custom_boxes.len().saturating_sub(1));
         let ai_scroll = self.ai_scroll.min(snap.ai_quota.all_providers.len().saturating_sub(Self::AI_PROVIDER_ROWS));
         self.ai_scroll = ai_scroll;
         let hover_pos = self.hover_pos;
@@ -1379,18 +1545,11 @@ impl SettingsView {
                 if search_focused { theme.accent.with_alpha(0.75) } else if theme.dark { Color::rgba(1.0, 1.0, 1.0, 0.16) } else { Color::rgb_u8(218, 225, 236, 0.96) },
                 0.8,
             );
-            let search_label = if search_query.is_empty() && search_preedit.is_empty() {
-                "⌕  搜索设置 · Ctrl K".to_string()
-            } else {
-                format!("{}{}", search_query, search_preedit)
-            };
-            c.draw_text(
-                &search_label,
+            ime_anchor = c.draw_editable_text(
+                &search_query, &search_preedit, "⌕  搜索设置 · Ctrl K",
                 RectF::new(search_rect.x + 12.0, search_rect.y, search_rect.w - 38.0, search_rect.h),
-                10.8,
-                if search_query.is_empty() { TextWeight::Medium } else { TextWeight::SemiBold },
-                if search_query.is_empty() { theme.text_muted } else { theme.text },
-                TextAlign::Left,
+                10.8, TextWeight::SemiBold, theme.text, theme.text_muted, theme.accent,
+                search_focused, false, true, false,
             );
             hits.push((RectF::new(search_rect.x, search_rect.y, search_rect.w - 30.0, search_rect.h), SettingHit::FocusSearch));
             if !search_query.is_empty() {
@@ -1403,17 +1562,16 @@ impl SettingsView {
             let mut command_has_context = false;
             if active_tab == 2 {
                 command_has_context = true;
-                for (index, (label, show_meters)) in [
-                    ("外观与图标", false),
-                    ("性能仪表", true),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let r = RectF::new(content.right() - 216.0 + index as f32 * 106.0, command_y, 102.0, 28.0);
-                    draw_pill_button(c, r, label, dock_meters_tab == show_meters,
-                        hover_pos.is_some_and(|(x, y)| r.contains(x, y)), theme);
-                    hits.push((r, SettingHit::DockMetersTab(show_meters)));
+                for (index, (label, selected, hit)) in [
+                    ("外观与图标", !boxes_tab && !dock_meters_tab, SettingHit::DockMetersTab(false)),
+                    ("性能仪表", !boxes_tab && dock_meters_tab, SettingHit::DockMetersTab(true)),
+                    ("收纳盒", boxes_tab, SettingHit::Boxes),
+                ].into_iter().enumerate() {
+                    let r = RectF::new(content.right() - 286.0 + index as f32 * 96.0, command_y, 92.0, 28.0);
+                    c.fill_rounded_rect(r, 12.0, if selected { theme.accent } else { theme.text.with_alpha(0.06) });
+                    c.draw_text(label, r, 14.0, TextWeight::Medium,
+                        if selected { Color::rgba(1.0, 1.0, 1.0, 1.0) } else { theme.text }, TextAlign::Center);
+                    hits.push((r, hit));
                 }
             }
             if active_tab == 12 {
@@ -2215,6 +2373,72 @@ impl SettingsView {
                     }
                     c.pop_clip();
                 }
+                2 if boxes_tab => {
+                    let card = RectF::new(content.x, fb.row_y, content.w, 211.0);
+                    draw_settings_card(c, card, 14.0, theme, 1.0);
+                    let x = card.x + 18.0;
+                    let y = card.y;
+                    let row = |dy| RectF::new(x, y + dy, card.w - 36.0, 26.0);
+                    c.draw_text("新建收纳盒", row(12.0), 20.0, TextWeight::Bold, theme.text, TextAlign::Left);
+                    c.draw_text("文件夹将建在「文档 › MacDesk › 收纳盒」中", row(43.0), 14.0, TextWeight::Normal, theme.text, TextAlign::Left);
+                    let field = RectF::new(x, y + 80.0, card.w - 322.0, 40.0);
+                    c.fill_rounded_rect(field, 9.0, theme.accent.with_alpha(0.06));
+                    c.stroke_rounded_rect(field, 9.0, theme.accent.with_alpha(if box_focus { 1.0 } else { 0.4 }), 1.5);
+                    let input = field.inset(10.0, 0.0);
+                    let caret = self.box_name[..self.box_cursor].encode_utf16().count();
+                    if let Some(anchor) = c.draw_editable_text_at(
+                        &self.box_name, &self.box_preedit,
+                        if box_focus { "" } else { "输入名称，例如 截图" },
+                        input, 14.0, TextWeight::Medium, theme.text, theme.text_muted,
+                        theme.accent, box_focus, false, true, self.box_select_all, Some(caret),
+                    ) {
+                        ime_anchor = Some(anchor);
+                    }
+                    // DirectWrite indexes UTF-16 units; mouse editing uses character boundaries.
+                    let bounds = c.text_boundaries(&self.box_name, input, 14.0, TextWeight::Medium, false, true);
+                    let mut pos = 0;
+                    box_bounds.push(input.x);
+                    for ch in self.box_name.chars() {
+                        pos += ch.len_utf16();
+                        box_bounds.push(bounds.get(pos).copied().unwrap_or(input.right()));
+                    }
+                    fb.hits.push((field, SettingHit::BoxName));
+                    let white = Color::rgba(1.0, 1.0, 1.0, 1.0);
+                    for (dx, width, label, hit, primary) in [
+                        (12.0, 110.0, "新建收纳盒", SettingHit::SubmitBox, true),
+                        (134.0, 152.0, "使用已有文件夹", SettingHit::Action(AppAction::PickFolderBoxForDock), false)
+                    ] {
+                        let r = RectF::new(field.right() + dx, field.y, width, field.h);
+                        let hot = hover_pos.is_some_and(|(x,y)| r.contains(x,y));
+                        c.fill_rounded_rect(r, 9.0, theme.accent.with_alpha(match (primary, hot) {
+                            (true, true) => 0.85, (true, false) => 1.0, (false, true) => 0.19, _ => 0.09,
+                        }));
+                        c.draw_text(label, r, 14.0, TextWeight::SemiBold, if primary { white } else { theme.text }, TextAlign::Center);
+                        fb.hits.push((r, hit));
+                    }
+                    c.draw_text(box_error.unwrap_or("把文件拖到程序坞右侧的收纳盒，看到蓝框后松开，文件就会移入。"),
+                        row(136.0), 14.0, TextWeight::Medium,
+                        if box_error.is_some() { Color::rgb_u8(218,67,55,1.0) } else { theme.text }, TextAlign::Left);
+                    c.draw_text("单击图标查看文件。移除收纳盒会保留文件夹和文件。", row(169.0),
+                        14.0, TextWeight::Normal, theme.text, TextAlign::Left);
+                    let title = format!("我的收纳盒  ·  {}", cfg.dock.custom_boxes.len());
+                    c.draw_text(&title, row(230.0), 16.0, TextWeight::SemiBold, theme.text, TextAlign::Left);
+                    let count = ((workspace.bottom() - y - 268.0) / 56.0).max(1.0) as usize;
+                    let skip = box_offset.min(cfg.dock.custom_boxes.len().saturating_sub(count));
+                    for (i, bx) in cfg.dock.custom_boxes.iter().rev().skip(skip).take(count).enumerate() {
+                        let r = RectF::new(card.x, y + 268.0 + i as f32 * 56.0, card.w, 50.0);
+                        draw_settings_card(c, r, 11.0, theme, 1.0);
+                        let label = RectF::new(x, r.y, r.w - 227.0, r.h);
+                        c.draw_text_ex(&bx.name, label, 15.0, TextWeight::SemiBold, theme.text, TextAlign::Left, false, true);
+                        for (dx, name, action) in [(192.0, "打开目录", AppAction::LaunchPath(bx.path.clone())),
+                            (96.0, "移除", AppAction::RemoveDockBox(bx.id.clone()))] {
+                            let btn = RectF::new(r.right() - dx, r.y + 7.0, 82.0, 36.0);
+                            c.fill_rounded_rect(btn, 8.0, theme.accent.with_alpha(0.08));
+                            c.draw_text(name, btn, 14.0, TextWeight::Medium, theme.text, TextAlign::Center);
+                            fb.hits.push((btn, SettingHit::Action(action)));
+                        }
+                    }
+                }
                 2 if dock_meters_tab => {
                     let meters = cfg.dock.meters;
                     let preview = RectF::new(content.x, fb.row_y, content.w, 122.0);
@@ -2362,49 +2586,15 @@ impl SettingsView {
                     }
                     fb.row_y += 53.0;
 
-                    // 5. Right-Side Folder Boxes (收纳盒 / DeskBox Stacks)
-                    let bx_y = fb.row_y;
-                    let b_box = RectF::new(content.x, bx_y, 142.0, 28.0);
-                    draw_pill_button(c, b_box, "+ 添加右侧收纳盒...", true, hover_pos.is_some_and(|(x, y)| b_box.contains(x, y)), theme);
-                    fb.hits.push((b_box, SettingHit::Action(AppAction::PickFolderBoxForDock)));
-                    c.draw_text(
-                        &format!("收纳盒 {} 个（点右侧图标展开文件夹抽屉，也可直接拖文件夹到程序坞）", cfg.dock.custom_boxes.len()),
-                        RectF::new(b_box.right() + 10.0, bx_y + 5.0, content.w - 152.0, 18.0),
-                        10.5,
-                        TextWeight::Normal,
-                        theme.text_muted,
-                        TextAlign::Left,
-                    );
-                    let mut b_cx = content.x;
-                    let mut b_cy = bx_y + 34.0;
-                    if cfg.dock.custom_boxes.is_empty() {
-                        c.draw_text(
-                            "暂无自定义收纳盒，点击「+ 添加右侧收纳盒」选择常用文件夹即可",
-                            RectF::new(content.x + 2.0, b_cy + 2.0, content.w, 18.0),
-                            10.8,
-                            TextWeight::Normal,
-                            theme.text_tertiary,
-                            TextAlign::Left,
-                        );
-                        b_cy += 26.0;
-                    } else {
-                        for bx in cfg.dock.custom_boxes.iter().take(6) {
-                            let lbl = format!("{}  ×", bx.name);
-                            let cw = (lbl.chars().count() as f32 * 9.5 + 22.0).clamp(64.0, 148.0);
-                            if b_cx + cw > content.right() {
-                                b_cx = content.x;
-                                b_cy += 28.0;
-                            }
-                            let r = RectF::new(b_cx, b_cy, cw, 23.0);
-                            draw_pill_button(c, r, &lbl, false, hover_pos.is_some_and(|(x, y)| r.contains(x, y)), theme);
-                            fb.hits.push((r, SettingHit::Action(AppAction::RemoveDockBox(bx.id.clone()))));
-                            b_cx += cw + 6.0;
-                        }
-                        b_cy += 30.0;
-                    }
+                    let r = RectF::new(content.x, fb.row_y, 144.0, 34.0);
+                    c.fill_rounded_rect(r, 9.0, theme.accent);
+                    c.draw_text("＋ 新建收纳盒", r, 14.0, TextWeight::SemiBold, Color::rgba(1.0, 1.0, 1.0, 1.0), TextAlign::Center);
+                    fb.hits.push((r, SettingHit::Boxes));
+                    c.draw_text("也可以把已有文件夹直接拖到程序坞空白处", RectF::new(r.right()+12.0,r.y,content.w-158.0,r.h),
+                        14.0, TextWeight::Normal, theme.text, TextAlign::Left);
 
                     // 6. Pinned Dock Apps Manager
-                    let py = b_cy + 4.0;
+                    let py = r.bottom() + 12.0;
                     let b_add = RectF::new(content.x, py, 136.0, 28.0);
                     let b_rec = RectF::new(content.x + 144.0, py, 152.0, 28.0);
                     draw_pill_button(c, b_add, "+ 固定本地应用...", false, hover_pos.is_some_and(|(x, y)| b_add.contains(x, y)), theme);
@@ -3646,6 +3836,12 @@ impl SettingsView {
             }
         }));
 
+        self.box_bounds = box_bounds;
+        if let Some((x, y, h)) = ime_anchor {
+            self.win.set_ime_caret(x * content_scale, y * content_scale, h * content_scale);
+        } else {
+            self.win.clear_ime_caret();
+        }
         self.hits = hits;
         self.sliders = sliders;
         self.quick_hit_range = quick_hit_start..quick_hit_end;

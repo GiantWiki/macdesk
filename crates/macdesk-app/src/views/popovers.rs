@@ -1049,7 +1049,13 @@ impl PopoverHost {
                         action: AppAction::LaunchPath(e.exe_path.clone()),
                     });
                     rows.push(CtxRow::Item {
-                        label: "+ 添加新收纳盒...".into(),
+                        label: "新建收纳盒…".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::NewDockBox,
+                    });
+                    rows.push(CtxRow::Item {
+                        label: "使用已有文件夹…".into(),
                         danger: false,
                         active_dot: false,
                         action: AppAction::PickFolderBoxForDock,
@@ -1078,7 +1084,13 @@ impl PopoverHost {
                     });
                     rows.push(CtxRow::Divider);
                     rows.push(CtxRow::Item {
-                        label: "+ 添加右侧收纳盒...".into(),
+                        label: "新建收纳盒…".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::NewDockBox,
+                    });
+                    rows.push(CtxRow::Item {
+                        label: "使用已有文件夹…".into(),
                         danger: false,
                         active_dot: false,
                         action: AppAction::PickFolderBoxForDock,
@@ -1216,7 +1228,13 @@ impl PopoverHost {
                     action: AppAction::PickCustomAppForDock,
                 });
                 rows.push(CtxRow::Item {
-                    label: "+ 添加右侧收纳盒 (文件夹)...".into(),
+                    label: "新建收纳盒…".into(),
+                    danger: false,
+                    active_dot: false,
+                    action: AppAction::NewDockBox,
+                });
+                rows.push(CtxRow::Item {
+                    label: "使用已有文件夹…".into(),
                     danger: false,
                     active_dot: false,
                     action: AppAction::PickFolderBoxForDock,
@@ -4218,6 +4236,7 @@ fn action_closes_popover(act: &AppAction) -> bool {
             | AppAction::HideAppFromDock(_)
             | AppAction::PinFileToDock(_)
             | AppAction::PickCustomAppForDock
+            | AppAction::NewDockBox
             | AppAction::PickFolderBoxForDock
             | AppAction::RestoreRecommendedPins
             | AppAction::MinimizeAllWindows(_)

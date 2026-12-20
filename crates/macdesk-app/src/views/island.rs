@@ -396,7 +396,7 @@ impl DynamicIslandView {
                     self.expanded = !self.expanded;
                     self.dirty = true;
                 }
-                WindowEvent::DroppedFiles(paths) => {
+                WindowEvent::DroppedFiles { paths, .. } => {
                     actions.push(AppAction::IslandShelfAdd(paths));
                     self.expanded = true;
                     self.active_tab = "shelf".into();

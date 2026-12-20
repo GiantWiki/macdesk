@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod actions;
+mod dock_boxes;
 mod test_run;
 mod text_caret;
 mod updater_flow;
@@ -3038,6 +3039,24 @@ fn run() -> anyhow::Result<()> {
                     overlays.dirty = true;
                     queue_save_cfg(&bg, &cfg_store);
                 }
+                AppAction::NewDockBox => {
+                    open_settings(&mut settings, 2);
+                    settings.start_new_box();
+                }
+                AppAction::CreateDockBox(name) => {
+                    let root = if is_test_run {
+                        Some(cfg_store.data_dir().join("收纳盒"))
+                    } else {
+                        ConfigStore::dock_box_root()
+                    };
+                    match dock_boxes::create(root.as_deref(), &name, &cfg_store.data.dock.custom_boxes) {
+                        Ok(folder) => {
+                            settings.box_result(None);
+                            actions.push(AppAction::AddDockBox(folder));
+                        }
+                        Err(reason) => settings.box_result(Some(reason)),
+                    }
+                }
                 AppAction::PickFolderBoxForDock => {
                     bg.send(WorkerCommand::PickFolderBoxForDock);
                 }
@@ -3056,9 +3075,18 @@ fn run() -> anyhow::Result<()> {
                             .filter(|s| !s.is_empty())
                             .unwrap_or("收纳盒")
                             .to_string();
+                        let first_box = cfg_store.data.dock.custom_boxes.is_empty();
+                        if first_box {
+                            overlays.open(ActiveOverlay::Notice {
+                                title: format!("已添加「{name}」收纳盒"),
+                                subtitle: "把文件拖到右侧图标，看到蓝框后松开即可移动。点击图标查看文件。".into(),
+                                expires_at: Instant::now() + Duration::from_secs(7),
+                            });
+                            overlays.dirty = true;
+                        }
                         cfg_store.data.dock.custom_boxes.push(
                             macdesk_core::config::DockBoxConfig {
-                                id: format!("b{}", chrono::Utc::now().timestamp_millis()),
+                                id: format!("b{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()),
                                 name,
                                 path: trimmed,
                             },

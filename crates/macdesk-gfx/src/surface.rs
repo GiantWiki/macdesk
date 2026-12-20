@@ -91,6 +91,7 @@ static RAW_MOUSE_CLICKED: AtomicBool = AtomicBool::new(false);
 static RAW_SINK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static DCOMP_NEEDS_COMMIT: AtomicBool = AtomicBool::new(false);
+mod file_drop;
 static ANY_WIN_EVENT: AtomicBool = AtomicBool::new(false);
 
 /// Returns true if any window hid/released or shifted its DirectComposition visual since last check.
@@ -335,7 +336,7 @@ unsafe fn apply_ime_position(hwnd: HWND, px: i32, py: i32, ph: i32) {
     }
 }
 
-use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CS_DBLCLKS, CreateCaret, CreateWindowExW, DefWindowProcW, DestroyCaret,
     DestroyWindow, GWL_EXSTYLE, GWLP_USERDATA, GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM,
@@ -373,7 +374,8 @@ pub enum WindowEvent {
     Char { ch: char },
     ImePreedit(String),
     ImeCommit(String),
-    DroppedFiles(Vec<String>),
+    FileDrag(Option<(f32, f32)>),
+    DroppedFiles { paths: Vec<String>, point: Option<(f32, f32)> },
     Deactivated,
     CaptureLost,
     CloseRequested,
@@ -733,22 +735,13 @@ unsafe extern "system" fn wnd_proc(
                 }
                 WM_DROPFILES => {
                     let hdrop = HDROP(wparam.0 as *mut _);
-                    let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
-                    let mut paths = Vec::with_capacity(count as usize);
-                    for i in 0..count {
-                        let len = DragQueryFileW(hdrop, i, None);
-                        if len > 0 {
-                            let mut buf = vec![0u16; (len + 1) as usize];
-                            DragQueryFileW(hdrop, i, Some(&mut buf));
-                            let s = String::from_utf16_lossy(&buf[..len as usize]);
-                            if !s.is_empty() {
-                                paths.push(s);
-                            }
-                        }
-                    }
+                    let mut pt = windows::Win32::Foundation::POINT::default();
+                    let point = windows::Win32::UI::Shell::DragQueryPoint(hdrop, &mut pt)
+                        .as_bool().then_some((pt.x as f32 / scale, pt.y as f32 / scale));
+                    let paths = file_drop::paths(hdrop);
                     DragFinish(hdrop);
                     if !paths.is_empty() {
-                        push(WindowEvent::DroppedFiles(paths));
+                        push(WindowEvent::DroppedFiles { paths, point });
                     }
                     return LRESULT(0);
                 }
@@ -871,6 +864,7 @@ struct SwapChainState {
 pub struct ComposedWindow {
     hwnd: HWND,
     sink_ptr: *mut WindowSink,
+    ole_drop: bool,
     events: Arc<Mutex<VecDeque<WindowEvent>>>,
     pub x: i32,
     pub y: i32,
@@ -957,6 +951,7 @@ impl ComposedWindow {
         Ok(Self {
             hwnd,
             sink_ptr,
+            ole_drop: false,
             events,
             x: spec.x,
             y: spec.y,
@@ -1072,6 +1067,13 @@ impl ComposedWindow {
                     let _ = (imm.release_context)(self.hwnd, himc);
                 }
             }
+        }
+    }
+
+    /// OLE supplies enter/leave feedback. WM_DROPFILES remains the legacy fallback.
+    pub fn enable_file_drag_feedback(&mut self) {
+        if !self.ole_drop {
+            self.ole_drop = file_drop::register(self.hwnd, self.events.clone());
         }
     }
 
@@ -1702,6 +1704,9 @@ impl Drop for ComposedWindow {
     fn drop(&mut self) {
         self.swap = None;
         unsafe {
+            if self.ole_drop {
+                file_drop::unregister(self.hwnd);
+            }
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(self.hwnd);
             if !self.sink_ptr.is_null() {

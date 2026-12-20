@@ -2768,6 +2768,18 @@ impl Drop for BackgroundRuntime {
         }
         // Join all worker threads BEFORE closing shared kernel handles (prevents UAF / handle reuse UB!)
         for h in self.threads.drain(..) {
+            // RegisterDragDrop makes the UI thread an OLE STA. Keep COM calls and
+            // sent window messages flowing while the event hub releases WinRT.
+            // Still join before closing shared handles, including on non-STA hosts.
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::System::Com::{CoWaitForMultipleHandles, COWAIT_DEFAULT};
+            if !h.is_finished() {
+                unsafe {
+                    let _ = CoWaitForMultipleHandles(
+                        COWAIT_DEFAULT.0 as u32, u32::MAX, &[HANDLE(h.as_raw_handle())],
+                    );
+                }
+            }
             let _ = h.join();
         }
         if self.stop_event_raw != 0 {

@@ -1651,9 +1651,10 @@ impl<'a> GlassCanvas<'a> {
         };
         // A composition replaces selected text visually until the user commits or cancels it.
         let committed = if selected_all { "" } else { committed };
-        let committed_u16_len = committed.encode_utf16().count() as u32;
-        let combined = format!("{committed}{preedit}");
-        let wide: Vec<u16> = combined.encode_utf16().collect();
+        let mut wide: Vec<u16> = committed.encode_utf16().collect();
+        let start = caret_u16.unwrap_or(wide.len()).min(wide.len());
+        let end = start + preedit.encode_utf16().count();
+        wide.splice(start..start, preedit.encode_utf16());
         let layout_opt = self
             .gpu
             .text_format(size, weight, TextAlign::Left, wrap, v_center)
@@ -1686,11 +1687,11 @@ impl<'a> GlassCanvas<'a> {
         };
         let ((start_x, start_y, start_lh), (end_x, end_y, end_lh)) =
             if let Some(ref layout) = layout_opt {
-                (hit_pos(layout, committed_u16_len), hit_pos(layout, wide.len() as u32))
+                (hit_pos(layout, start as u32), hit_pos(layout, end as u32))
             } else {
                 (
-                    self.measure_caret_end(committed, rect, size, weight, wrap, v_center),
-                    self.measure_caret_end(&combined, rect, size, weight, wrap, v_center),
+                    self.measure_caret_end(&String::from_utf16_lossy(&wide[..start]), rect, size, weight, wrap, v_center),
+                    self.measure_caret_end(&String::from_utf16_lossy(&wide[..end]), rect, size, weight, wrap, v_center),
                 )
             };
 
@@ -1739,7 +1740,7 @@ impl<'a> GlassCanvas<'a> {
             }
         } else {
             self.draw_text_ex(
-                &combined,
+                &String::from_utf16_lossy(&wide),
                 rect,
                 size,
                 weight,

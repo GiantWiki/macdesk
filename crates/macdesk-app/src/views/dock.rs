@@ -32,6 +32,15 @@ struct LayoutEntry {
     rect: RectF,
 }
 
+// Use the same geometry for the live target and the final drop. Never infer
+// a destination from the bottom-edge activation timer or ordinary hover.
+fn box_at(layout: &[LayoutEntry], point: Option<(f32, f32)>) -> Option<&DockAppEntry> {
+    let (x, y) = point?;
+    layout.iter().find(|item| {
+        item.entry.kind == DockEntryKind::FolderBox && item.rect.contains(x, y)
+    }).map(|item| &item.entry)
+}
+
 fn normalized_exe_path(path: &str) -> String {
     path.trim()
         .trim_matches('"')
@@ -114,6 +123,7 @@ pub struct DockView {
     active_preview_uid: Option<String>,
     edge_dwell_since: Option<Instant>,
     edge_dwell_ms: u64,
+    file_drag: Option<(f32, f32)>,
     last_local_x: Option<f32>,
     rest_shelf_span: (f32, f32),
     bounce_times: HashMap<String, Instant>,
@@ -167,6 +177,7 @@ impl DockView {
                 desktop_layer: false,
             },
         )?;
+        win.enable_file_drag_feedback();
         let dpi = win.dpi_scale.max(0.5);
         let init_log_w = ((screen_w as f32 / dpi).round() as i32).clamp(320, 4096);
         let phys_w = ((init_log_w as f32) * dpi).round() as i32;
@@ -199,6 +210,7 @@ impl DockView {
             active_preview_uid: None,
             edge_dwell_since: None,
             edge_dwell_ms: 260,
+            file_drag: None,
             last_local_x: None,
             rest_shelf_span: (0.0, 0.0),
             bounce_times: HashMap::new(),
@@ -880,25 +892,21 @@ impl DockView {
                         }
                     }
                 }
-                WindowEvent::DroppedFiles(paths) => {
-                    // 落在「收纳盒」图标上 = 把这些文件/文件夹移进该目录；否则维持原有行为
-                    // （拖文件夹新建收纳盒、拖文件钉到程序坞）。
-                    let target_box = self
-                        .layout
-                        .iter()
-                        .find(|l| l.entry.kind == DockEntryKind::FolderBox)
-                        .filter(|l| {
-                            self.last_local_x
-                                .map(|x| x >= l.rect.x && x <= l.rect.right())
-                                .unwrap_or(false)
-                        })
-                        .map(|l| l.entry.clone());
-                    if let Some(box_entry) = target_box {
+                WindowEvent::FileDrag(point) => {
+                    if self.file_drag != point {
+                        self.file_drag = point;
+                        self.dirty = true;
+                    }
+                }
+                WindowEvent::DroppedFiles { paths, point } => {
+                    self.file_drag = None;
+                    self.dirty = true;
+                    if let Some(box_entry) = box_at(&self.layout, point) {
                         let box_id = box_entry.uid.trim_start_matches("box:").to_string();
                         actions.push(AppAction::MoveFilesIntoBox {
                             box_id,
                             dir: box_entry.exe_path.clone(),
-                            paths: paths.clone(),
+                            paths,
                         });
                     } else {
                         for p in paths {
@@ -1749,7 +1757,8 @@ impl DockView {
         let hovered_uid = self.hovered_uid.as_deref();
         let active_preview_uid = self.active_preview_uid.as_deref();
         let layout = &self.layout;
-        let show_tooltip = dock.show_tooltip;
+        let drag_target = box_at(layout, self.file_drag);
+        let show_tooltip = dock.show_tooltip && self.file_drag.is_none();
         let recycle_has_items = snap.stats.recycle_count > 0;
         let shelf_radius = if full_backdrop { 0.0 } else { (shelf_h * 0.30).clamp(14.0, 22.0) };
 
@@ -1982,6 +1991,20 @@ impl DockView {
                     }
                 }
 
+                if drag_target.is_some_and(|target| target.uid == it.entry.uid) {
+                    let accent = Color::rgb_u8(12, 75, 220, 1.0);
+                    let ring = r.inset(-3.0, -3.0);
+                    c.stroke_rounded_rect(ring, r.w * 0.24, Color::rgba(1.0, 1.0, 1.0, 1.0), 6.0);
+                    c.stroke_rounded_rect(ring, r.w * 0.24, accent, 3.0);
+                    let label = format!("松开移入「{}」", it.entry.name);
+                    let width = (label.chars().count() as f32 * 14.0 + 26.0).min(win_w - 16.0);
+                    let x = (r.cx() - width * 0.5).clamp(8.0, win_w - width - 8.0);
+                    let tooltip = RectF::new(x, (r.y - 48.0).max(2.0), width, 36.0);
+                    c.fill_rounded_rect(tooltip, 11.0, accent);
+                    c.draw_text(&label, tooltip, 14.0, TextWeight::SemiBold,
+                        Color::rgba(1.0, 1.0, 1.0, 1.0), TextAlign::Center);
+                }
+
                 // Floating glass tooltip over hovered icon (skip duplicate label when live preview card is already open for this icon)
                 if show_tooltip
                     && hovered_uid == Some(it.entry.uid.as_str())
@@ -2053,6 +2076,23 @@ fn compute_dock_fit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_drop_uses_both_axes_and_the_exact_box() {
+        let layout: Vec<_> = (0..3).map(|i| LayoutEntry {
+            rect: RectF::new(i as f32 * 60.0, 30.0, 50.0, 50.0),
+            entry: DockAppEntry {
+                uid: format!("box:{i}"), name: String::new(), exe_path: String::new(),
+                icon_key: String::new(), pinned: true, active: false, running: false, windows: vec![],
+                kind: if i == 2 { DockEntryKind::Downloads } else { DockEntryKind::FolderBox },
+            }
+        }).collect();
+        assert_eq!(box_at(&layout, Some((25., 55.))).unwrap().uid, "box:0");
+        assert_eq!(box_at(&layout, Some((85., 55.))).unwrap().uid, "box:1");
+        for point in [None, Some((85., 12.)), Some((55., 55.)), Some((135., 55.))] {
+            assert!(box_at(&layout, point).is_none());
+        }
+    }
 
     #[test]
     fn meters_keep_their_hit_region_when_the_dock_is_full() -> anyhow::Result<()> {
