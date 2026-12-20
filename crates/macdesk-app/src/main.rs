@@ -1192,6 +1192,8 @@ fn run() -> anyhow::Result<()> {
                 DispatchMessageW(&msg);
             }
         }
+        // 阶段计时：消息泵（含第三方窗口回调，可能被挂起的应用拖住）
+        let t_pump_ms = iter_t0.elapsed().as_secs_f32() * 1000.0;
         if stage_wall.open || !secondary_stage_walls.is_empty() {
             sync_stage_transfer_targets(&mut stage_wall, &mut secondary_stage_walls);
         }
@@ -5146,6 +5148,8 @@ fn run() -> anyhow::Result<()> {
             }
         }
         prev_any_animating = any_animating;
+        // 阶段计时：所有视图 tick（窗口枚举、悬停缩略图、启动动画判定都在这里）
+        let t_tick_ms = iter_t0.elapsed().as_secs_f32() * 1000.0;
 
         // Compute effective theme & glass material (Classic Frosted Matte vs Liquid Glass)
         let dark_effective = match cfg_store.data.theme.as_str() {
@@ -5577,6 +5581,7 @@ fn run() -> anyhow::Result<()> {
         }
 
         // 帧看门狗：统计"这一轮真正干活的时间"（不含休眠）。
+        let t_render_ms = iter_t0.elapsed().as_secs_f32() * 1000.0;
         {
             let work_ms = iter_t0.elapsed().as_secs_f32() * 1000.0;
             watchdog_frames += 1;
@@ -5590,7 +5595,9 @@ fn run() -> anyhow::Result<()> {
                 logger.warn(
                     "perf",
                     format!(
-                        "帧看门狗: 本轮耗时 {work_ms:.0}ms（animating={} menubar={anim_menubar} dock={anim_dock} island={anim_island} overlays={anim_overlays} stage={} settings={} gallery={} popover={} windows={}）",
+                        "帧看门狗: 本轮耗时 {work_ms:.0}ms（消息泵 {t_pump_ms:.0} | tick {:.0} | 渲染/提交 {:.0}）animating={} menubar={anim_menubar} dock={anim_dock} island={anim_island} overlays={anim_overlays} stage={} settings={} gallery={} popover={} windows={}）",
+                        t_tick_ms - t_pump_ms,
+                        t_render_ms - t_tick_ms,
                         anim_menubar || anim_dock || anim_island || anim_overlays,
                         stage_wall.open,
                         settings.win.visible,
