@@ -6529,7 +6529,7 @@ mod tests {
     ) -> anyhow::Result<()> {
         use macdesk_win32::windows::is_window_minimized;
         use windows::core::w;
-        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Foundation::{POINT, RECT};
         use windows::Win32::UI::WindowsAndMessaging::*;
 
         fn pump(ms: u64) {
@@ -6648,6 +6648,12 @@ mod tests {
         assert!(
             rect_a.right - rect_a.left != original_a.width(),
             "experimental resize should temporarily change the restored browser width"
+        );
+        let hit = unsafe { WindowFromPoint(POINT { x: 100, y: 100 }) };
+        assert_eq!(
+            unsafe { GetAncestor(hit, GA_ROOT) },
+            wall.win.hwnd(),
+            "experimental live window must stay below the topmost cockpit"
         );
         let mut rect_max_fixture = RECT::default();
         unsafe {

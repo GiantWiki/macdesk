@@ -18,10 +18,11 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetSystemMetrics, GetWindowPlacement, GetWindowRect, IsHungAppWindow,
-    IsIconic, IsWindow, IsWindowVisible, IsZoomed, SetWindowPlacement, SetWindowPos,
-    PW_RENDERFULLCONTENT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, WINDOWPLACEMENT,
+    GetForegroundWindow, GetSystemMetrics, GetWindowPlacement, GetWindowRect, HWND_BOTTOM,
+    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SetWindowPlacement,
+    SetWindowPos, PW_RENDERFULLCONTENT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    WINDOWPLACEMENT,
 };
 
 /// Longest edge keeps thumbnails crisp at high DPI without wasting VRAM.
@@ -472,7 +473,7 @@ impl StageLivePreview {
         use std::sync::mpsc::{channel, RecvTimeoutError};
         use std::time::Duration;
         use windows::Win32::UI::WindowsAndMessaging::{
-            ShowWindow, SW_SHOWNOACTIVATE, SW_SHOWMINNOACTIVE,
+            ShowWindow, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
         };
         // Bound the number of cross-process restores even if an application stops pumping
         // messages while its card leaves the viewport. The explicit preview path is limited to
@@ -522,23 +523,40 @@ impl StageLivePreview {
                     GetWindowPlacement(target, &mut original_placement).is_ok();
                 // Cross-process ShowWindow may block. Never wait on the UI thread.
                 let _ = ShowWindow(target, SW_SHOWNOACTIVATE);
+                // Restoring a minimized window can put it above the topmost Stage Wall
+                // (even with SW_SHOWNOACTIVATE). It is only a thumbnail source while the
+                // experimental lease is active, so keep it at the bottom of the normal band.
+                let _ = SetWindowPos(
+                    target,
+                    Some(HWND_BOTTOM),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
                 // A window minimized while maximized comes back zoomed after
-                // SW_SHOWNOACTIVATE. Normalize it through its saved placement without
-                // activation so the thumbnail shows the restore-size content the card was
-                // designed around (and so experimental reflow can size it at all).
+                // SW_SHOWNOACTIVATE. SW_RESTORE returns it to its original normal rect without
+                // the activation/z-order side effects of SetWindowPlacement; restore the saved
+                // placement (including the maximize-from-minimized bit) when the lease ends.
                 let mut restore_original_on_release = false;
                 if has_original_placement && IsZoomed(target).as_bool() {
-                    let mut normal_show = original_placement;
-                    normal_show.showCmd = SW_SHOWNOACTIVATE.0 as u32;
-                    normal_show.flags.0 = 0;
-                    if SetWindowPlacement(target, &normal_show).is_ok() {
-                        restore_original_on_release = true;
-                        for _ in 0..12 {
-                            if !IsZoomed(target).as_bool() && !IsIconic(target).as_bool() {
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(10));
+                    let _ = ShowWindow(target, SW_RESTORE);
+                    let _ = SetWindowPos(
+                        target,
+                        Some(HWND_BOTTOM),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                    restore_original_on_release = true;
+                    for _ in 0..12 {
+                        if !IsZoomed(target).as_bool() && !IsIconic(target).as_bool() {
+                            break;
                         }
+                        std::thread::sleep(Duration::from_millis(10));
                     }
                 }
                 let mut rect = RECT::default();
@@ -594,12 +612,12 @@ impl StageLivePreview {
                         ) {
                             let _ = SetWindowPos(
                                 target,
-                                None,
+                                Some(HWND_BOTTOM),
                                 0,
                                 0,
                                 resized_width,
                                 height,
-                                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                                SWP_NOMOVE | SWP_NOACTIVATE,
                             );
                             restore_original_on_release = true;
                             if GetWindowRect(target, &mut rect).is_err() {
