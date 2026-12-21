@@ -138,7 +138,7 @@ impl SettingsView {
     fn tab_keywords() -> [&'static str; Self::TAB_COUNT] {
         [
             "", "", "", "", "Dynamic Island 接管音量 亮度 OSD 自动匹配歌词 灵动岛形态 悬停 宽度 圆角 速度 动画 减少动态效果", "",
-            "台前 连锁 连锁启动 连锁模式 联动 分离启动 独立启动 自定义规则 主屏启动 副屏启动 切换主屏 切换副屏",
+            "台前 连锁 连锁启动 连锁模式 联动 分离启动 独立启动 自定义规则 主屏启动 副屏启动 切换主屏 切换副屏 实验 实时 最小化 预览 自动 还原",
             "", "", "", "", "", "",
         ]
     }
@@ -983,6 +983,9 @@ impl SettingsView {
             "aiQuota.enabled" => cfg.ai_quota.enabled = !cfg.ai_quota.enabled,
             "aiQuota.showInMenuBar" => cfg.ai_quota.show_in_menu_bar = !cfg.ai_quota.show_in_menu_bar,
             "stageWall.showInMenuBar" => cfg.stage_wall.show_in_menu_bar = !cfg.stage_wall.show_in_menu_bar,
+            "stageWall.experimentalLiveMinimized" => {
+                cfg.stage_wall.experimental_live_minimized = !cfg.stage_wall.experimental_live_minimized;
+            }
             "stageWall.focusHeroWidthLocked" => {
                 cfg.stage_wall.focus_hero_width_locked = !cfg.stage_wall.focus_hero_width_locked;
             }
@@ -2762,6 +2765,12 @@ impl SettingsView {
                     let ai_mode = if cfg.ai_quota.show_used_pct { "used" } else { "remaining" };
                     fb.add_choices("额度百分比显示模式", ai_mode, "aiQuota.displayMode", &[("显示剩余%", "remaining"), ("显示已用%", "used")]);
                     fb.add_toggle("在菜单栏显示台前调度入口", "一键打开 Stage Wall 实时窗口驾驶舱", cfg.stage_wall.show_in_menu_bar, "stageWall.showInMenuBar");
+                    fb.add_toggle(
+                        "实验性：台前自动实时预览最小化窗口",
+                        "自动临时还原最小化卡片以显示清晰实时画面；占用更高，退出后恢复最小化",
+                        cfg.stage_wall.experimental_live_minimized,
+                        "stageWall.experimentalLiveMinimized",
+                    );
                     for slot in &stage_screens {
                         let monitor = slot.rect;
                         fb.add_action(

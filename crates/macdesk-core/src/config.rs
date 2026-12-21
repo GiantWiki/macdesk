@@ -548,6 +548,10 @@ pub struct StageWallConfig {
     pub show_proxy_in_menu_bar: bool,
     pub proxy_controller_url: String,
     pub proxy_secret: String,
+    /// Experimental: while Stage Wall is open, automatically keep a temporary restore lease on
+    /// each visible minimized card so its DWM thumbnail becomes live and sharp (multi-window).
+    /// Default off: v1.8.5's low-resource cached-frame behavior stays the default.
+    pub experimental_live_minimized: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -651,6 +655,7 @@ impl Default for StageWallConfig {
             show_proxy_in_menu_bar: true,
             proxy_controller_url: String::new(),
             proxy_secret: String::new(),
+            experimental_live_minimized: false,
         }
     }
 }
@@ -1680,6 +1685,10 @@ mod tests {
         legacy_off.stage_wall.normalize_chain_settings();
         assert_eq!(legacy_off.stage_wall.chain_mode.as_deref(), Some("independent"));
         assert!(!legacy_off.stage_wall.secondary_enabled);
+        assert!(
+            !legacy_off.stage_wall.experimental_live_minimized,
+            "old configs missing the new field must keep the experimental path off"
+        );
 
         let mut cfg = StageWallConfig::default();
         cfg.set_chain_mode("custom");

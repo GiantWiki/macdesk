@@ -406,8 +406,9 @@ pub fn capture_window_print(hwnd_id: isize) -> Option<IconBitmap> {
     }
 }
 
-/// Explicit Stage Wall live preview. The target keeps its own size, and DWM
-/// supplies live frames. Neither the Dock nor a cache miss can start this.
+/// Stage Wall live preview lease. The target keeps its own size, and DWM supplies live frames.
+/// The default path starts one on an explicit user click; the opt-in experimental multi-window
+/// mode may hold one per visible minimized card. Dock capture and cache misses never start one.
 pub struct StageLivePreview {
     pub hwnd: isize,
     pub pid: u32,
@@ -432,15 +433,33 @@ impl StageLivePreview {
         use windows::Win32::UI::WindowsAndMessaging::{
             ShowWindow, SW_SHOWNOACTIVATE, SW_SHOWMINNOACTIVE,
         };
-        // Bound the number of cross-process restores even if an application
-        // stops pumping messages while its card leaves the viewport.
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static BUSY: AtomicBool = AtomicBool::new(false);
+        // Bound the number of cross-process restores even if an application stops pumping
+        // messages while its card leaves the viewport. The explicit preview path is limited to
+        // one lease by StageWallView; the experimental multi-window live mode keeps several.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        const MAX_ACTIVE_RESTORES: usize = 16;
         struct Permit;
         impl Drop for Permit {
-            fn drop(&mut self) { BUSY.store(false, Ordering::Release); }
+            fn drop(&mut self) {
+                ACTIVE.fetch_sub(1, Ordering::AcqRel);
+            }
         }
-        if BUSY.swap(true, Ordering::AcqRel) { return None; }
+        let mut active = ACTIVE.load(Ordering::Acquire);
+        loop {
+            if active >= MAX_ACTIVE_RESTORES {
+                return None;
+            }
+            match ACTIVE.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(current) => active = current,
+            }
+        }
         let permit = Permit;
         let (control, rx) = channel();
         let thread = std::thread::Builder::new()

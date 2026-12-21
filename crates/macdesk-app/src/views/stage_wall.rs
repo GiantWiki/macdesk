@@ -1212,6 +1212,12 @@ pub struct StageWallView {
     /// window is restored so a later minimize can fetch a fresh frame if the cache is empty.
     preview_cards: HashMap<isize, (u32, Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap1>)>,
     live_preview: Option<macdesk_win32::window_preview::StageLivePreview>,
+    /// Experimental multi-window live previews: one temporary restore lease per visible
+    /// minimized card. Dropping a lease asks StageLivePreview to re-minimize only when the
+    /// window is still untouched and not owned by the user.
+    auto_live_previews: HashMap<isize, macdesk_win32::window_preview::StageLivePreview>,
+    auto_live_failed: HashSet<isize>,
+    auto_live_suppressed: HashSet<isize>,
     hits: Vec<(RectF, CockpitHit)>,
     card_viewports: Vec<(RectF, isize)>,
     card_headers: Vec<(RectF, isize)>,
@@ -1368,7 +1374,10 @@ impl StageWallView {
             screen_w,
             screen_h,
             secondary,
-            filter_to_monitor: secondary,
+            // Every cockpit owns only its own display, including when the primary cockpit is
+            // the only one open. Launcher chains may open several screens, but windows must
+            // never be duplicated on another screen's cockpit.
+            filter_to_monitor: true,
             stage_owner: monitor.map_or(0, stage_owner_for_monitor),
             transfer_target: None,
             pending_reveal_hwnd: None,
@@ -1416,6 +1425,9 @@ impl StageWallView {
             cropped_hwnds: HashSet::new(),
             preview_cards: HashMap::new(),
             live_preview: None,
+            auto_live_previews: HashMap::new(),
+            auto_live_failed: HashSet::new(),
+            auto_live_suppressed: HashSet::new(),
             hits: Vec::new(),
             card_viewports: Vec::new(),
             card_headers: Vec::new(),
@@ -1434,6 +1446,9 @@ impl StageWallView {
     pub fn clear_previews(&mut self) {
         self.preview_cards.clear();
         self.live_preview = None;
+        self.auto_live_previews.clear();
+        self.auto_live_failed.clear();
+        self.auto_live_suppressed.clear();
         self.dirty |= self.open;
     }
 
@@ -1522,8 +1537,14 @@ impl StageWallView {
         }
     }
 
-    /// Primary Stage Wall shows every desktop window unless secondary Stage Walls are enabled;
-    /// each secondary wall only manages windows whose center lies on its own monitor.
+    #[cfg(test)]
+    pub(crate) fn filters_to_monitor(&self) -> bool {
+        self.filter_to_monitor
+    }
+
+    /// Every Stage Wall owns only windows on its own monitor (primary called with `true`,
+    /// secondary walls already start filtered). This remains true even when the primary wall
+    /// is the only cockpit open.
     pub fn set_filter_to_monitor(&mut self, enabled: bool) {
         if self.secondary || self.filter_to_monitor == enabled {
             return;
@@ -2434,6 +2455,23 @@ impl StageWallView {
                 self.live_preview.take().unwrap().take_over();
             }
         }
+        let mut auto_live_done = Vec::new();
+        for (&hwnd, live) in &self.auto_live_previews {
+            if live.finished() || !window_belongs_to_process(live.hwnd, live.pid) {
+                auto_live_done.push((hwnd, false));
+            } else if snap.active_hwnd == hwnd {
+                auto_live_done.push((hwnd, true));
+            }
+        }
+        for (hwnd, taken_over) in auto_live_done {
+            if let Some(lease) = self.auto_live_previews.remove(&hwnd) {
+                if taken_over {
+                    lease.take_over();
+                }
+                self.auto_live_failed.insert(hwnd);
+                self.dirty = true;
+            }
+        }
         self.refresh_handoffs(snap);
         let events = self.win.drain_events();
         if events.is_empty() {
@@ -2956,6 +2994,11 @@ impl StageWallView {
                                     if self.layout_mode == CockpitLayoutMode::Strip {
                                         self.strip_suppressed_hwnds.insert(h);
                                     }
+                                    // An explicit minimize wins over the experimental auto-live
+                                    // mode for the rest of this Stage Wall session.
+                                    self.auto_live_suppressed.insert(h);
+                                    self.auto_live_failed.remove(&h);
+                                    self.auto_live_previews.remove(&h);
                                     self.restore_single_real_window(h);
                                     actions.push(AppAction::MinimizeWindow(h));
                                     self.dirty = true;
@@ -3604,6 +3647,46 @@ impl StageWallView {
         let mut card_headers: Vec<(RectF, isize)> = Vec::with_capacity(8);
         let mut thumb_slots: Vec<ThumbSlot> = Vec::with_capacity(8);
         let allow_preview = cfg.dock.minimized_preview && !snap.shell_suspended();
+        let visible_hwnds: HashSet<isize> = visible.iter().map(|w| w.hwnd).collect();
+        self.auto_live_previews.retain(|hwnd, _| visible_hwnds.contains(hwnd));
+        self.auto_live_failed.retain(|hwnd| visible_hwnds.contains(hwnd));
+        self.auto_live_suppressed.retain(|hwnd| visible_hwnds.contains(hwnd));
+        let experimental_live = allow_preview && cfg.stage_wall.experimental_live_minimized;
+        if experimental_live {
+            for win in &visible {
+                let hwnd = win.hwnd;
+                if win.minimized
+                    && hwnd > 0
+                    && win.pid != 0
+                    && !self.auto_live_previews.contains_key(&hwnd)
+                    && !self.auto_live_failed.contains(&hwnd)
+                    && !self.auto_live_suppressed.contains(&hwnd)
+                    && !self.original_snapshots.contains_key(&hwnd)
+                    && !self.live_preview.as_ref().is_some_and(|live| live.hwnd == hwnd)
+                    && !self.native_paths.contains_key(&hwnd)
+                    && !self.uipi_fallback_hwnds.contains(&hwnd)
+                {
+                    match macdesk_win32::window_preview::StageLivePreview::start(
+                        self.win.hwnd_isize(),
+                        hwnd,
+                        win.pid,
+                    ) {
+                        Some(lease) => {
+                            self.auto_live_previews.insert(hwnd, lease);
+                            self.dirty = true;
+                        }
+                        None => {
+                            self.auto_live_failed.insert(hwnd);
+                        }
+                    }
+                }
+            }
+        } else {
+            self.auto_live_previews.clear();
+            self.auto_live_failed.clear();
+            self.auto_live_suppressed.clear();
+        }
+        let auto_live_hwnds: HashSet<isize> = self.auto_live_previews.keys().copied().collect();
         let mut requested_minimized_previews: Vec<(isize, u32)> = Vec::new();
         if let Some(live) = &self.live_preview {
             if desired_real_ids.contains(&live.hwnd) {
@@ -4798,7 +4881,13 @@ impl StageWallView {
                                         c.stroke_rounded_rect(dst, 8.0, pal.pill_rim, 0.8);
                                     }
                                 }
-                                if eligible && (frame.is_none() || is_hov) && !live_active && vp.w >= 114.0 && vp.h >= 38.0 {
+                                if eligible
+                                    && (frame.is_none() || is_hov)
+                                    && !live_active
+                                    && !auto_live_hwnds.contains(&win.hwnd)
+                                    && vp.w >= 114.0
+                                    && vp.h >= 38.0
+                                {
                                     let button = RectF::new(vp.cx() - 55.0, vp.bottom() - 36.0, 110.0, 32.0);
                                     c.fill_rounded_rect(button, 7.0, pal.pill_bg.with_alpha(1.0));
                                     c.draw_text("临时还原预览", button, 14.0, TextWeight::Medium, pal.text, TextAlign::Center);
@@ -6302,5 +6391,153 @@ mod tests {
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn primary_stage_wall_always_owns_only_its_own_monitor() {
+        let mut view = StageWallView::new(1920, 1080).expect("stage wall test view");
+        assert!(view.filters_to_monitor(), "primary cockpit must filter by monitor from the start");
+        view.screen_left = 0;
+        view.screen_top = 0;
+        view.screen_w = 1920;
+        view.screen_h = 1080;
+        let primary = view.monitor_rect();
+        let secondary = ScreenRect {
+            left: primary.right,
+            top: primary.top,
+            right: primary.right + 1920,
+            bottom: primary.bottom,
+        };
+        let monitors = vec![primary, secondary];
+        let on_secondary = WindowInfo {
+            hwnd: 921001,
+            pid: 11,
+            rect: Some(ScreenRect {
+                left: primary.right + 120,
+                top: 120,
+                right: primary.right + 920,
+                bottom: 820,
+            }),
+            ..Default::default()
+        };
+        let on_primary = WindowInfo {
+            hwnd: 921002,
+            pid: 12,
+            rect: Some(ScreenRect {
+                left: 120,
+                top: 120,
+                right: 920,
+                bottom: 820,
+            }),
+            ..Default::default()
+        };
+        assert!(
+            !view.window_on_this_monitor(&on_secondary, &monitors),
+            "a window physically on the secondary display must not appear in the primary cockpit"
+        );
+        assert!(view.window_on_this_monitor(&on_primary, &monitors));
+    }
+
+    #[test]
+    #[ignore = "requires isolated desktop"]
+    fn experimental_live_minimized_restores_all_visible_cards_and_releases_on_close(
+    ) -> anyhow::Result<()> {
+        use macdesk_win32::windows::is_window_minimized;
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+
+        fn pump(ms: u64) {
+            let end = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < end {
+                let mut msg = MSG::default();
+                unsafe {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&msg);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        }
+
+        let gpu = GpuDevice::new_with_mode(macdesk_gfx::device::RendererMode::Warp)?;
+        let mut cfg = MacDeskConfig::default();
+        cfg.stage_wall.default_mode = "spatial".into();
+        cfg.dock.minimized_preview = true;
+        let mut wall = StageWallView::new(1280, 720)?;
+        let mut actions = Vec::new();
+        let make_fixture = |title: windows::core::PCWSTR, x: i32| unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                title,
+                WS_POPUP,
+                x,
+                70,
+                420,
+                260,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        let a = make_fixture(w!("Stage live A"), 60)?;
+        let b = make_fixture(w!("Stage live B"), 520)?;
+        let (id_a, id_b) = (a.0 as isize, b.0 as isize);
+        let pid = std::process::id();
+        for h in [a, b] {
+            unsafe {
+                let _ = ShowWindow(h, SW_SHOWMINNOACTIVE);
+            }
+        }
+        pump(80);
+        assert!(is_window_minimized(id_a) && is_window_minimized(id_b));
+
+        let mut snap = AppSnapshot::default();
+        for (hwnd, title) in [(id_a, "Stage live A"), (id_b, "Stage live B")] {
+            snap.windows.push(WindowInfo {
+                hwnd,
+                pid,
+                minimized: true,
+                app_name: "Stage Live Fixture".into(),
+                exe_path: "fixture.exe".into(),
+                title: title.into(),
+                ..Default::default()
+            });
+        }
+
+        // Default off: the low-resource path stays untouched and never restores windows.
+        wall.open_with_config(&cfg);
+        wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
+        assert!(wall.auto_live_previews.is_empty());
+        pump(160);
+        assert!(is_window_minimized(id_a) && is_window_minimized(id_b));
+        wall.close();
+        pump(160);
+
+        // Experimental on: both visible minimized cards receive temporary live leases.
+        cfg.stage_wall.experimental_live_minimized = true;
+        wall.open_with_config(&cfg);
+        wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
+        assert_eq!(
+            wall.auto_live_previews.len(),
+            2,
+            "every visible minimized card should get a live preview lease"
+        );
+        pump(450);
+        assert!(!is_window_minimized(id_a), "first minimized card must be restored");
+        assert!(!is_window_minimized(id_b), "second minimized card must also be restored");
+
+        // Leaving the cockpit releases both leases and returns both windows to minimized.
+        wall.close();
+        pump(450);
+        assert!(is_window_minimized(id_a));
+        assert!(is_window_minimized(id_b));
+        assert!(wall.auto_live_previews.is_empty());
+        unsafe {
+            let _ = DestroyWindow(a);
+            let _ = DestroyWindow(b);
+        }
+        Ok(())
     }
 }

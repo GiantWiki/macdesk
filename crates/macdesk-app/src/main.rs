@@ -106,6 +106,38 @@ fn stage_any_open(primary: &StageWallView, secondaries: &[StageWallView]) -> boo
     primary.open || secondaries.iter().any(|wall| wall.open)
 }
 
+/// The global raw-mouse sink drives MenuBar/Dock hover and cursor sampling. Only session lock,
+/// full-screen/native-compatibility suspension, or the PRIMARY cockpit (which hides all shell
+/// surfaces) should disable it. A Stage Wall on a secondary display leaves the primary bars and
+/// every Dock live, so it must never suppress the shared mouse input sink.
+fn raw_mouse_sink_allowed(
+    session_locked: bool,
+    shell_suspended: bool,
+    primary_stage_open: bool,
+) -> bool {
+    !(session_locked || shell_suspended || primary_stage_open)
+}
+
+/// Keeps `raw_sink_ok` in lockstep with the actual Raw Input registration. When the sink is
+/// disabled we must clear the flag even though the sink was already inactive: the main loop
+/// uses `!raw_sink_ok` as its fallback polling signal, and stale `true` froze MenuBar/Dock input.
+fn sync_raw_mouse_sink(
+    raw_sink_ok: &mut bool,
+    want_active: bool,
+    active: bool,
+    register: impl FnOnce() -> bool,
+    unregister: impl FnOnce() -> bool,
+) {
+    if want_active {
+        *raw_sink_ok = active || register();
+    } else {
+        if active {
+            let _ = unregister();
+        }
+        *raw_sink_ok = false;
+    }
+}
+
 fn mark_stage_walls_dirty(primary: &mut StageWallView, secondaries: &mut [StageWallView]) {
     if primary.open {
         primary.dirty = true;
@@ -115,10 +147,10 @@ fn mark_stage_walls_dirty(primary: &mut StageWallView, secondaries: &mut [StageW
     }
 }
 
-/// The primary cockpit lists every desktop window when it is the only cockpit. As soon as any
-/// secondary cockpit is open, each open cockpit owns only the windows on its own display.
-fn reconcile_stage_primary_filter(primary: &mut StageWallView, secondaries: &[StageWallView]) {
-    primary.set_filter_to_monitor(secondaries.iter().any(|wall| wall.open));
+/// Every cockpit always owns only the windows on its own display. In particular, launching the
+/// primary cockpit alone must not pull windows physically on a secondary display into it.
+fn reconcile_stage_primary_filter(primary: &mut StageWallView, _secondaries: &[StageWallView]) {
+    primary.set_filter_to_monitor(true);
 }
 
 fn open_secondary_stage_wall(
@@ -1338,11 +1370,17 @@ fn run() -> anyhow::Result<()> {
                         bg.set_fullscreen_active(next_fs || snap.native_compatibility);
                         set_fullscreen_bypass(session_locked || next_fs);
                         if !is_test_run {
-                            if next_fs || snap.native_compatibility || stage_any_open(&stage_wall, &secondary_stage_walls) {
-                                let _ = unregister_raw_mouse_sink();
-                            } else if !session_locked && !is_raw_mouse_sink_active() {
-                                raw_sink_ok = register_raw_mouse_sink(menubar.win.hwnd());
-                            }
+                            sync_raw_mouse_sink(
+                                &mut raw_sink_ok,
+                                raw_mouse_sink_allowed(
+                                    session_locked,
+                                    snap.shell_suspended(),
+                                    stage_wall.open,
+                                ),
+                                is_raw_mouse_sink_active(),
+                                || register_raw_mouse_sink(menubar.win.hwnd()),
+                                unregister_raw_mouse_sink,
+                            );
                         }
                         if cfg_store.data.widgets.enabled || widgets.any_visible() {
                             widgets.dirty = true;
@@ -4704,17 +4742,23 @@ fn run() -> anyhow::Result<()> {
                     set_fullscreen_bypass(locked || snap.fullscreen_active);
                     logger.debug("lifecycle", if locked { "系统已锁屏，暂停后台采样与输入监听" } else { "系统已解锁，恢复桌面服务" });
                     if !is_test_run {
-                        if locked {
-                            let _ = unregister_raw_mouse_sink();
-                        } else {
+                        if !locked {
                             reset_hook_state();
-                            if !snap.shell_suspended() && !is_raw_mouse_sink_active() {
-                                raw_sink_ok = register_raw_mouse_sink(menubar.win.hwnd());
-                            }
                             if cfg_store.data.night_shift.enabled {
                                 set_night_shift(true, cfg_store.data.night_shift.warmth);
                             }
                         }
+                        sync_raw_mouse_sink(
+                            &mut raw_sink_ok,
+                            raw_mouse_sink_allowed(
+                                session_locked,
+                                snap.shell_suspended(),
+                                stage_wall.open,
+                            ),
+                            is_raw_mouse_sink_active(),
+                            || register_raw_mouse_sink(menubar.win.hwnd()),
+                            unregister_raw_mouse_sink,
+                        );
                     }
                     if cfg_store.data.widgets.enabled || widgets.any_visible() {
                         widgets.dirty = true;
@@ -4943,7 +4987,6 @@ fn run() -> anyhow::Result<()> {
                 pre_compat_taskbar_visible = temp_taskbar_visible;
                 temp_taskbar_visible = true;
                 if !is_test_run {
-                    let _ = unregister_raw_mouse_sink();
                     set_taskbar_guard_hidden(false);
                     suppress_win10_native_osd(false);
                     set_taskbar_mode("normal");
@@ -4961,10 +5004,20 @@ fn run() -> anyhow::Result<()> {
                         false,
                         snap.native_compatibility,
                     );
-                    if !session_locked && !snap.shell_suspended() && !is_raw_mouse_sink_active() {
-                        raw_sink_ok = register_raw_mouse_sink(menubar.win.hwnd());
-                    }
                 }
+            }
+            if !is_test_run {
+                sync_raw_mouse_sink(
+                    &mut raw_sink_ok,
+                    raw_mouse_sink_allowed(
+                        session_locked,
+                        snap.shell_suspended(),
+                        stage_wall.open,
+                    ),
+                    is_raw_mouse_sink_active(),
+                    || register_raw_mouse_sink(menubar.win.hwnd()),
+                    unregister_raw_mouse_sink,
+                );
             }
             sync_taskbar_lift(&mut dock, &mut popovers);
             menubar.sync_hide_target(&cfg_store.data, &snap, false);
@@ -5293,17 +5346,24 @@ fn run() -> anyhow::Result<()> {
                     secondary.win.hide_and_release();
                 }
                 island.win.hide_and_release();
-                if !is_test_run {
-                    let _ = unregister_raw_mouse_sink();
-                }
             } else {
-                if !is_test_run && !session_locked && !snap.shell_suspended() && !is_raw_mouse_sink_active() {
-                    raw_sink_ok = register_raw_mouse_sink(menubar.win.hwnd());
-                }
                 first_cursor_sync = true;
                 menubar.dirty = true;
                 mark_docks_dirty(&mut dock, &mut secondary_docks);
                 island.mark_state_dirty();
+            }
+            if !is_test_run {
+                sync_raw_mouse_sink(
+                    &mut raw_sink_ok,
+                    raw_mouse_sink_allowed(
+                        session_locked,
+                        snap.shell_suspended(),
+                        stage_wall.open,
+                    ),
+                    is_raw_mouse_sink_active(),
+                    || register_raw_mouse_sink(menubar.win.hwnd()),
+                    unregister_raw_mouse_sink,
+                );
             }
         }
 
@@ -6374,6 +6434,90 @@ mod tests {
         assert_eq!(
             detect_hot_corner_action(2, 1438, primary, 4, &cfg),
             Some(("bottom_left", "launchpad"))
+        );
+    }
+
+    #[test]
+    fn raw_mouse_sink_state_recovers_after_fullscreen_with_secondary_stage_open() {
+        // Only lock, shell suspension, or the PRIMARY cockpit may block the shared mouse sink.
+        // A secondary cockpit never appears in this decision at all.
+        assert!(raw_mouse_sink_allowed(false, false, false));
+        assert!(!raw_mouse_sink_allowed(false, true, false));
+        assert!(!raw_mouse_sink_allowed(false, false, true));
+        assert!(!raw_mouse_sink_allowed(true, false, false));
+
+        // Regression: leaving fullscreen unregisters the sink, but the local flag used to stay
+        // true. Re-enabling must register again from the actual inactive state.
+        let mut raw_sink_ok = true;
+        let mut active = false;
+        let mut registered = 0;
+        sync_raw_mouse_sink(
+            &mut raw_sink_ok,
+            raw_mouse_sink_allowed(false, false, false),
+            active,
+            || {
+                registered += 1;
+                active = true;
+                true
+            },
+            || unreachable!("must not unregister while re-enabling"),
+        );
+        assert!(registered == 1);
+        assert!(active);
+        assert!(raw_sink_ok);
+
+        // Disabling must clear the local liveness flag so the 16ms fallback poll can run even
+        // if no WM_INPUT will ever arrive again.
+        sync_raw_mouse_sink(
+            &mut raw_sink_ok,
+            false,
+            active,
+            || unreachable!("must not register while suspended"),
+            || {
+                registered += 1;
+                active = false;
+                true
+            },
+        );
+        assert!(!active);
+        assert!(!raw_sink_ok);
+        // Already inactive + still disallowed is a no-op, not another OS call.
+        sync_raw_mouse_sink(
+            &mut raw_sink_ok,
+            false,
+            false,
+            || unreachable!("must not register while suspended"),
+            || unreachable!("must not unregister an inactive sink"),
+        );
+        assert!(!raw_sink_ok);
+        assert_eq!(registered, 2);
+
+        // Active registration means the flag becomes true without a duplicate Register call.
+        raw_sink_ok = false;
+        sync_raw_mouse_sink(
+            &mut raw_sink_ok,
+            true,
+            true,
+            || unreachable!("already active"),
+            || unreachable!("already active"),
+        );
+        assert!(raw_sink_ok);
+
+        // A failed registration must leave the flag false so the polling fallback takes over.
+        let mut failed = false;
+        sync_raw_mouse_sink(&mut failed, true, false, || false, || unreachable!());
+        assert!(!failed);
+    }
+
+    #[test]
+    fn primary_stage_wall_filter_stays_on_without_a_secondary_cockpit() {
+        let mut primary = StageWallView::new(1280, 720).expect("primary stage wall fixture");
+        primary.set_filter_to_monitor(false);
+        assert!(!primary.filters_to_monitor());
+        reconcile_stage_primary_filter(&mut primary, &[]);
+        assert!(
+            primary.filters_to_monitor(),
+            "opening the primary cockpit alone must still exclude secondary-display windows"
         );
     }
 }
