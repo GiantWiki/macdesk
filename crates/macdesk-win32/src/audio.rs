@@ -398,6 +398,7 @@ impl windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolumeCallback_Impl
 #[windows_core::implement(IMMNotificationClient)]
 struct DeviceChangeCallback {
     rebind_event_raw: isize,
+    topology_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl IMMNotificationClient_Impl for DeviceChangeCallback_Impl {
@@ -406,6 +407,8 @@ impl IMMNotificationClient_Impl for DeviceChangeCallback_Impl {
         _pwstrdeviceid: &PCWSTR,
         _dwnewstate: DEVICE_STATE,
     ) -> windows::core::Result<()> {
+        self.topology_dirty.store(true, std::sync::atomic::Ordering::Release);
+        unsafe { let _ = SetEvent(HANDLE(self.rebind_event_raw as *mut _)); }
         Ok(())
     }
     fn OnDeviceAdded(&self, _pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
@@ -442,6 +445,7 @@ impl IMMNotificationClient_Impl for DeviceChangeCallback_Impl {
 pub fn spawn_volume_callback_thread(
     on_vol: impl Fn(u8, bool) + Send + Sync + 'static,
     on_device_changed: impl Fn() + Send + Sync + 'static,
+    on_topology_changed: impl Fn() + Send + Sync + 'static,
     stop_event: HANDLE,
 ) -> Option<std::thread::JoinHandle<()>> {
     let stop_raw = stop_event.0 as isize;
@@ -465,7 +469,9 @@ pub fn spawn_volume_callback_thread(
                     }
                     return;
                 };
+                let topology_dirty = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let dev_cb: IMMNotificationClient = DeviceChangeCallback {
+                    topology_dirty: topology_dirty.clone(),
                     rebind_event_raw: rebind_event.0 as isize,
                 }
                 .into();
@@ -482,6 +488,9 @@ pub fn spawn_volume_callback_thread(
                     let wait = WaitForMultipleObjects(&handles, false, INFINITE);
                     if wait == WAIT_OBJECT_0 {
                         break;
+                    }
+                    if topology_dirty.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                        on_topology_changed();
                     }
                     if let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) {
                         let cur_id = read_device_id(&dev);

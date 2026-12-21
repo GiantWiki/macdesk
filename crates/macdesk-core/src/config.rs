@@ -154,14 +154,6 @@ impl Default for OriginalSystemSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct DockBoxConfig {
-    pub id: String,
-    pub name: String,
-    pub path: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DockConfig {
     pub enabled: bool,
@@ -196,7 +188,9 @@ pub struct DockConfig {
     pub show_downloads: bool,
     pub show_trash: bool,
     pub show_settings: bool,
-    pub custom_boxes: Vec<DockBoxConfig>,
+    // Preserve retired folder links when saving a pre-existing configuration.
+    #[serde(rename = "customBoxes", skip_serializing_if = "Vec::is_empty")]
+    legacy_boxes: Vec<serde_json::Value>,
     pub hidden_apps: Vec<String>,
 }
 
@@ -233,7 +227,7 @@ impl Default for DockConfig {
             show_downloads: true,
             show_trash: true,
             show_settings: true,
-            custom_boxes: Vec::new(),
+            legacy_boxes: Vec::new(),
             hidden_apps: Vec::new(),
         }
     }
@@ -882,9 +876,26 @@ impl Default for QuickActionsConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IslandAppearance {
+    pub width: u16,
+    pub radius: u8,
+    pub speed: u8,
+    pub reduced_motion: bool,
+}
+
+impl Default for IslandAppearance {
+    fn default() -> Self {
+        Self { width: 284, radius: 24, speed: 100, reduced_motion: false }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct IslandConfig {
+    pub appearance: IslandAppearance,
+    pub hover_expand: bool,
     pub enabled: bool,
     pub auto_lyrics: bool,
     pub placement: String, // split | below | notch
@@ -902,6 +913,8 @@ impl Default for IslandConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            appearance: IslandAppearance::default(),
+            hover_expand: false,
             auto_lyrics: true,
             placement: "split".into(),
             takeover_osd: true,
@@ -1483,10 +1496,6 @@ pub struct ConfigStore {
 }
 
 impl ConfigStore {
-    pub fn dock_box_root() -> Option<PathBuf> {
-        dirs::document_dir().map(|dir| dir.join("MacDesk").join("收纳盒"))
-    }
-
     pub fn default_data_dir() -> PathBuf {
         dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
@@ -1910,5 +1919,25 @@ mod tests {
                 .unwrap();
         assert!(!off.hook_enabled);
         assert_eq!(serde_json::to_string(&off).unwrap().contains("\"hookEnabled\":false"), true);
+    }
+}
+
+#[cfg(test)]
+mod retired_box_tests {
+    use super::*;
+
+    #[test]
+    fn old_box_records_survive_two_saves_without_interpreting_paths() {
+        let records = serde_json::json!([
+            {"id":"a", "path":"X:/fixture/one", "extra":{"items":[1,2]}},
+            {"id":"b", "path":"X:/fixture/two", "name":"相同名称"}
+        ]);
+        let mut data = serde_json::json!({"dock":{"customBoxes":records}});
+        for _ in 0..2 {
+            let mut cfg: MacDeskConfig = serde_json::from_value(data).unwrap();
+            cfg.island.enabled = !cfg.island.enabled;
+            data = serde_json::to_value(cfg).unwrap();
+            assert_eq!(data["dock"]["customBoxes"], records);
+        }
     }
 }

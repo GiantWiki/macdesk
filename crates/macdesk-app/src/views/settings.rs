@@ -22,9 +22,6 @@ enum SettingHit {
     ClearSearch,
     DisplayBarTab(bool),
     DockMetersTab(bool),
-    Boxes,
-    BoxName,
-    SubmitBox,
     Close,
     Minimize,
     ToggleMaximize,
@@ -70,17 +67,9 @@ pub struct SettingsView {
     pub open: bool,
     pub minimized: bool,
     pub active_tab: usize,
+    island_preview: Option<macdesk_core::config::IslandAppearance>,
     display_bar_tab: bool,
     dock_meters_tab: bool,
-    boxes_tab: bool,
-    box_focus: bool,
-    box_name: String,
-    box_cursor: usize,
-    box_select_all: bool,
-    box_bounds: Vec<f32>,
-    box_preedit: String,
-    box_error: Option<&'static str>,
-    box_offset: usize,
     needs_front: bool,
     maximized: bool,
     content_scale: f32,
@@ -148,7 +137,7 @@ impl SettingsView {
     /// Additional searchable control names that do not appear in the tab title/subtitle.
     fn tab_keywords() -> [&'static str; Self::TAB_COUNT] {
         [
-            "", "", "新建收纳盒 文件夹 整理", "", "", "",
+            "", "", "", "", "Dynamic Island 接管音量 亮度 OSD 自动匹配歌词 灵动岛形态 悬停 宽度 圆角 速度 动画 减少动态效果", "",
             "台前 连锁 连锁启动 连锁模式 联动 分离启动 独立启动 自定义规则 主屏启动 副屏启动 切换主屏 切换副屏",
             "", "", "", "", "", "",
         ]
@@ -192,17 +181,9 @@ impl SettingsView {
             open: false,
             minimized: false,
             active_tab: 0,
+            island_preview: None,
             display_bar_tab: false,
             dock_meters_tab: false,
-            boxes_tab: false,
-            box_focus: false,
-            box_name: String::new(),
-            box_cursor: 0,
-            box_select_all: false,
-            box_bounds: Vec::new(),
-            box_preedit: String::new(),
-            box_error: None,
-            box_offset: 0,
             needs_front: false,
             maximized: false,
             content_scale: 1.0,
@@ -241,8 +222,7 @@ impl SettingsView {
     /// Opens or restores Settings and ALWAYS raises it cleanly to the foreground Z-order!
     pub fn open_tab(&mut self, tab: usize) {
         self.stop_recording();
-        self.box_focus = false;
-        self.boxes_tab = false;
+        if tab.min(Self::TAB_COUNT - 1) != 4 { self.island_preview = None; }
         self.active_tab = tab.min(Self::TAB_COUNT - 1);
         self.search_query.clear();
         self.search_preedit.clear();
@@ -254,44 +234,6 @@ impl SettingsView {
         self.quick_scroll = 0.0;
         self.fit_monitor(false);
         self.last_hover_sig = None;
-        self.dirty = true;
-    }
-
-    fn insert_box_text(&mut self, text: &str) {
-        let used = if self.box_select_all { 0 } else { self.box_name.chars().count() };
-        let value: String = text.chars().filter(|c| !c.is_control()).take(20 - used).collect();
-        if value.is_empty() {
-            return;
-        }
-        if self.box_select_all {
-            self.box_name.clear();
-            self.box_cursor = 0;
-            self.box_select_all = false;
-        }
-        self.box_cursor = crate::text_caret::insert_at(&mut self.box_name, self.box_cursor, &value);
-        self.box_error = None;
-    }
-
-    pub fn start_new_box(&mut self) {
-        self.dock_meters_tab = false;
-        self.boxes_tab = true;
-        self.box_focus = true;
-        self.box_offset = 0;
-        self.search_focused = false;
-        self.box_error = None;
-        self.box_preedit.clear();
-        self.dirty = true;
-    }
-
-    pub fn box_result(&mut self, error: Option<&'static str>) {
-        self.box_error = error;
-        if error.is_none() {
-            self.box_name.clear();
-            self.box_cursor = 0;
-            self.box_select_all = false;
-            self.box_offset = 0;
-        }
-        self.box_focus = self.active_tab == 2 && self.boxes_tab;
         self.dirty = true;
     }
 
@@ -328,6 +270,7 @@ impl SettingsView {
 
     pub fn close(&mut self) {
         self.stop_recording();
+        self.island_preview = None;
         self.open = false;
         self.minimized = false;
         self.needs_front = false;
@@ -397,7 +340,7 @@ impl SettingsView {
 
     /// Tabs whose form is taller than the workspace reuse the scrollable-form machinery.
     fn form_scroll_tab(tab: usize) -> bool {
-        matches!(tab, 0 | 6)
+        matches!(tab, 0 | 4 | 6)
     }
 
     /// The window is a borderless popup, so it lays itself out at its real logical
@@ -449,82 +392,6 @@ impl SettingsView {
 
     pub fn handle_events(&mut self, cfg: &mut MacDeskConfig, actions: &mut Vec<AppAction>) {
         for ev in self.win.drain_events() {
-            if self.box_focus && self.active_tab == 2 && self.boxes_tab {
-                match &ev {
-                    WindowEvent::KeyDown { vk } => {
-                        use crate::text_caret as edit;
-                        // The IME owns Enter, Backspace and navigation during composition.
-                        if !self.box_preedit.is_empty() {
-                            continue;
-                        }
-                        let ctrl = current_modifier_state().0;
-                        match *vk {
-                            0x41 if ctrl => self.box_select_all = !self.box_name.is_empty(),
-                            0x56 if ctrl => {
-                                if let Some(text) = macdesk_win32::windows::get_clipboard_text() {
-                                    self.insert_box_text(&text);
-                                }
-                            }
-                            0x08 | 0x2E => {
-                                if self.box_select_all {
-                                    self.box_name.clear();
-                                    self.box_cursor = 0;
-                                    self.box_select_all = false;
-                                } else if *vk == 0x08 {
-                                    self.box_cursor = edit::backspace(&mut self.box_name, self.box_cursor);
-                                } else {
-                                    edit::delete_forward(&mut self.box_name, self.box_cursor);
-                                }
-                                self.box_error = None;
-                            }
-                            0x23..=0x25 | 0x27 => {
-                                self.box_cursor = match *vk {
-                                    0x24 => 0,
-                                    0x23 => self.box_name.len(),
-                                    0x25 if self.box_select_all => 0,
-                                    0x25 => edit::prev_boundary(&self.box_name, self.box_cursor),
-                                    _ if self.box_select_all => self.box_name.len(),
-                                    _ => edit::next_boundary(&self.box_name, self.box_cursor),
-                                };
-                                self.box_select_all = false;
-                            }
-                            0x1B => {
-                                self.box_focus = false;
-                                self.box_select_all = false;
-                                self.box_error = None;
-                            }
-                            0x0D => actions.push(AppAction::CreateDockBox(self.box_name.clone())),
-                            _ => {}
-                        }
-                        self.dirty = true;
-                        continue;
-                    }
-                    WindowEvent::Char { ch } if !ch.is_control() => {
-                        self.insert_box_text(ch.encode_utf8(&mut [0; 4]));
-                        self.dirty = true;
-                        continue;
-                    }
-                    WindowEvent::ImePreedit(text) => {
-                        self.box_preedit.clone_from(text);
-                        self.dirty = true;
-                        continue;
-                    }
-                    WindowEvent::ImeCommit(text) => {
-                        self.insert_box_text(text);
-                        self.box_preedit.clear();
-                        self.box_error = None;
-                        self.dirty = true;
-                        continue;
-                    }
-                    WindowEvent::PointerDown { .. } => {
-                        self.box_focus = false;
-                        self.box_select_all = false;
-                        self.box_preedit.clear();
-                        self.dirty = true;
-                    }
-                    _ => {}
-                }
-            }
             match ev {
                 WindowEvent::CloseRequested => {
                     self.close();
@@ -587,8 +454,8 @@ impl SettingsView {
                                 let query = format!("{}{}", self.search_query, self.search_preedit);
                                 let matches = Self::search_matches(&query);
                                 if let Some(&tab) = matches.get(self.search_selected.min(5)) {
+                                    if tab != 4 { self.island_preview = None; }
                                     self.active_tab = tab;
-                                    self.boxes_tab = tab == 2 && ["收纳", "文件夹", "整理"].iter().any(|k| query.contains(k));
                                     self.search_query.clear();
                                     self.search_preedit.clear();
                                     self.search_selected = 0;
@@ -651,13 +518,6 @@ impl SettingsView {
                     self.quick_scroll_drag = None;
                 }
                 WindowEvent::Wheel { delta, .. } => {
-                    if self.active_tab == 2 && self.boxes_tab {
-                        self.box_offset = if delta > 0 { self.box_offset.saturating_sub(1) } else {
-                            (self.box_offset + 1).min(cfg.dock.custom_boxes.len().saturating_sub(1))
-                        };
-                        self.dirty = true;
-                        continue;
-                    }
                     if self.active_tab == 11 {
                         self.ai_scroll = if delta > 0 { self.ai_scroll.saturating_sub(1) } else { self.ai_scroll.saturating_add(1) };
                         self.dirty = true;
@@ -803,6 +663,7 @@ impl SettingsView {
                     x,
                     y,
                     button: MouseButton::Left,
+                    ..
                 } => {
                     let (x, y) = (x / self.content_scale, y / self.content_scale);
                     // Only invoke SetWindowPos if Settings is not already foreground!
@@ -909,6 +770,7 @@ impl SettingsView {
                         match hit {
                             SettingHit::Tab(idx) => {
                                 self.stop_recording();
+                                if idx != 4 { self.island_preview = None; }
                                 self.active_tab = idx;
                                 self.search_query.clear();
                                 self.search_preedit.clear();
@@ -936,22 +798,7 @@ impl SettingsView {
                                 self.display_bar_tab = enabled;
                                 self.dirty = true;
                             }
-                            SettingHit::Boxes => {
-                                self.start_new_box();
-                                self.win.focus_for_typing();
-                            }
-                            SettingHit::BoxName => {
-                                self.box_cursor = crate::text_caret::caret_from_x(&self.box_name, &self.box_bounds, x);
-                                self.search_focused = false;
-                                self.box_focus = true;
-                                self.win.focus_for_typing();
-                                self.dirty = true;
-                            }
-                            SettingHit::SubmitBox => {
-                                actions.push(AppAction::CreateDockBox(self.box_name.clone()));
-                            }
                             SettingHit::DockMetersTab(open) => {
-                                self.boxes_tab = false;
                                 self.dock_meters_tab = open;
                                 self.dirty = true;
                             }
@@ -965,6 +812,31 @@ impl SettingsView {
                                 self.stop_recording();
                                 Self::apply_toggle(cfg, k, actions);
                                 actions.push(AppAction::SaveConfig);
+                                self.dirty = true;
+                            }
+                            SettingHit::Choice(k, v) if k.starts_with("preview.") => {
+                                let mut draft = self.island_preview.unwrap_or(cfg.island.appearance);
+                                self.island_preview = match k {
+                                    "preview.apply" => {
+                                        if cfg.island.appearance != draft {
+                                            cfg.island.appearance = draft;
+                                            actions.push(AppAction::SaveConfig);
+                                        }
+                                        None
+                                    }
+                                    "preview.cancel" => None,
+                                    "preview.defaults" => Some(Default::default()),
+                                    _ => {
+                                        match k {
+                                            "preview.width" => draft.width = v.parse().unwrap_or(draft.width),
+                                            "preview.radius" => draft.radius = v.parse().unwrap_or(draft.radius),
+                                            "preview.speed" => draft.speed = v.parse().unwrap_or(draft.speed),
+                                            "preview.reduce" => draft.reduced_motion = v == "yes",
+                                            _ => continue,
+                                        }
+                                        Some(draft)
+                                    }
+                                };
                                 self.dirty = true;
                             }
                             SettingHit::Choice(k, v) => {
@@ -1100,6 +972,7 @@ impl SettingsView {
             "menubar.lowBatteryAlert" => {
                 cfg.menubar.low_battery_alert = !cfg.menubar.low_battery_alert;
             }
+            "island.hoverExpand" => cfg.island.hover_expand = !cfg.island.hover_expand,
             "island.enabled" => cfg.island.enabled = !cfg.island.enabled,
             "island.autoLyrics" => cfg.island.auto_lyrics = !cfg.island.auto_lyrics,
             "island.takeoverOsd" => cfg.island.takeover_osd = !cfg.island.takeover_osd,
@@ -1274,15 +1147,11 @@ impl SettingsView {
         let tabs = Self::tab_labels();
         let subtitles = Self::tab_subtitles();
 
+        let appearance = self.island_preview.unwrap_or(cfg.island.appearance);
         let active_tab = self.active_tab;
         let display_bar_tab = self.display_bar_tab;
         let dock_meters_tab = self.dock_meters_tab;
-        let boxes_tab = self.boxes_tab;
         let mut ime_anchor = None;
-        let mut box_bounds = Vec::new();
-        let box_focus = self.box_focus;
-        let box_error = self.box_error;
-        let box_offset = self.box_offset.min(cfg.dock.custom_boxes.len().saturating_sub(1));
         let ai_scroll = self.ai_scroll.min(snap.ai_quota.all_providers.len().saturating_sub(Self::AI_PROVIDER_ROWS));
         self.ai_scroll = ai_scroll;
         let hover_pos = self.hover_pos;
@@ -1563,11 +1432,10 @@ impl SettingsView {
             if active_tab == 2 {
                 command_has_context = true;
                 for (index, (label, selected, hit)) in [
-                    ("外观与图标", !boxes_tab && !dock_meters_tab, SettingHit::DockMetersTab(false)),
-                    ("性能仪表", !boxes_tab && dock_meters_tab, SettingHit::DockMetersTab(true)),
-                    ("收纳盒", boxes_tab, SettingHit::Boxes),
+                    ("外观与图标", !dock_meters_tab, SettingHit::DockMetersTab(false)),
+                    ("性能仪表", dock_meters_tab, SettingHit::DockMetersTab(true)),
                 ].into_iter().enumerate() {
-                    let r = RectF::new(content.right() - 286.0 + index as f32 * 96.0, command_y, 92.0, 28.0);
+                    let r = RectF::new(content.right() - 190.0 + index as f32 * 96.0, command_y, 92.0, 28.0);
                     c.fill_rounded_rect(r, 12.0, if selected { theme.accent } else { theme.text.with_alpha(0.06) });
                     c.draw_text(label, r, 14.0, TextWeight::Medium,
                         if selected { Color::rgba(1.0, 1.0, 1.0, 1.0) } else { theme.text }, TextAlign::Center);
@@ -2373,72 +2241,6 @@ impl SettingsView {
                     }
                     c.pop_clip();
                 }
-                2 if boxes_tab => {
-                    let card = RectF::new(content.x, fb.row_y, content.w, 211.0);
-                    draw_settings_card(c, card, 14.0, theme, 1.0);
-                    let x = card.x + 18.0;
-                    let y = card.y;
-                    let row = |dy| RectF::new(x, y + dy, card.w - 36.0, 26.0);
-                    c.draw_text("新建收纳盒", row(12.0), 20.0, TextWeight::Bold, theme.text, TextAlign::Left);
-                    c.draw_text("文件夹将建在「文档 › MacDesk › 收纳盒」中", row(43.0), 14.0, TextWeight::Normal, theme.text, TextAlign::Left);
-                    let field = RectF::new(x, y + 80.0, card.w - 322.0, 40.0);
-                    c.fill_rounded_rect(field, 9.0, theme.accent.with_alpha(0.06));
-                    c.stroke_rounded_rect(field, 9.0, theme.accent.with_alpha(if box_focus { 1.0 } else { 0.4 }), 1.5);
-                    let input = field.inset(10.0, 0.0);
-                    let caret = self.box_name[..self.box_cursor].encode_utf16().count();
-                    if let Some(anchor) = c.draw_editable_text_at(
-                        &self.box_name, &self.box_preedit,
-                        if box_focus { "" } else { "输入名称，例如 截图" },
-                        input, 14.0, TextWeight::Medium, theme.text, theme.text_muted,
-                        theme.accent, box_focus, false, true, self.box_select_all, Some(caret),
-                    ) {
-                        ime_anchor = Some(anchor);
-                    }
-                    // DirectWrite indexes UTF-16 units; mouse editing uses character boundaries.
-                    let bounds = c.text_boundaries(&self.box_name, input, 14.0, TextWeight::Medium, false, true);
-                    let mut pos = 0;
-                    box_bounds.push(input.x);
-                    for ch in self.box_name.chars() {
-                        pos += ch.len_utf16();
-                        box_bounds.push(bounds.get(pos).copied().unwrap_or(input.right()));
-                    }
-                    fb.hits.push((field, SettingHit::BoxName));
-                    let white = Color::rgba(1.0, 1.0, 1.0, 1.0);
-                    for (dx, width, label, hit, primary) in [
-                        (12.0, 110.0, "新建收纳盒", SettingHit::SubmitBox, true),
-                        (134.0, 152.0, "使用已有文件夹", SettingHit::Action(AppAction::PickFolderBoxForDock), false)
-                    ] {
-                        let r = RectF::new(field.right() + dx, field.y, width, field.h);
-                        let hot = hover_pos.is_some_and(|(x,y)| r.contains(x,y));
-                        c.fill_rounded_rect(r, 9.0, theme.accent.with_alpha(match (primary, hot) {
-                            (true, true) => 0.85, (true, false) => 1.0, (false, true) => 0.19, _ => 0.09,
-                        }));
-                        c.draw_text(label, r, 14.0, TextWeight::SemiBold, if primary { white } else { theme.text }, TextAlign::Center);
-                        fb.hits.push((r, hit));
-                    }
-                    c.draw_text(box_error.unwrap_or("把文件拖到程序坞右侧的收纳盒，看到蓝框后松开，文件就会移入。"),
-                        row(136.0), 14.0, TextWeight::Medium,
-                        if box_error.is_some() { Color::rgb_u8(218,67,55,1.0) } else { theme.text }, TextAlign::Left);
-                    c.draw_text("单击图标查看文件。移除收纳盒会保留文件夹和文件。", row(169.0),
-                        14.0, TextWeight::Normal, theme.text, TextAlign::Left);
-                    let title = format!("我的收纳盒  ·  {}", cfg.dock.custom_boxes.len());
-                    c.draw_text(&title, row(230.0), 16.0, TextWeight::SemiBold, theme.text, TextAlign::Left);
-                    let count = ((workspace.bottom() - y - 268.0) / 56.0).max(1.0) as usize;
-                    let skip = box_offset.min(cfg.dock.custom_boxes.len().saturating_sub(count));
-                    for (i, bx) in cfg.dock.custom_boxes.iter().rev().skip(skip).take(count).enumerate() {
-                        let r = RectF::new(card.x, y + 268.0 + i as f32 * 56.0, card.w, 50.0);
-                        draw_settings_card(c, r, 11.0, theme, 1.0);
-                        let label = RectF::new(x, r.y, r.w - 227.0, r.h);
-                        c.draw_text_ex(&bx.name, label, 15.0, TextWeight::SemiBold, theme.text, TextAlign::Left, false, true);
-                        for (dx, name, action) in [(192.0, "打开目录", AppAction::LaunchPath(bx.path.clone())),
-                            (96.0, "移除", AppAction::RemoveDockBox(bx.id.clone()))] {
-                            let btn = RectF::new(r.right() - dx, r.y + 7.0, 82.0, 36.0);
-                            c.fill_rounded_rect(btn, 8.0, theme.accent.with_alpha(0.08));
-                            c.draw_text(name, btn, 14.0, TextWeight::Medium, theme.text, TextAlign::Center);
-                            fb.hits.push((btn, SettingHit::Action(action)));
-                        }
-                    }
-                }
                 2 if dock_meters_tab => {
                     let meters = cfg.dock.meters;
                     let preview = RectF::new(content.x, fb.row_y, content.w, 122.0);
@@ -2586,15 +2388,8 @@ impl SettingsView {
                     }
                     fb.row_y += 53.0;
 
-                    let r = RectF::new(content.x, fb.row_y, 144.0, 34.0);
-                    c.fill_rounded_rect(r, 9.0, theme.accent);
-                    c.draw_text("＋ 新建收纳盒", r, 14.0, TextWeight::SemiBold, Color::rgba(1.0, 1.0, 1.0, 1.0), TextAlign::Center);
-                    fb.hits.push((r, SettingHit::Boxes));
-                    c.draw_text("也可以把已有文件夹直接拖到程序坞空白处", RectF::new(r.right()+12.0,r.y,content.w-158.0,r.h),
-                        14.0, TextWeight::Normal, theme.text, TextAlign::Left);
-
-                    // 6. Pinned Dock Apps Manager
-                    let py = r.bottom() + 12.0;
+                    // 5. Pinned Dock Apps Manager
+                    let py = fb.row_y;
                     let b_add = RectF::new(content.x, py, 136.0, 28.0);
                     let b_rec = RectF::new(content.x + 144.0, py, 152.0, 28.0);
                     draw_pill_button(c, b_add, "+ 固定本地应用...", false, hover_pos.is_some_and(|(x, y)| b_add.contains(x, y)), theme);
@@ -2840,11 +2635,50 @@ impl SettingsView {
                     );
                 }
                 4 => {
-                    fb.add_toggle("启用灵动岛 (Dynamic Island)", "顶部弹簧形变胶囊：媒体、专注钟、暂存架、隐私与快捷面板", cfg.island.enabled, "island.enabled");
+                    c.draw_text("常用", RectF::new(content.x, fb.row_y, content.w, 32.0), 16.0, TextWeight::Bold, theme.text, TextAlign::Left);
+                    fb.row_y += 36.0;
+                    fb.add_toggle("启用灵动岛", "顶部弹簧形变胶囊：媒体、专注钟、暂存架、隐私与快捷面板", cfg.island.enabled, "island.enabled");
                     fb.add_choices("灵动岛形态", &cfg.island.placement, "island.placement", &[("分翼悬浮", "split"), ("顶栏下方", "below"), ("顶部刘海", "notch")]);
+                    fb.add_toggle("悬停展开", "停留后展开，单击后保持打开", cfg.island.hover_expand, "island.hoverExpand");
                     fb.add_toggle("接管音量 / 亮度 OSD", "调节音量或亮度时由灵动岛平滑弹出指示条", cfg.island.takeover_osd, "island.takeoverOsd");
                     fb.add_toggle("屏蔽 Win10 原生黑框 OSD", "接管媒体键并隐藏系统左上角黑色音量框", cfg.osd.replace_native, "osd.replaceNative");
                     fb.add_toggle("自动匹配歌词", "灵动岛或媒体小组件显示歌曲时，向 LRCLIB 和网易云音乐查找歌词", cfg.island.auto_lyrics, "island.autoLyrics");
+                    c.draw_text("高级外观预览", RectF::new(content.x, fb.row_y, content.w, 36.0), 16.0, TextWeight::Bold, theme.text, TextAlign::Left);
+                    fb.row_y += 40.0;
+                    fb.add_choices("媒体宽度", &appearance.width.to_string(), "preview.width", &[("紧凑","252"),("标准","284"),("宽","320")]);
+                    fb.add_choices("展开圆角", &appearance.radius.to_string(), "preview.radius", &[("小","14"),("标准","24"),("大","34")]);
+                    fb.add_choices("动画速度", &appearance.speed.to_string(), "preview.speed", &[("慢","75"),("标准","100"),("快","125")]);
+                    fb.add_choices("减少动态效果", if appearance.reduced_motion {"yes"} else {"no"}, "preview.reduce", &[("开启","yes"),("关闭","no")]);
+                    let width = (appearance.width as f32).min(content.w - 12.0);
+                    let sample = RectF::new(content.cx() - width * 0.5, fb.row_y, width, 72.0);
+                    c.fill_rounded_rect(sample, appearance.radius as f32, Color::rgba(0.04,0.05,0.08,1.0));
+                    let summary = if appearance.reduced_motion { "减少动态效果".to_owned() }
+                        else { format!("动画速度 {}%", appearance.speed) };
+                    c.draw_text(&summary, sample, 14.0, TextWeight::Medium, Color::rgba(1.0,1.0,1.0,1.0), TextAlign::Center);
+                    fb.row_y += 82.0;
+                    let bw = ((content.w - 16.0) / 3.0).min(128.0);
+                    for (idx, (label,key)) in [("恢复默认","preview.defaults"),("取消","preview.cancel"),("应用外观","preview.apply")].iter().enumerate() {
+                        let r = RectF::new(content.right() - bw - (2-idx) as f32 * (bw+8.0),fb.row_y,bw,36.0);
+                        draw_pill_button(c,r,label,idx==2,hover_pos.is_some_and(|(x,y)| r.contains(x,y)),theme);
+                        fb.hits.push((r,SettingHit::Choice(key,String::new())));
+                    }
+                    fb.row_y += 44.0;
+                    let content_bottom = fb.row_y + quick_scroll + 56.0;
+                    quick_max_scroll = Self::quick_scroll_limit(content_bottom, workspace.bottom());
+                    if quick_max_scroll > 0.5 {
+                        let track = RectF::new(workspace.right() - 8.0, workspace.y + 8.0, 4.0, workspace.h - 16.0);
+                        c.fill_rounded_rect(track, 2.0, theme.text_muted.with_alpha(0.18));
+                        let thumb_h = (track.h * (workspace.h / content_bottom).clamp(0.15, 1.0)).max(24.0).min(track.h);
+                        let ty = track.y + (track.h - thumb_h) * (quick_scroll / quick_max_scroll).clamp(0.0, 1.0);
+                        let dragging = self.quick_scroll_drag.is_some();
+                        c.fill_rounded_rect(
+                            RectF::new(track.x, ty, track.w, thumb_h),
+                            2.0,
+                            theme.accent.with_alpha(if dragging { 0.95 } else { 0.75 }),
+                        );
+                        quick_scrollbar = Some((track.y, track.h, thumb_h));
+                    }
+                    quick_hit_end = fb.hits.len();
                 }
                 5 => {
                     fb.add_toggle("启用桌面独立小组件", "纯玻璃卡片无遮挡：右键任意小组件可改尺寸、换配色、编辑与锁定，拖动自动磁吸对齐", cfg.widgets.enabled, "widgets.enabled");
@@ -3836,7 +3670,6 @@ impl SettingsView {
             }
         }));
 
-        self.box_bounds = box_bounds;
         if let Some((x, y, h)) = ime_anchor {
             self.win.set_ime_caret(x * content_scale, y * content_scale, h * content_scale);
         } else {
@@ -3861,10 +3694,82 @@ impl SettingsView {
 
 #[cfg(test)]
 mod tests {
-    use super::SettingsView;
+    use super::*;
+
+    #[test]
+    #[ignore = "opens settings on a private desktop"]
+    fn isolated_appearance_editor() -> anyhow::Result<()> {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP};
+        let gpu = GpuDevice::new_with_mode(macdesk_gfx::device::RendererMode::Warp)?;
+        let mut cfg = MacDeskConfig::default();
+        let snap = AppSnapshot::default();
+        let mut view = SettingsView::new()?;
+        let original = cfg.island.appearance;
+        let mut actions = Vec::new();
+        view.open_tab(0);
+        view.search_focused = true;
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{WM_CHAR, WM_KEYDOWN};
+            let hwnd = view.win.hwnd();
+            for ch in "自动匹配歌词".chars() {
+                SendMessageW(hwnd,WM_CHAR,Some(WPARAM(ch as usize)),None);
+            }
+            SendMessageW(hwnd,WM_KEYDOWN,Some(WPARAM(13)),None);
+        }
+        view.handle_events(&mut cfg,&mut actions);
+        assert_eq!(view.active_tab,4);
+        assert!(!view.search_focused && view.search_query.is_empty());
+        view.win.set_bounds(0,0,860,640);
+        for (key, val) in [
+            ("preview.width","320"),("preview.cancel",""),("preview.width","252"),
+            ("preview.speed","125"),("preview.radius","34"),("preview.reduce","yes"),
+            ("preview.apply",""),("preview.defaults",""),("preview.cancel","")
+        ] {
+            view.render(&gpu,&cfg,&snap,&Theme::LIGHT,60.0);
+            view.quick_scroll = view.quick_max_scroll;
+            view.dirty = true;
+            view.render(&gpu,&cfg,&snap,&Theme::LIGHT,60.0);
+            let rect = view.hits.iter().find_map(|(r,h)| match h {
+                SettingHit::Choice(k,v) if *k == key && v == val => Some(*r),
+                _ => None,
+            }).expect("preview control");
+            assert!(view.quick_viewport().contains(rect.cx(),rect.cy()));
+            let px = |x: f32| (x * view.win.dpi_scale).round() as isize;
+            let point = LPARAM(px(rect.cx()) | (px(rect.cy()) << 16));
+            unsafe {
+                let hwnd = HWND(view.win.hwnd_isize() as *mut _);
+                SendMessageW(hwnd,WM_LBUTTONDOWN,Some(WPARAM(1)),Some(point));
+                SendMessageW(hwnd,WM_LBUTTONUP,None,Some(point));
+            }
+            view.handle_events(&mut cfg,&mut actions);
+            if key == "preview.cancel" { assert!(view.island_preview.is_none()); }
+            if key == "preview.defaults" { assert_eq!(view.island_preview,Some(original)); }
+            if key == "preview.width" {
+                assert_eq!(view.island_preview.unwrap().width.to_string(),val);
+                assert_eq!(cfg.island.appearance, original);
+            }
+        }
+        assert_eq!(actions.iter().filter(|a| matches!(a,AppAction::SaveConfig)).count(),1);
+        let persisted: MacDeskConfig = serde_json::from_str(&serde_json::to_string(&cfg)?)?;
+        let style = persisted.island.appearance;
+        assert_eq!((style.width,style.radius,style.speed,style.reduced_motion),(252,34,125,true));
+        for _ in 0..50 {
+            view.close();
+            assert!(!view.win.visible);
+            view.open_tab(4);
+            view.render(&gpu,&cfg,&snap,&Theme::DARK,60.0);
+            assert!(view.win.visible && !view.hits.is_empty());
+        }
+        view.close();
+        Ok(())
+    }
 
     #[test]
     fn settings_search_matches_names_and_subtitles_case_insensitively() {
+        for keyword in ["灵动岛", "动态效果", "自动匹配歌词", "Dynamic Island", "OSD"] {
+            assert!(SettingsView::search_matches(keyword).contains(&4));
+        }
         assert_eq!(SettingsView::search_matches("AI"), vec![6, 11]);
         assert_eq!(SettingsView::search_matches("诊断"), vec![9]);
         assert_eq!(SettingsView::search_matches("连锁启动"), vec![6]);

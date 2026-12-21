@@ -151,7 +151,8 @@ pub fn compute_item_magnification(
         DockHoverStyle::Lift => {
             let radius = base * 0.65;
             let factor = if dx < radius {
-                (1.0 - dx / radius) * prox
+                let t = 1.0 - dx / radius;
+                t * t * (3.0 - 2.0 * t) * prox
             } else {
                 0.0
             };
@@ -288,6 +289,18 @@ impl Spring {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn negative_origin_and_scaled_monitors_keep_coverage_local() {
+        for (x, y, scale) in [(-1920, 0, 100), (0, -1620, 150), (-2400, -1350, 125), (-3840, 0, 200)] {
+            let screen = ScreenRect { left:x, top:y, right:x+1920*scale/100, bottom:y+1080*scale/100 };
+            let local = evaluate_window_coverage(screen, true, screen, 32*scale/100, 90*scale/100, None);
+            assert!(local.touches_top_maximized && local.overlaps_dock);
+            let other = ScreenRect {left:0,top:0,right:1920,bottom:1080};
+            let away = evaluate_window_coverage(screen,true,other,32,90,None);
+            assert!(!away.touches_top_maximized && !away.overlaps_dock);
+        }
+    }
 
     #[test]
     fn gaussian_wave_magnification_peaks_under_cursor() {

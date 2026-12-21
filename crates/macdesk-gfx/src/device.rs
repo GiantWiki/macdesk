@@ -98,7 +98,7 @@ struct IconBitmapEntry {
 struct IconBitmapPool {
     entries: HashMap<String, IconBitmapEntry>,
     pinned_keys: HashSet<String>,
-    /// Launchpad catalog icon keys (lower-cased). Preloaded at boot and protected from
+    /// Launchpad catalog icon keys (lower-cased). Loaded on demand and protected from
     /// LRU eviction so opening Launchpad never has to re-extract/re-upload its grid.
     catalog_keys: HashSet<String>,
     clock: u64,
@@ -615,6 +615,10 @@ impl GpuDevice {
         }
     }
 
+    pub fn forget_bitmap(&self, key: &str) {
+        self.icon_bitmaps.lock().entries.remove(key);
+    }
+
     pub fn get_cached_bitmap(&self, key: &str) -> Option<ID2D1Bitmap1> {
         let mut pool = self.icon_bitmaps.lock();
         pool.clock = pool.clock.wrapping_add(1);
@@ -649,9 +653,9 @@ impl GpuDevice {
     }
 
     /// Uploads a minimized-window snapshot into a small dedicated LRU (kept apart from app icons).
-    pub fn put_window_preview(&self, hwnd: isize, width: u32, height: u32, pixels: &[u8]) -> bool {
-        if hwnd == 0 || width == 0 || height == 0 || pixels.len() < (width * height * 4) as usize {
-            return false;
+    pub fn create_preview_bitmap(&self, width: u32, height: u32, pixels: &[u8]) -> Option<ID2D1Bitmap1> {
+        if width == 0 || height == 0 || pixels.len() < (width * height * 4) as usize {
+            return None;
         }
         let props = D2D1_BITMAP_PROPERTIES1 {
             pixelFormat: D2D1_PIXEL_FORMAT {
@@ -668,8 +672,14 @@ impl GpuDevice {
             self.render_ctx
                 .CreateBitmap(sz, Some(pixels.as_ptr() as *const _), width * 4, &props)
         }) else {
-            return false;
+            return None;
         };
+        Some(bmp)
+    }
+
+    pub fn put_window_preview(&self, hwnd: isize, width: u32, height: u32, pixels: &[u8]) -> bool {
+        if hwnd == 0 { return false; }
+        let Some(bmp) = self.create_preview_bitmap(width, height, pixels) else { return false };
         let mut pool = self.window_previews.lock();
         let clock = pool.clock.wrapping_add(1);
         pool.clock = clock;
@@ -695,6 +705,10 @@ impl GpuDevice {
             *used = now;
             bmp.clone()
         })
+    }
+
+    pub fn forget_window_preview(&self, hwnd: isize) {
+        self.window_previews.lock().entries.remove(&hwnd);
     }
 
     pub fn clear_window_previews(&self) {

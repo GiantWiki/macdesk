@@ -100,12 +100,7 @@ fn http_download_to_file_mode(
     timeout_ms: i32,
     direct: bool,
 ) -> Result<u64> {
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = dest.with_extension(format!("part.{}", std::process::id()));
-    let result = (|| {
-        let mut file = File::create(&tmp)?;
+    write_download(dest, |file| {
         let mut total = 0u64;
         let status = http_stream_get_mode(
             url,
@@ -122,6 +117,18 @@ fn http_download_to_file_mode(
         if !(200..300).contains(&status) || total == 0 {
             return Err(anyhow!("下载失败 HTTP {status}（{total} 字节）"));
         }
+        Ok(total)
+    })
+}
+
+fn write_download(dest: &Path, write: impl FnOnce(&mut File) -> Result<u64>) -> Result<u64> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = dest.with_extension(format!("part.{}", std::process::id()));
+    let result = (|| {
+        let mut file = File::create(&tmp)?;
+        let total = write(&mut file)?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, dest)?;
@@ -131,6 +138,29 @@ fn http_download_to_file_mode(
         let _ = std::fs::remove_file(tmp);
     }
     result
+}
+
+#[test]
+fn disk_full_during_transfer_keeps_old_file_and_allows_retry() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("macdesk-disk-full-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let dest = dir.join("package.zip");
+    std::fs::write(&dest, b"previous")?;
+    let failed = write_download(&dest, |file| {
+        file.write_all(b"incomplete")?;
+        Err(std::io::Error::from_raw_os_error(112).into())
+    });
+    assert_eq!(failed.unwrap_err().downcast_ref::<std::io::Error>().unwrap().raw_os_error(), Some(112));
+    assert_eq!(std::fs::read(&dest)?, b"previous");
+    assert_eq!(std::fs::read_dir(&dir)?.count(), 1);
+    write_download(&dest, |file| {
+        file.write_all(b"complete")?;
+        Ok(8)
+    })?;
+    assert_eq!(std::fs::read(&dest)?, b"complete");
+    std::fs::remove_file(dest)?;
+    std::fs::remove_dir(dir)?;
+    Ok(())
 }
 
 fn is_loopback_host(host: &str) -> bool {

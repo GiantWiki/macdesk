@@ -380,6 +380,7 @@ impl MenuBarView {
                     x,
                     y,
                     button: MouseButton::Left,
+                    ..
                 } => {
                     if let Some(hit) = self.hits.iter().find(|h| h.rect.contains(x, y)) {
                         actions.push(hit.action.clone());
@@ -398,6 +399,7 @@ impl MenuBarView {
                     x,
                     y,
                     button: MouseButton::Right,
+                    ..
                 } => {
                     self.tray_right_down = self.right_hits.iter().find_map(|hit| match &hit.action {
                         AppAction::TrayClick { item, right_click: true } if hit.rect.contains(x, y) => Some(item.id.clone()),

@@ -1,6 +1,6 @@
 [package]
 name = "macdesk-trayhook"
-version = "1.8.4"
+version = "1.8.5"
 edition = "2021"
 authors = ["ibi6"]
 license = "MIT"

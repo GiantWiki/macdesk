@@ -409,7 +409,7 @@ struct ContainerAcc {
     instance_ids: Vec<String>,
 }
 
-fn query_bluetooth_pnp_batteries() -> Vec<PeripheralBattery> {
+fn query_bluetooth_pnp_batteries(headphones: &mut Vec<(String, String)>) -> Vec<PeripheralBattery> {
     let mut containers: HashMap<String, ContainerAcc> = HashMap::new();
 
     for enumerator in ["BTHENUM", "BTHLE", "BTHLEDEVICE"] {
@@ -477,15 +477,17 @@ fn query_bluetooth_pnp_batteries() -> Vec<PeripheralBattery> {
 
     let mut out = Vec::new();
     for (cid, acc) in containers {
-        let Some(percent) = acc.battery else {
-            continue;
-        };
+        if acc.battery.is_none() && !acc.connected { continue; }
         let name = if acc.best_name.is_empty() {
             "蓝牙设备".to_string()
         } else {
             acc.best_name
         };
         let kind = classify_peripheral_kind(acc.cod, &acc.classes, &acc.instance_ids, &name);
+        if acc.connected && kind == PeripheralKind::Headphones {
+            headphones.push((format!("bt:{cid}"), name.clone()));
+        }
+        let Some(percent) = acc.battery else { continue };
         out.push(PeripheralBattery {
             id: format!("bt:{cid}"),
             name,
@@ -575,7 +577,13 @@ fn query_xinput_gamepad_batteries() -> Vec<PeripheralBattery> {
 /// Service via Windows PnP cache, mainstream 2.4G USB HID mice/keyboards/gamepads, and wireless
 /// XInput gamepads) with shared non-blocking handles and sleep-resilient caching.
 pub fn query_peripheral_batteries() -> Vec<PeripheralBattery> {
-    let mut all = query_bluetooth_pnp_batteries();
+    query_peripheral_snapshot().0
+}
+
+/// Some connected headsets expose no battery service. Keep them out of the battery list.
+pub fn query_peripheral_snapshot() -> (Vec<PeripheralBattery>, Vec<(String, String)>) {
+    let mut headphones = Vec::new();
+    let mut all = query_bluetooth_pnp_batteries(&mut headphones);
     all.extend(query_xinput_gamepad_batteries());
     let existing_names: std::collections::HashSet<String> = all
         .iter()
@@ -594,7 +602,8 @@ pub fn query_peripheral_batteries() -> Vec<PeripheralBattery> {
             .then_with(|| a.percent.cmp(&b.percent))
             .then_with(|| a.name.cmp(&b.name))
     });
-    all
+    headphones.sort();
+    (all, headphones)
 }
 
 #[cfg(test)]

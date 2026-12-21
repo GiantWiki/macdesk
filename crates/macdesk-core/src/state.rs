@@ -41,7 +41,6 @@ pub enum DockEntryKind {
     Finder,
     Launchpad,
     App,
-    FolderBox,
     Downloads,
     Trash,
     Settings,
@@ -58,6 +57,7 @@ pub enum MediaKind {
 
 #[derive(Debug, Clone, Default)]
 pub struct MediaState {
+    pub seekable: bool,
     pub active: bool,
     pub playing: bool,
     pub kind: MediaKind,

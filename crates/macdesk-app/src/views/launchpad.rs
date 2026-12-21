@@ -123,6 +123,18 @@ pub(super) fn search<'a>(
     ranked.into_iter().map(|(_, app)| app).collect()
 }
 
+/// Use the same filtering and order as the default grid, without truncating search results.
+pub(crate) fn warm_catalog_keys(catalog: &[AppCatalogItem], config: &LaunchpadConfig) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    search(catalog, config, None, "")
+        .into_iter()
+        .take(PAGE_SIZE * 2)
+        .map(|app| app.icon_key.as_str())
+        .filter(|key| !key.is_empty() && seen.insert(*key))
+        .map(str::to_owned)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,6 +146,25 @@ mod tests {
             path: path.to_owned(),
             icon_key: String::new(),
         }
+    }
+
+    #[test]
+    fn warmup_matches_visible_pages_and_keeps_later_apps_searchable() {
+        let mut apps: Vec<_> = (0..80).map(|n| {
+            let path = format!("app{n}.exe");
+            let mut item = app(&path, &path);
+            item.icon_key = path;
+            item
+        }).collect();
+        let mut config = LaunchpadConfig::default();
+        config.hidden_apps.push("APP0.exe".into());
+        apps[3].icon_key = "app2.exe".into();
+        apps[4].icon_key.clear();
+        let keys = warm_catalog_keys(&apps, &config);
+        assert_eq!(keys.len(), 2 * PAGE_SIZE - 2);
+        assert_eq!(keys[0], "app1.exe");
+        assert_eq!(keys.last().unwrap(), "app48.exe");
+        assert_eq!(search(&apps, &config, None, "app79")[0].path, "app79.exe");
     }
 
     #[test]

@@ -45,12 +45,6 @@ pub enum ActivePopover {
     Battery { anchor_x: f32 },
     AiQuota { anchor_x: f32 },
     Downloads { anchor_x: f32 },
-    FolderBox {
-        title: String,
-        path: String,
-        anchor_x: f32,
-        items: Vec<(String, bool)>,
-    },
     PowerMenu { centered: bool },
     AppMenu { anchor_x: f32, entry: DockAppEntry },
     DockContextMenu {
@@ -216,13 +210,7 @@ impl PopoverHost {
     }
 
     pub fn toggle_on_dock_monitor(&mut self, next: ActivePopover, monitor: Option<(ScreenRect, i32)>) {
-        let same_kind = match (&self.active, &next) {
-            (
-                ActivePopover::FolderBox { path: p1, .. },
-                ActivePopover::FolderBox { path: p2, .. },
-            ) => p1.eq_ignore_ascii_case(p2),
-            _ => std::mem::discriminant(&self.active) == std::mem::discriminant(&next),
-        };
+        let same_kind = std::mem::discriminant(&self.active) == std::mem::discriminant(&next);
         if same_kind && self.dock_monitor == monitor
             && !matches!(
                 next,
@@ -291,15 +279,6 @@ impl PopoverHost {
         self.dock_preview_hide_at = None;
         self.win.hide_and_release();
         self.dirty = false;
-    }
-
-    pub fn update_folder_box(&mut self, loaded_path: &str, entries: Vec<(String, bool)>) {
-        if let ActivePopover::FolderBox { path, items, .. } = &mut self.active {
-            if path.eq_ignore_ascii_case(loaded_path) {
-                *items = entries;
-                self.dirty = true;
-            }
-        }
     }
 
     pub fn update_screen_metrics(&mut self, screen_w: i32, screen_h: i32) {
@@ -674,6 +653,7 @@ impl PopoverHost {
                     x,
                     y,
                     button: MouseButton::Right,
+                    ..
                 } => {
                     if matches!(self.active, ActivePopover::Tray { .. }) {
                         self.tray_right_down = self.right_hits.iter().find_map(|hit| {
@@ -705,6 +685,7 @@ impl PopoverHost {
                     x,
                     y,
                     button: MouseButton::Left,
+                    ..
                 } => {
                     if let Some(r) = self.vol_slider {
                         if r.inset(-8.0, -7.0).contains(x, y) {
@@ -870,15 +851,20 @@ impl PopoverHost {
                     }
 
                     if !e.exe_path.is_empty() {
+                        if !e.running {
+                            rows.push(CtxRow::Item {
+                                label: "打开".into(),
+                                danger: false,
+                                active_dot: false,
+                                action: AppAction::LaunchPath(e.exe_path.clone()),
+                            });
+                        }
+                        // A tray-only client may have no windows or running indicator.
                         rows.push(CtxRow::Item {
-                            label: if e.running {
-                                "新建窗口 / 打开".into()
-                            } else {
-                                "打开".into()
-                            },
+                            label: "新建窗口".into(),
                             danger: false,
                             active_dot: false,
-                            action: AppAction::LaunchPath(e.exe_path.clone()),
+                            action: AppAction::LaunchNewInstance(e.exe_path.clone()),
                         });
                     }
 
@@ -1029,45 +1015,6 @@ impl PopoverHost {
                         action: AppAction::OpenSettings(2),
                     });
                 }
-                DockEntryKind::FolderBox => {
-                    let box_id = e.uid.strip_prefix("box:").unwrap_or(&e.uid).to_string();
-                    rows.push(CtxRow::Header(format!("收纳盒 · {}", e.name)));
-                    rows.push(CtxRow::Item {
-                        label: "展开收纳盒".into(),
-                        danger: false,
-                        active_dot: false,
-                        action: AppAction::ToggleFolderBox {
-                            title: e.name.clone(),
-                            path: e.exe_path.clone(),
-                            anchor_x: 0.0,
-                        },
-                    });
-                    rows.push(CtxRow::Item {
-                        label: "在资源管理器打开目录".into(),
-                        danger: false,
-                        active_dot: false,
-                        action: AppAction::LaunchPath(e.exe_path.clone()),
-                    });
-                    rows.push(CtxRow::Item {
-                        label: "新建收纳盒…".into(),
-                        danger: false,
-                        active_dot: false,
-                        action: AppAction::NewDockBox,
-                    });
-                    rows.push(CtxRow::Item {
-                        label: "使用已有文件夹…".into(),
-                        danger: false,
-                        active_dot: false,
-                        action: AppAction::PickFolderBoxForDock,
-                    });
-                    rows.push(CtxRow::Divider);
-                    rows.push(CtxRow::Item {
-                        label: "移除此收纳盒".into(),
-                        danger: true,
-                        active_dot: false,
-                        action: AppAction::RemoveDockBox(box_id),
-                    });
-                }
                 DockEntryKind::Downloads => {
                     rows.push(CtxRow::Header("最近下载".into()));
                     rows.push(CtxRow::Item {
@@ -1083,18 +1030,6 @@ impl PopoverHost {
                         action: AppAction::OpenDownloadsFolder,
                     });
                     rows.push(CtxRow::Divider);
-                    rows.push(CtxRow::Item {
-                        label: "新建收纳盒…".into(),
-                        danger: false,
-                        active_dot: false,
-                        action: AppAction::NewDockBox,
-                    });
-                    rows.push(CtxRow::Item {
-                        label: "使用已有文件夹…".into(),
-                        danger: false,
-                        active_dot: false,
-                        action: AppAction::PickFolderBoxForDock,
-                    });
                     rows.push(CtxRow::Item {
                         label: "隐藏「下载」图标".into(),
                         danger: false,
@@ -1226,18 +1161,6 @@ impl PopoverHost {
                     danger: false,
                     active_dot: false,
                     action: AppAction::PickCustomAppForDock,
-                });
-                rows.push(CtxRow::Item {
-                    label: "新建收纳盒…".into(),
-                    danger: false,
-                    active_dot: false,
-                    action: AppAction::NewDockBox,
-                });
-                rows.push(CtxRow::Item {
-                    label: "使用已有文件夹…".into(),
-                    danger: false,
-                    active_dot: false,
-                    action: AppAction::PickFolderBoxForDock,
                 });
                 let cur_glass = macdesk_gfx::GlassStyle::from_config_str(&cfg.glass_style);
                 let next_glass = cur_glass.next();
@@ -1390,18 +1313,6 @@ impl PopoverHost {
                 let h = 344;
                 let ax = if self.dock_monitor.is_none() && *anchor_x <= 1.0 {
                     log_screen_w * 0.72
-                } else {
-                    *anchor_x
-                };
-                (w, h, anchor_px(ax, w), bottom_py(h, 90.0))
-            }
-            ActivePopover::FolderBox { anchor_x, items, .. } => {
-                let w = 340;
-                // 收纳盒一页最多 12 项：原来只显示 8 项，目录稍大就"看不到后面的东西"。
-                let rows = items.len().clamp(2, 12) as i32;
-                let h = (rows * 36 + 78).clamp(186, 528);
-                let ax = if self.dock_monitor.is_none() && *anchor_x <= 1.0 {
-                    log_screen_w * 0.74
                 } else {
                     *anchor_x
                 };
@@ -3021,97 +2932,6 @@ impl PopoverHost {
                         });
                     }
                 }
-                ActivePopover::FolderBox { title, path, items, .. } => {
-                    let inner = panel.inset(14.0, 14.0);
-                    // 标题带上条目数，一眼就知道这个文件夹里有多少东西（最多列出 12 项）。
-                    let head = if items.is_empty() {
-                        title.clone()
-                    } else {
-                        format!("{title} · {} 项", items.len())
-                    };
-                    c.draw_text_ex(
-                        &head,
-                        RectF::new(inner.x, inner.y, inner.w - 92.0, 22.0),
-                        14.5,
-                        TextWeight::Bold,
-                        theme.text,
-                        TextAlign::Left,
-                        false,
-                        true,
-                    );
-                    let open_dir = RectF::new(inner.right() - 82.0, inner.y - 1.0, 82.0, 24.0);
-                    draw_pill_button(
-                        c,
-                        open_dir,
-                        "打开目录",
-                        false,
-                        hover_pos.is_some_and(|(x, y)| open_dir.contains(x, y)),
-                        theme,
-                    );
-                    hits.push(Hit {
-                        rect: open_dir,
-                        action: AppAction::LaunchPath(path.clone()),
-                    });
-
-                    if items.is_empty() {
-                        c.draw_text(
-                            "该收纳盒目录当前为空",
-                            RectF::new(inner.x, inner.y + 44.0, inner.w, 60.0),
-                            12.0,
-                            TextWeight::Normal,
-                            theme.text_muted,
-                            TextAlign::Center,
-                        );
-                    } else {
-                        for (idx, (p, is_dir)) in items.iter().take(12).enumerate() {
-                            let is_dir = *is_dir;
-                            let row = RectF::new(inner.x, inner.y + 34.0 + idx as f32 * 36.0, inner.w, 32.0);
-                            let hov = hover_pos.is_some_and(|(x, y)| row.contains(x, y));
-                            c.fill_rounded_rect(
-                                row,
-                                9.0,
-                                if hov { theme.surface_card_hover } else { theme.surface_card },
-                            );
-                            let badge = RectF::new(row.x + 8.0, row.cy() - 9.0, 28.0, 18.0);
-                            c.fill_rounded_rect(
-                                badge,
-                                5.0,
-                                if is_dir {
-                                    theme.accent.with_alpha(0.18)
-                                } else {
-                                    theme.purple.with_alpha(0.16)
-                                },
-                            );
-                            c.draw_text(
-                                if is_dir { "夹" } else { "件" },
-                                badge,
-                                9.8,
-                                TextWeight::Bold,
-                                if is_dir { theme.accent } else { theme.purple },
-                                TextAlign::Center,
-                            );
-                            let name = Path::new(p).file_name().and_then(|s| s.to_str()).unwrap_or(p);
-                            c.draw_text_ex(
-                                name,
-                                RectF::new(badge.right() + 8.0, row.y, row.w - 48.0, row.h),
-                                11.8,
-                                TextWeight::Medium,
-                                theme.text,
-                                TextAlign::Left,
-                                false,
-                                true,
-                            );
-                            hits.push(Hit {
-                                rect: row,
-                                action: AppAction::LaunchPath(p.clone()),
-                            });
-                            right_hits.push(Hit {
-                                rect: row,
-                                action: AppAction::ShowInFolder(p.clone()),
-                            });
-                        }
-                    }
-                }
                 ActivePopover::PowerMenu { .. } => {
                     let inner = panel.inset(16.0, 15.0);
                     let now = Local::now();
@@ -3881,8 +3701,8 @@ impl PopoverHost {
                                         c.stroke_rounded_rect(dst, 6.0, theme.glass_border.with_alpha(0.55), 1.0);
                                     }
                                 } else {
-                                    c.draw_text("正在准备最小化前预览…",
-                                        thumb_inner, 11.0, TextWeight::Medium, theme.text_muted, TextAlign::Center);
+                                    c.draw_text("窗口已最小化，点击恢复",
+                                        thumb_inner, 14.0, TextWeight::Medium, theme.text, TextAlign::Center);
                                     if source.is_some_and(supports_minimized_dwm_thumbnail) {
                                         thumb_slots.push((*hwnd, thumb_rect));
                                     }
@@ -4211,6 +4031,7 @@ fn action_closes_popover(act: &AppAction) -> bool {
         act,
         AppAction::FocusWindow(_)
             | AppAction::LaunchPath(_)
+            | AppAction::LaunchNewInstance(_)
             | AppAction::ShowInFolder(_)
             | AppAction::OpenSettings(_)
             | AppAction::OpenSettingsLast
@@ -4236,15 +4057,11 @@ fn action_closes_popover(act: &AppAction) -> bool {
             | AppAction::HideAppFromDock(_)
             | AppAction::PinFileToDock(_)
             | AppAction::PickCustomAppForDock
-            | AppAction::NewDockBox
-            | AppAction::PickFolderBoxForDock
             | AppAction::RestoreRecommendedPins
             | AppAction::MinimizeAllWindows(_)
             | AppAction::CloseAllWindows(_)
             | AppAction::ToggleDockAutoHide
             | AppAction::ToggleDockSystemIcon(_)
-            | AppAction::ToggleFolderBox { .. }
-            | AppAction::RemoveDockBox(_)
             | AppAction::ToggleTaskbarTemp
             | AppAction::ToggleGlassStyle
             | AppAction::ToggleAppCompatibility(_)
@@ -4259,6 +4076,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dock_new_window_is_explicit_even_for_tray_only_apps() {
+        let mut entry = DockAppEntry {
+            uid: "chat".into(), name: "微信".into(), exe_path: "微信.lnk".into(),
+            icon_key: String::new(), pinned: true, running: true, active: false,
+            windows: Vec::new(), kind: DockEntryKind::App,
+        };
+        for running in [true, false] {
+            entry.running = running;
+            let rows = PopoverHost::build_dock_context_rows(Some(&entry), &MacDeskConfig::default());
+            assert_eq!(rows.iter().filter(|row| matches!(row, CtxRow::Item {
+                action: AppAction::LaunchNewInstance(path), ..
+            } if path == "微信.lnk")).count(), 1);
+        }
+        assert!(action_closes_popover(&AppAction::LaunchNewInstance(entry.exe_path)));
+    }
+
+    #[test]
     fn dock_context_rows_dismiss_the_menu_immediately() {
         for act in [
             AppAction::LaunchSystemTool("taskmgr"),
@@ -4268,12 +4102,6 @@ mod tests {
             AppAction::OpenSettings(0),
             AppAction::OpenFinder,
             AppAction::OpenRecycleBin,
-            AppAction::ToggleFolderBox {
-                title: "收纳盒".into(),
-                path: "C:\\Temp".into(),
-                anchor_x: 0.0,
-            },
-            AppAction::RemoveDockBox("box-1".into()),
             AppAction::ToggleDockSystemIcon("trash"),
             AppAction::ToggleTaskbarTemp,
         ] {

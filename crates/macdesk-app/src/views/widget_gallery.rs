@@ -306,6 +306,7 @@ impl WidgetGalleryView {
                     x,
                     y,
                     button: MouseButton::Left,
+                    ..
                 } => {
                     if let Some((_, hit)) = self.hits.iter().find(|(r, _)| r.contains(x, y)).cloned()
                     {
@@ -534,6 +535,41 @@ impl WidgetGalleryView {
 #[cfg(test)]
 mod content_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "isolated WARP rendering and repeated gallery opens"]
+    fn gallery_and_scaled_widget_frames() -> anyhow::Result<()> {
+        let gpu = GpuDevice::new_with_mode(macdesk_gfx::device::RendererMode::Warp)?;
+        let cfg = MacDeskConfig::default();
+        let snap = AppSnapshot::default();
+        let mut view = WidgetGalleryView::new(1920,1080)?;
+        for i in 0..50 {
+            view.selected = i % GALLERY.len();
+            view.open_gallery();
+            view.render(&gpu,&cfg,&snap,&Theme::LIGHT);
+            assert!(view.win.visible && !view.hits.is_empty());
+            view.close();
+            assert!(!view.win.visible);
+        }
+        view.win.set_bounds(0,0,1450,360);
+        view.win.show();
+        for scale in [1.0,1.5,2.0] {
+            for theme in [&Theme::LIGHT,&Theme::DARK] {
+                view.win.render(&gpu, |canvas| {
+                    canvas.draw_scaled(scale,|c| {
+                        c.fill_rounded_rect(RectF::new(0.,0.,720.,172.),0.,theme.surface_card);
+                        for (kind,x,width) in [("clock",8.,164.),("weather",184.,164.),("stats",360.,340.)] {
+                            let item = WidgetItemConfig { kind:kind.into(), ..Default::default() };
+                            render_widget_card(c,&item,RectF::new(x,8.,width,154.),&snap,theme,true,None,&mut vec![]);
+                        }
+                    });
+                    crate::views::island::capture_test_frame(canvas);
+                })?;
+            }
+        }
+        view.close();
+        Ok(())
+    }
 
     #[test]
     fn countdown_preview_and_creation_use_next_new_year() {

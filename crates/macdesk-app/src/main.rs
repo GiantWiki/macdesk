@@ -1,7 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod actions;
-mod dock_boxes;
+mod shell_batch;
 mod test_run;
 mod text_caret;
 mod updater_flow;
@@ -45,6 +45,7 @@ use macdesk_win32::keyhook::{
     configure_hotkeys, reset_hook_state, set_fullscreen_bypass, set_native_compatibility_bypass, set_hotkey_wake_target,
     show_desktop_burst_active, spawn_keyboard_hook_thread, stop_keyboard_hook_thread, HotkeyEvent,
 };
+use macdesk_win32::launch::LaunchMode;
 use macdesk_win32::net_stats::{query_self_telemetry, reclaim_idle_working_set, ProcessTelemetry};
 use macdesk_win32::osd_suppress::{
     restart_osd_hook_for_explorer, set_taskbar_guard_hidden, stop_osd_hook_thread,
@@ -480,6 +481,7 @@ fn wrap_actions_on_monitor(actions: &mut [AppAction], monitor: ScreenRect, botto
         let window_action = matches!(
             action,
             AppAction::LaunchPath(_)
+                | AppAction::LaunchNewInstance(_)
                 | AppAction::OpenFinder
                 | AppAction::OpenDownloadsFolder
                 | AppAction::FocusWindow(_)
@@ -504,6 +506,13 @@ const GPU_TRIM_MIN_INTERVAL: Duration = Duration::from_secs(10);
 const LOW_MEMORY_IDLE_DELAY: Duration = Duration::from_secs(20);
 const LOW_MEMORY_RECLAIM_INTERVAL: Duration = Duration::from_secs(90);
 const LOW_MEMORY_WORKING_SET_MIB: f32 = 36.0;
+
+fn shared_shell_icon(key: &str, cfg: &MacDeskConfig, snap: &AppSnapshot) -> bool {
+    key.starts_with("win11:") || key.starts_with("sys:")
+        || cfg.pins.iter().any(|pin| pin.path.eq_ignore_ascii_case(key))
+        || snap.windows.iter().any(|window| window.exe_path.eq_ignore_ascii_case(key))
+        || snap.tray_items.iter().any(|item| item.icon_key == key || item.exe_path.eq_ignore_ascii_case(key))
+}
 
 fn gpu_trim_deadline(
     pending: bool,
@@ -630,6 +639,9 @@ fn run() -> anyhow::Result<()> {
     let _main_com_guard = MainComGuard(com_initialized);
 
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 2 && args[1] == shell_batch::ARG {
+        return shell_batch::serve();
+    }
     let test_run = test_run::TestRun::parse(&args[1..])?;
     let smoke_test_secs = test_run.smoke_secs;
     let bench_dock = test_run.bench_dock;
@@ -667,6 +679,9 @@ fn run() -> anyhow::Result<()> {
         return Ok(());
     };
 
+    if is_test_run {
+        macdesk_win32::wallpapers::isolate_wallpapers(&data_dir)?;
+    }
     let mut cfg_store = ConfigStore::load_from(data_dir)?;
     let open_settings_on_start = explicit_settings
         || (!desktop_test
@@ -923,11 +938,7 @@ fn run() -> anyhow::Result<()> {
         win11_icons_requested = true;
         bg.send(WorkerCommand::ExtractWin11Icons(win11_icon_kinds()));
     }
-    // Pre-scan the Start Menu catalog and warm every Launchpad icon at boot so the first
-    // open never waits on Shell icon extraction. Skipped in isolated test runs.
-    if !is_test_run {
-        bg.send(WorkerCommand::LoadCatalog);
-    }
+    // Shell discovery starts on first use. Only Launchpad requests decoded icons.
     if !cfg_store.data.tray.pinned_apps.is_empty() && !is_test_run {
         bg.send(WorkerCommand::LoadTray);
     }
@@ -963,11 +974,12 @@ fn run() -> anyhow::Result<()> {
     // come back to the main loop instead of being opened from the worker.
     let (focus_blocked_tx, focus_blocked_rx) = unbounded::<()>();
 
+    let mut wallpaper_page_visible = false;
+    let mut catalog_page_visible = false;
+    let mut catalog_textures = HashSet::<String>::new();
     let open_settings = |settings: &mut SettingsView, tab: usize| {
         logger.debug("ui", format!("打开/置顶偏好设置 (tab={tab})"));
         settings.open_tab(tab);
-        bg.send(WorkerCommand::LoadCatalog);
-        bg.send(WorkerCommand::LoadWallpapers);
         bg.send(WorkerCommand::LoadLogs);
     };
     if open_settings_on_start {
@@ -1107,7 +1119,7 @@ fn run() -> anyhow::Result<()> {
     let mut was_heavy_open = false;
     let mut prev_stage_open = false;
     let mut last_stage_stats_paint = Instant::now() - Duration::from_secs(10);
-    let mut trim_pending = false;
+    let mut trim_pending = true;
     let mut last_trim_at = None;
     let mut reclaim_pending = low_memory;
     let mut last_memory_reclaim_at: Option<Instant> = None;
@@ -1125,9 +1137,18 @@ fn run() -> anyhow::Result<()> {
     let mut smoke_baseline: Option<(Instant, ProcessTelemetry)> = None;
     let mut bench_done = false;
     let mut preview_uploads = 0u64;
+    let mut preview_upload_us = 0u64;
+    let mut preview_discarded = 0u64;
     let mut has_preview_textures = false;
+    let mut stage_preview_monitors = 0;
     let mut lyrics_lookup_in_flight = None;
     let mut media_track_generation = 0u64;
+    let mut last_played: Option<(String, String)> = None;
+    let mut cover_generation = 0u64;
+    let mut cover_requested = None;
+    let mut cover_busy = false;
+    let mut connected_headsets: Option<Vec<(String, String)>> = None;
+    let mut last_output = String::new();
     let boot_at = Instant::now();
     let mut update_checks = CheckSchedule::new(boot_at);
     let mut vol_override_until: Option<Instant> = None;
@@ -1298,6 +1319,9 @@ fn run() -> anyhow::Result<()> {
                             for &(hwnd, _, _) in hwnds.iter().take(5) {
                                 let minimized = s.windows.iter().any(|w| w.hwnd == hwnd && w.minimized);
                                 let was_minimized = snap.windows.iter().any(|w| w.hwnd == hwnd && w.minimized);
+                                if was_minimized && !minimized {
+                                    gpu.forget_window_preview(hwnd);
+                                }
                                 if minimized && !was_minimized {
                                     bg.send(WorkerCommand::RequestWindowPreview(hwnd));
                                 }
@@ -1421,7 +1445,32 @@ fn run() -> anyhow::Result<()> {
                         settings.dirty = true;
                     }
                 }
-                WorkerEvent::PeripheralsUpdated(devs) => {
+                WorkerEvent::OutputChanged(id, name) => {
+                    if id != last_output && !id.is_empty() && !name.is_empty() {
+                        last_output = id;
+                        if !session_locked && !snap.shell_suspended() && cfg_store.data.island.enabled {
+                            island.show_output(&name);
+                        }
+                    }
+                }
+                WorkerEvent::CoverReady(id, pixels) => {
+                    cover_busy = false;
+                    if id == cover_generation {
+                        island.set_cover(pixels);
+                    }
+                }
+                WorkerEvent::PeripheralsUpdated(devs, headphones) => {
+                    if let Some(previous) = &connected_headsets {
+                        if !session_locked && !snap.shell_suspended() && cfg_store.data.island.enabled {
+                            for (id, name) in &headphones {
+                                if !previous.iter().any(|(old, _)| old == id) {
+                                    let charge = devs.iter().find(|d| d.id == *id).map(|d| d.percent);
+                                    island.show_headphones(name, charge);
+                                }
+                            }
+                        }
+                    }
+                    connected_headsets = Some(headphones);
                     // Clear alert memory once a device disconnects or recharges above 25%
                     let still_low_or_cool: HashSet<String> = devs
                         .iter()
@@ -1492,6 +1541,12 @@ fn run() -> anyhow::Result<()> {
                         popovers.dirty = true;
                     }
                 }
+                WorkerEvent::SeekCompleted(track, accepted) => {
+                    if track == media_track(&snap.media) {
+                        if !accepted { logger.debug("media", "播放器拒绝跳转，保持实际播放进度"); }
+                        island.mark_state_dirty();
+                    }
+                }
                 WorkerEvent::MediaUpdated(m) => {
                     let m = *m;
                     let track_changed = m.title != snap.media.title || m.artist != snap.media.artist
@@ -1505,6 +1560,26 @@ fn run() -> anyhow::Result<()> {
                     }
                     let summary_changed = track_changed || m.active != snap.media.active
                         || m.playing != snap.media.playing;
+                    if track_changed {
+                        cover_generation = cover_generation.wrapping_add(1);
+                        gpu.forget_bitmap("island:previous");
+                        gpu.forget_bitmap("island:cover");
+                        if m.title != snap.media.title || m.app_name != snap.media.app_name {
+                            island.clear_track_banner();
+                        }
+                    }
+                    // SMTC can publish an empty or paused track between two songs.
+                    if m.active && m.playing && !m.title.trim().is_empty()
+                        && !last_played.as_ref().is_some_and(|(app, title)| app == &m.app_name && title == &m.title)
+                    {
+                        if last_played.is_some() && !session_locked && !snap.shell_suspended()
+                            && cfg_store.data.island.enabled && cfg_store.data.island.modules.media.enabled
+                            && cfg_store.data.island.modules.media.display == "compact"
+                        {
+                            island.show_track(&m.title);
+                        }
+                        last_played = Some((m.app_name.clone(), m.title.clone()));
+                    }
                     snap.media = m;
                     island.media_updated(track_changed, summary_changed);
                     if summary_changed {
@@ -1685,9 +1760,6 @@ fn run() -> anyhow::Result<()> {
                     if stage_any_open(&stage_wall, &secondary_stage_walls) && top_changed {
                         mark_stage_walls_dirty(&mut stage_wall, &mut secondary_stage_walls);
                     }
-                }
-                WorkerEvent::FolderBoxLoaded { path, entries } => {
-                    popovers.update_folder_box(&path, entries);
                 }
                 WorkerEvent::RecommendedPinsReady(recs) => {
                     // Upgrade legacy cmd.exe pin to Windows Terminal if wt.exe is present
@@ -1871,6 +1943,12 @@ fn run() -> anyhow::Result<()> {
                     }
                 }
                 WorkerEvent::IconReady(path, bmp) => {
+                    if snap.catalog.iter().any(|item| item.icon_key == path) {
+                        catalog_textures.insert(path.clone());
+                        if overlays.active != ActiveOverlay::Launchpad {
+                            trim_pending = true;
+                        }
+                    }
                     gpu.get_or_upload_bgra(&path, bmp.width, bmp.height, &bmp.pixels);
                     let evicted = gpu.drain_evicted_icon_keys();
                     if !evicted.is_empty() {
@@ -1934,15 +2012,37 @@ fn run() -> anyhow::Result<()> {
                     }
                 }
                 WorkerEvent::WindowPreviewReady { hwnd, bmp } => {
-                    if cfg_store.data.dock.minimized_preview
-                        && matches!(&popovers.active, ActivePopover::DockPreview { hwnds, .. }
-                            if hwnds.iter().any(|item| item.0 == hwnd))
-                        && snap.windows.iter().any(|w| w.hwnd == hwnd && w.minimized)
-                        && gpu.put_window_preview(hwnd, bmp.width, bmp.height, &bmp.pixels)
+                    let upload_start = Instant::now();
+                    let dock_wants = matches!(&popovers.active, ActivePopover::DockPreview { hwnds, .. }
+                        if hwnds.iter().any(|item| item.0 == hwnd));
+                    let pid = snap.windows.iter().find(|w| w.hwnd == hwnd && w.minimized).map_or(0, |w| w.pid);
+                    let stage_wants = stage_wall.wants_preview(hwnd, pid)
+                        || secondary_stage_walls.iter().any(|wall| wall.wants_preview(hwnd, pid));
+                    let mut uploaded = false;
+                    if !session_locked && !snap.shell_suspended() && cfg_store.data.dock.minimized_preview
+                        && (dock_wants || stage_wants) && macdesk_win32::windows::window_belongs_to_process(hwnd, pid)
+                        && macdesk_win32::windows::is_window_minimized(hwnd) && bg.current_preview(hwnd, &bmp)
                     {
+                        if dock_wants && gpu.put_window_preview(hwnd, bmp.width, bmp.height, &bmp.pixels) {
+                            has_preview_textures = true;
+                            popovers.dirty = true;
+                            uploaded = true;
+                        }
+                        if stage_wants {
+                            if let Some(bitmap) = gpu.create_preview_bitmap(bmp.width, bmp.height, &bmp.pixels) {
+                                stage_wall.receive_preview(hwnd, pid, &bitmap);
+                                for wall in &mut secondary_stage_walls {
+                                    wall.receive_preview(hwnd, pid, &bitmap);
+                                }
+                                uploaded = true;
+                            }
+                        }
+                    }
+                    if uploaded {
                         preview_uploads += 1;
-                        has_preview_textures = true;
-                        popovers.dirty = true;
+                        preview_upload_us += upload_start.elapsed().as_micros() as u64;
+                    } else {
+                        preview_discarded += 1;
                     }
                 }
                 WorkerEvent::RecycleCountUpdated(count) => {
@@ -1952,6 +2052,8 @@ fn run() -> anyhow::Result<()> {
                     }
                 }
                 WorkerEvent::WindowPreviewsCleared => {
+                    stage_wall.clear_previews();
+                    for wall in &mut secondary_stage_walls { wall.clear_previews(); }
                     gpu.clear_window_previews();
                     has_preview_textures = false;
                     if matches!(popovers.active, ActivePopover::DockPreview { .. }) {
@@ -2015,10 +2117,6 @@ fn run() -> anyhow::Result<()> {
                 WorkerEvent::PickedAppToPin(path) => {
                     logger.info("dock", format!("用户选择固定应用到程序坞: {path}"));
                     actions.push(AppAction::PinFileToDock(path));
-                }
-                WorkerEvent::PickedFolderBox(folder) => {
-                    logger.info("dock", format!("用户添加程序坞右侧收纳盒: {folder}"));
-                    actions.push(AppAction::AddDockBox(folder));
                 }
                 WorkerEvent::PickedLaunchpadApp(path) => {
                     let config = &mut cfg_store.data.launchpad;
@@ -2489,7 +2587,7 @@ fn run() -> anyhow::Result<()> {
             for secondary in &mut secondary_docks {
                 secondary.handle_events(&secondary_config, &mut actions);
             }
-            island.handle_events(&mut actions);
+            island.handle_events(&mut actions, &snap.media);
             widgets.handle_events(&mut cfg_store.data, &mut actions);
             let popover_dock_target = popovers.dock_window_menu_target();
             let popover_actions_start = actions.len();
@@ -2504,6 +2602,17 @@ fn run() -> anyhow::Result<()> {
             }
             widget_gallery.handle_events(&mut actions);
             settings.handle_events(&mut cfg_store.data, &mut actions);
+            let visible = settings.open && !settings.minimized && matches!(settings.active_tab, 1 | 8);
+            if visible && !wallpaper_page_visible {
+                bg.send(WorkerCommand::LoadWallpapers);
+            }
+            wallpaper_page_visible = visible;
+            // Only the diagnostics page displays the application count.
+            let wants_catalog = settings.open && !settings.minimized && settings.active_tab == 8;
+            if wants_catalog && !catalog_page_visible {
+                bg.send(WorkerCommand::LoadCatalog);
+            }
+            catalog_page_visible = wants_catalog;
         }
 
         // Forward tray-icon hover enter/leave even when the pointer highlight was cleared
@@ -2619,18 +2728,6 @@ fn run() -> anyhow::Result<()> {
                         bg.send(WorkerCommand::LoadDownloads);
                     }
                 }
-                AppAction::ToggleFolderBox { title, path, anchor_x } => {
-                    let req_path = path.clone();
-                    popovers.toggle_on_dock_monitor(ActivePopover::FolderBox {
-                        title,
-                        path,
-                        anchor_x,
-                        items: Vec::new(),
-                    }, dock_monitor);
-                    if matches!(popovers.active, ActivePopover::FolderBox { .. }) {
-                        bg.send(WorkerCommand::ListFolderBox { path: req_path });
-                    }
-                }
                 AppAction::TogglePowerMenu { centered } => {
                     popovers.toggle_on_dock_monitor(ActivePopover::PowerMenu { centered }, dock_monitor);
                 }
@@ -2662,7 +2759,9 @@ fn run() -> anyhow::Result<()> {
                             if snap
                                 .windows
                                 .iter()
-                                .any(|window| window.hwnd == *hwnd && window.minimized)
+                                .any(|window| window.hwnd == *hwnd
+                                    && !macdesk_core::compatibility::native_compatibility_app(
+                                        &cfg_store.data.compatibility, &window.exe_path))
                             {
                                 bg.send(WorkerCommand::RequestWindowPreview(*hwnd));
                             }
@@ -3039,119 +3138,6 @@ fn run() -> anyhow::Result<()> {
                     overlays.dirty = true;
                     queue_save_cfg(&bg, &cfg_store);
                 }
-                AppAction::NewDockBox => {
-                    open_settings(&mut settings, 2);
-                    settings.start_new_box();
-                }
-                AppAction::CreateDockBox(name) => {
-                    let root = if is_test_run {
-                        Some(cfg_store.data_dir().join("收纳盒"))
-                    } else {
-                        ConfigStore::dock_box_root()
-                    };
-                    match dock_boxes::create(root.as_deref(), &name, &cfg_store.data.dock.custom_boxes) {
-                        Ok(folder) => {
-                            settings.box_result(None);
-                            actions.push(AppAction::AddDockBox(folder));
-                        }
-                        Err(reason) => settings.box_result(Some(reason)),
-                    }
-                }
-                AppAction::PickFolderBoxForDock => {
-                    bg.send(WorkerCommand::PickFolderBoxForDock);
-                }
-                AppAction::AddDockBox(folder) => {
-                    let trimmed = folder.trim().trim_end_matches('\\').to_string();
-                    let exists = cfg_store
-                        .data
-                        .dock
-                        .custom_boxes
-                        .iter()
-                        .any(|b| b.path.eq_ignore_ascii_case(&trimmed));
-                    if !trimmed.is_empty() && !exists {
-                        let name = std::path::Path::new(&trimmed)
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("收纳盒")
-                            .to_string();
-                        let first_box = cfg_store.data.dock.custom_boxes.is_empty();
-                        if first_box {
-                            overlays.open(ActiveOverlay::Notice {
-                                title: format!("已添加「{name}」收纳盒"),
-                                subtitle: "把文件拖到右侧图标，看到蓝框后松开即可移动。点击图标查看文件。".into(),
-                                expires_at: Instant::now() + Duration::from_secs(7),
-                            });
-                            overlays.dirty = true;
-                        }
-                        cfg_store.data.dock.custom_boxes.push(
-                            macdesk_core::config::DockBoxConfig {
-                                id: format!("b{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()),
-                                name,
-                                path: trimmed,
-                            },
-                        );
-                        queue_save_cfg(&bg, &cfg_store);
-                        mark_docks_dirty(&mut dock, &mut secondary_docks);
-                        settings.dirty = true;
-                    }
-                }
-                AppAction::RemoveDockBox(box_id) => {
-                    cfg_store
-                        .data
-                        .dock
-                        .custom_boxes
-                        .retain(|b| b.id != box_id);
-                    queue_save_cfg(&bg, &cfg_store);
-                    mark_docks_dirty(&mut dock, &mut secondary_docks);
-                    settings.dirty = true;
-                }
-                AppAction::MoveFilesIntoBox { box_id, dir, paths } => {
-                    let mut moved = 0_usize;
-                    let mut failed: Vec<String> = Vec::new();
-                    for p in &paths {
-                        let src = std::path::Path::new(p);
-                        if !src.exists() {
-                            failed.push(p.clone());
-                            continue;
-                        }
-                        let Some(name) = src.file_name().and_then(|s| s.to_str()) else {
-                            failed.push(p.clone());
-                            continue;
-                        };
-                        if macdesk_win32::apps::move_into_box(src, std::path::Path::new(&dir)) {
-                            moved += 1;
-                        } else {
-                            failed.push(name.to_string());
-                        }
-                    }
-                    let box_name = cfg_store
-                        .data
-                        .dock
-                        .custom_boxes
-                        .iter()
-                        .find(|b| b.id == box_id)
-                        .map(|b| b.name.clone())
-                        .unwrap_or_else(|| "收纳盒".into());
-                    overlays.open(ActiveOverlay::Notice {
-                        title: if failed.is_empty() {
-                            format!("已移动 {moved} 项到「{box_name}」")
-                        } else {
-                            format!("已移动 {moved} 项，{} 项失败", failed.len())
-                        },
-                        subtitle: if failed.is_empty() {
-                            dir.clone()
-                        } else {
-                            format!("失败：{}", failed.join("、"))
-                        },
-                        expires_at: Instant::now() + Duration::from_secs(6),
-                    });
-                    overlays.dirty = true;
-                    // 这个收纳盒正开着就立刻刷新，避免看着还是旧列表。
-                    if matches!(&popovers.active, ActivePopover::FolderBox { path, .. } if path.eq_ignore_ascii_case(&dir)) {
-                        bg.send(WorkerCommand::ListFolderBox { path: dir.clone() });
-                    }
-                }
                 AppAction::ToggleDockSystemIcon(which) => {
                     match which {
                         "finder" => cfg_store.data.dock.show_finder = !cfg_store.data.dock.show_finder,
@@ -3501,6 +3487,16 @@ fn run() -> anyhow::Result<()> {
                         overlays.open(ActiveOverlay::Switcher { selected_idx: 0 });
                     }
                 }
+                AppAction::RequestStagePreview { hwnd, pid } => {
+                    if !session_locked && !snap.shell_suspended() && cfg_store.data.dock.minimized_preview
+                        && (stage_wall.wants_preview(hwnd, pid)
+                            || secondary_stage_walls.iter().any(|wall| wall.wants_preview(hwnd, pid)))
+                        && macdesk_win32::windows::window_belongs_to_process(hwnd, pid)
+                        && macdesk_win32::windows::is_window_minimized(hwnd)
+                    {
+                        bg.send(WorkerCommand::RequestStagePreview(hwnd, pid));
+                    }
+                }
                 AppAction::ToggleStageWall => {
                     overlays.close();
                     popovers.close();
@@ -3728,20 +3724,25 @@ fn run() -> anyhow::Result<()> {
                         logger.warn("screenshot", error);
                     }
                 }
-                AppAction::OpenFinder => bg.send(WorkerCommand::LaunchApp { path: "explorer.exe".into(), args: String::new(), monitor: launch_monitor }),
+                AppAction::OpenFinder => bg.send(WorkerCommand::LaunchApp { mode: LaunchMode::WakeOrLaunch, path: "explorer.exe".into(), args: String::new(), monitor: launch_monitor }),
                 AppAction::OpenDownloadsFolder => {
-                    bg.send(WorkerCommand::LaunchApp { path: "explorer.exe".into(), args: "shell:Downloads".into(), monitor: launch_monitor });
+                    bg.send(WorkerCommand::LaunchApp { mode: LaunchMode::WakeOrLaunch, path: "explorer.exe".into(), args: "shell:Downloads".into(), monitor: launch_monitor });
                 }
                 AppAction::OpenRecycleBin => open_recycle_bin(),
                 AppAction::EmptyRecycleBin => bg.send(WorkerCommand::EmptyRecycleBin),
-                AppAction::LaunchPath(p) if qa_panel.as_deref() == Some("launchpad") => {
+                AppAction::LaunchPath(p) | AppAction::LaunchNewInstance(p) if qa_panel.as_deref() == Some("launchpad") => {
                     logger.info("qa", format!("Launchpad selection: {p}"));
                 }
-                AppAction::LaunchPath(p) => {
+                AppAction::LaunchPath(ref p) | AppAction::LaunchNewInstance(ref p) => {
+                    let mode = if matches!(act, AppAction::LaunchNewInstance(_)) {
+                        LaunchMode::NewInstance
+                    } else {
+                        LaunchMode::WakeOrLaunch
+                    };
                     let args = cfg_store.data.pins.iter()
-                        .find(|pin| pin.path.eq_ignore_ascii_case(&p))
+                        .find(|pin| pin.path.eq_ignore_ascii_case(p))
                         .map(|pin| pin.args.clone()).unwrap_or_default();
-                    bg.send(WorkerCommand::LaunchApp { path: p, args, monitor: launch_monitor });
+                    bg.send(WorkerCommand::LaunchApp { mode, path: p.clone(), args, monitor: launch_monitor });
                 }
                 AppAction::ShowInFolder(p) => show_in_folder(&p),
                 AppAction::FocusWindow(h) => {
@@ -3933,6 +3934,11 @@ fn run() -> anyhow::Result<()> {
                     queue_save_cfg(&bg, &cfg_store);
                     mark_docks_dirty(&mut dock, &mut secondary_docks);
                     settings.dirty = true;
+                }
+                AppAction::SeekMedia(pos) => {
+                    if snap.media.seekable && !session_locked && !snap.shell_suspended() {
+                        bg.send(WorkerCommand::SeekMedia(media_track(&snap.media), pos));
+                    }
                 }
                 AppAction::MediaControl(c) => bg.send(WorkerCommand::MediaCmd(c)),
                 AppAction::PickMediaLyrics => {
@@ -4261,7 +4267,7 @@ fn run() -> anyhow::Result<()> {
                 AppAction::PowerAction(act) => power_action(act),
                 AppAction::LaunchSystemTool(tool) => {
                     if let Some(path) = macdesk_win32::util::system_tool_target(tool) {
-                        bg.send(WorkerCommand::LaunchApp { path, args: String::new(), monitor: None });
+                        bg.send(WorkerCommand::LaunchApp { mode: LaunchMode::WakeOrLaunch, path, args: String::new(), monitor: None });
                     }
                 }
                 AppAction::IslandTimerToggle => {
@@ -4684,6 +4690,11 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::SessionLocked(locked) => {
                     session_locked = locked;
+                    island.set_locked(locked);
+                    if locked && has_preview_textures {
+                        gpu.clear_window_previews();
+                        has_preview_textures = false;
+                    }
                     if locked && stage_any_open(&stage_wall, &secondary_stage_walls) {
                         close_secondary_stage_walls(&mut secondary_stage_walls, &mut own_hwnd_set, &bg);
                         stage_wall.close();
@@ -5146,7 +5157,7 @@ fn run() -> anyhow::Result<()> {
             && !session_locked
             && !snap.shell_suspended()
             && cfg_store.data.widgets.enabled
-            && cfg_store.data.widgets.items.iter().any(|widget| widget.kind == "media");
+            && widgets.media_visible();
         let mut any_animating = false;
         if !stage_wall.open {
             dock.set_active_preview(if popovers.dock_monitor().is_none() {
@@ -5179,6 +5190,16 @@ fn run() -> anyhow::Result<()> {
         }
         for wall in &mut secondary_stage_walls {
             wall.tick();
+        }
+        if !cover_busy && cover_requested != Some(cover_generation) && !is_test_run && !stage_wall.open
+            && !session_locked && !snap.shell_suspended() && cfg_store.data.island.enabled
+            && island.visible_for_media(&cfg_store.data, &snap)
+            && cfg_store.data.island.modules.media.enabled && snap.media.active
+            && !snap.media.title.is_empty() && island.needs_cover()
+        {
+            cover_requested = Some(cover_generation);
+            cover_busy = true;
+            bg.send(WorkerCommand::LoadCover(cover_generation, media_track(&snap.media)));
         }
         if !cfg_store.data.island.auto_lyrics {
             island.cancel_lyrics_lookup();
@@ -5349,6 +5370,10 @@ fn run() -> anyhow::Result<()> {
             overlays.render(&gpu, &cfg_store.data, &snap, &theme, &mut actions);
             rendered_any = true;
         }
+        let open_monitors = usize::from(stage_wall.open) + secondary_stage_walls.len();
+        let stage_changed = stage_preview_monitors != open_monitors || stage_wall.dirty
+            || secondary_stage_walls.iter().any(|wall| wall.dirty);
+        stage_preview_monitors = open_monitors;
         if stage_wall.dirty {
             stage_wall.render(&gpu, &cfg_store.data, &snap, &theme, &mut actions);
             rendered_any |= stage_wall.open;
@@ -5358,6 +5383,10 @@ fn run() -> anyhow::Result<()> {
                 wall.render(&gpu, &cfg_store.data, &snap, &theme, &mut actions);
                 rendered_any = true;
             }
+        }
+        if stage_changed {
+            bg.retain_stage_requests(|hwnd, pid| stage_wall.wants_preview(hwnd, pid)
+                || secondary_stage_walls.iter().any(|wall| wall.wants_preview(hwnd, pid)));
         }
         if widget_gallery.dirty {
             widget_gallery.render(&gpu, &cfg_store.data, &snap, &theme);
@@ -5525,7 +5554,22 @@ fn run() -> anyhow::Result<()> {
         if trim_due_at.is_some_and(|t| now >= t) {
             trim_pending = false;
             last_trim_at = Some(now);
+            // A catalog key can also be a live Dock or tray icon. Never evict shared keys.
+            let mut expired = Vec::new();
+            for key in catalog_textures.drain() {
+                if !shared_shell_icon(&key, &cfg_store.data, &snap) {
+                    gpu.forget_bitmap(&key);
+                    expired.push(key);
+                }
+            }
+            overlays.invalidate_requested_icons(&expired);
+            if !expired.is_empty() {
+                bg.send(WorkerCommand::InvalidateIcons(expired));
+            }
+            // Keep live bitmaps and swap chains. Drop only unreferenced Direct2D resources.
+            unsafe { gpu.d2d_device.ClearResources(0) };
             gpu.trim_gpu_memory();
+            bg.send(WorkerCommand::ReleaseIdleResources);
             if logger.is_debug() {
                 let tel = query_self_telemetry();
                 logger.debug(
@@ -5658,7 +5702,7 @@ fn run() -> anyhow::Result<()> {
                     } else {
                         (0.0, 0.0, 0.0, 0, 0)
                     };
-                logger.info("smoke", format!("{} preview_uploads={preview_uploads}", worker::smoke_counters()));
+                logger.info("smoke", format!("{} preview_uploads={preview_uploads} upload_us={preview_upload_us} discarded={preview_discarded}", worker::smoke_counters()));
                 logger.info(
                     "smoke",
                     format!(
@@ -6080,6 +6124,7 @@ mod tests {
             AppAction::LaunchPath("C:////test.exe".into()),
             AppAction::OpenSettings(0),
             AppAction::ToggleStageWall,
+            AppAction::LaunchNewInstance("微信.lnk".into()),
         ];
         wrap_actions_on_monitor(&mut actions, monitor, 12);
         // Only window-activating actions are re-tagged; the rest stay untouched.
@@ -6092,6 +6137,11 @@ mod tests {
         assert!(matches!(
             actions[2],
             AppAction::DockOnMonitor { ref action, .. } if matches!(**action, AppAction::LaunchPath(_))
+        ));
+        assert!(matches!(
+            actions[5],
+            AppAction::DockOnMonitor { monitor: m, ref action, .. }
+                if m == monitor && matches!(**action, AppAction::LaunchNewInstance(_))
         ));
         assert!(matches!(actions[3], AppAction::OpenSettings(0)));
         assert!(matches!(
@@ -6261,6 +6311,17 @@ mod tests {
             plan_stage_toggle(unplugged, &slots, &[], "primary_all", &[]),
             StageTogglePlan::Noop
         );
+    }
+
+    #[test]
+    fn idle_catalog_cleanup_preserves_shell_and_live_windows() {
+        let cfg = MacDeskConfig::default();
+        let mut snap = AppSnapshot::default();
+        assert!(shared_shell_icon("sys:finder", &cfg, &snap));
+        assert!(!shared_shell_icon("test-app.exe", &cfg, &snap));
+        snap.windows.push(Default::default());
+        snap.windows[0].exe_path = "Test-App.exe".into();
+        assert!(shared_shell_icon("test-app.exe", &cfg, &snap));
     }
 
     #[test]

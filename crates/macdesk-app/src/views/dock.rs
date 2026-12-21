@@ -24,21 +24,13 @@ struct DragPinState {
     entry: DockAppEntry,
     anchor_x: f32,
     start_x: f32,
+    shift_pressed_at: Option<Instant>,
     moved: bool,
 }
 
 struct LayoutEntry {
     entry: DockAppEntry,
     rect: RectF,
-}
-
-// Use the same geometry for the live target and the final drop. Never infer
-// a destination from the bottom-edge activation timer or ordinary hover.
-fn box_at(layout: &[LayoutEntry], point: Option<(f32, f32)>) -> Option<&DockAppEntry> {
-    let (x, y) = point?;
-    layout.iter().find(|item| {
-        item.entry.kind == DockEntryKind::FolderBox && item.rect.contains(x, y)
-    }).map(|item| &item.entry)
 }
 
 fn normalized_exe_path(path: &str) -> String {
@@ -252,11 +244,11 @@ impl DockView {
     fn dock_actions_on_monitor(&self, actions: &mut [AppAction]) {
         for action in actions {
             let window_action = matches!(action,
-                AppAction::LaunchPath(_) | AppAction::OpenFinder | AppAction::OpenDownloadsFolder
+                AppAction::LaunchPath(_) | AppAction::LaunchNewInstance(_) | AppAction::OpenFinder | AppAction::OpenDownloadsFolder
                     | AppAction::FocusWindow(_) | AppAction::MinimizeWindow(_)
                     | AppAction::CycleAppWindow { .. });
             let secondary_popover = self.secondary && matches!(action, AppAction::ShowDockContextMenu { .. }
-                | AppAction::ShowDockPreview { .. } | AppAction::ToggleFolderBox { .. }
+                | AppAction::ShowDockPreview { .. }
                 | AppAction::ToggleDownloadsPopover(_));
             if window_action || secondary_popover {
                 let inner = std::mem::replace(action, AppAction::ClosePopovers);
@@ -318,7 +310,12 @@ impl DockView {
         if let Some(index) = self
             .layout
             .iter()
-            .position(|it| it.rect.inset(-4.0, -8.0).contains(x, y))
+            .enumerate()
+            .filter(|(_, it)| it.rect.inset(-4.0, -8.0).contains(x, y))
+            .min_by(|(_, a), (_, b)| {
+                (a.rect.cx() - x).abs().total_cmp(&(b.rect.cx() - x).abs())
+            })
+            .map(|(index, _)| index)
         {
             return Some(index);
         }
@@ -628,6 +625,7 @@ impl DockView {
         &mut self,
         entry: &DockAppEntry,
         anchor_x: f32,
+        new_instance: bool,
         bounce: bool,
         prefer_source_monitor: bool,
         actions: &mut Vec<AppAction>,
@@ -635,6 +633,11 @@ impl DockView {
         if bounce {
             self.bounce_times.insert(entry.uid.clone(), Instant::now());
             self.dirty = true;
+        }
+        if new_instance && entry.kind == DockEntryKind::App && !entry.exe_path.is_empty() {
+            actions.push(AppAction::ClosePopovers);
+            actions.push(AppAction::LaunchNewInstance(entry.exe_path.clone()));
+            return;
         }
         // A client may have hidden its window between the snapshot and this click.
         // Keep minimized windows, but route hidden ones through normal app activation.
@@ -670,13 +673,6 @@ impl DockView {
                 }
             }
             DockEntryKind::Launchpad => actions.push(AppAction::ToggleLaunchpad),
-            DockEntryKind::FolderBox => {
-                actions.push(AppAction::ToggleFolderBox {
-                    title: entry.name.clone(),
-                    path: entry.exe_path.clone(),
-                    anchor_x: anchor_x + self.win_log_x,
-                });
-            }
             DockEntryKind::Downloads => {
                 actions.push(AppAction::ToggleDownloadsPopover(anchor_x + self.win_log_x));
             }
@@ -818,6 +814,7 @@ impl DockView {
                     x,
                     y,
                     button: MouseButton::Left,
+                    shift,
                 } => {
                     if self.hit_test_meters(x, y) {
                         actions.push(AppAction::ClosePopovers);
@@ -836,14 +833,16 @@ impl DockView {
                                 entry,
                                 anchor_x: cx,
                                 start_x: x,
+                                shift_pressed_at: shift.then(Instant::now),
                                 moved: false,
                             });
                         } else {
-                            self.activate_entry(&entry, cx, cfg.bounce, cfg.launch_on_source_monitor, actions);
+                            self.activate_entry(&entry, cx, shift, cfg.bounce, cfg.launch_on_source_monitor, actions);
                         }
                     }
                 }
                 WindowEvent::PointerUp {
+                    x,
                     button: MouseButton::Left,
                     ..
                 } => {
@@ -851,8 +850,19 @@ impl DockView {
                     if let Some(dp) = self.drag_pin.take() {
                         if dp.moved {
                             actions.push(AppAction::SaveConfig);
-                        } else {
-                            self.activate_entry(&dp.entry, dp.anchor_x, cfg.bounce, cfg.launch_on_source_monitor, actions);
+                        } else if dp.shift_pressed_at.is_none() || (x - dp.start_x).abs() < 18.0 {
+                            self.activate_entry(&dp.entry, dp.anchor_x, dp.shift_pressed_at.is_some(), cfg.bounce, cfg.launch_on_source_monitor, actions);
+                        }
+                    }
+                }
+                WindowEvent::PointerDown { x, y, button: MouseButton::Middle, .. } => {
+                    if self.drag_pin.is_some() || self.hit_test_meters(x, y) {
+                        continue;
+                    }
+                    if let Some(index) = self.hit_test_icon(x, y) {
+                        let item = &self.layout[index];
+                        if item.entry.kind == DockEntryKind::App && !item.entry.exe_path.is_empty() {
+                            self.activate_entry(&item.entry.clone(), item.rect.cx(), true, cfg.bounce, cfg.launch_on_source_monitor, actions);
                         }
                     }
                 }
@@ -860,6 +870,7 @@ impl DockView {
                     x,
                     y,
                     button: MouseButton::Right,
+                    ..
                 } => {
                     if self.hit_test_meters(x, y) {
                         actions.push(AppAction::ClosePopovers);
@@ -898,37 +909,28 @@ impl DockView {
                         self.dirty = true;
                     }
                 }
-                WindowEvent::DroppedFiles { paths, point } => {
+                WindowEvent::DroppedFiles { paths, .. } => {
                     self.file_drag = None;
                     self.dirty = true;
-                    if let Some(box_entry) = box_at(&self.layout, point) {
-                        let box_id = box_entry.uid.trim_start_matches("box:").to_string();
-                        actions.push(AppAction::MoveFilesIntoBox {
-                            box_id,
-                            dir: box_entry.exe_path.clone(),
-                            paths,
-                        });
-                    } else {
-                        for p in paths {
-                            if std::path::Path::new(&p).is_dir() {
-                                actions.push(AppAction::AddDockBox(p));
-                            } else {
-                                actions.push(AppAction::PinFileToDock(p));
-                            }
-                        }
-                    }
+                    actions.extend(dropped_file_pins(paths));
                 }
                 _ => {}
             }
         }
         // Fail-safe: if mouse button was released outside the Dock window while dragging a pinned icon,
         // finalize cleanly so no click or drag is EVER lost or stuck!
-        if !saw_left_up && self.drag_pin.is_some() && !is_any_mouse_button_down() {
+        // Physical button state can be up before queued move/up events arrive.
+        // Only a delivered release may launch a new instance. Expire an abandoned
+        // Shift press without launching when the pointer was released elsewhere.
+        let waiting_for_shift_release = self.drag_pin.as_ref()
+            .and_then(|dp| dp.shift_pressed_at)
+            .is_some_and(|start| start.elapsed() < Duration::from_millis(150));
+        if !saw_left_up && !waiting_for_shift_release && self.drag_pin.is_some() && !is_any_mouse_button_down() {
             if let Some(dp) = self.drag_pin.take() {
                 if dp.moved {
                     actions.push(AppAction::SaveConfig);
-                } else {
-                    self.activate_entry(&dp.entry, dp.anchor_x, cfg.bounce, cfg.launch_on_source_monitor, actions);
+                } else if dp.shift_pressed_at.is_none() {
+                    self.activate_entry(&dp.entry, dp.anchor_x, false, cfg.bounce, cfg.launch_on_source_monitor, actions);
                 }
             }
         }
@@ -987,7 +989,8 @@ impl DockView {
         if hover_motion && (self.pointer_inside || self.prox_spring.value > 0.005) {
             if let Some(mx) = self.mouse_x {
                 let speed = (dock.magnify_speed * 1.4).clamp(16.0, 40.0);
-                let alpha = 1.0 - (-speed * dt).exp();
+                // Preserve small time steps at high refresh rates.
+                let alpha = -(-speed * dt.max(0.0)).exp_m1();
                 match self.smooth_mouse_x {
                     Some(prev) => {
                         let next = prev + (mx - prev) * alpha;
@@ -1399,20 +1402,6 @@ impl DockView {
             self.running_order.clear();
         }
 
-        // Zone 3: Customizable right-side Folder Boxes (收纳盒) & System Utilities
-        for b in &cfg.dock.custom_boxes {
-            entries.push(DockAppEntry {
-                uid: format!("box:{}", b.id),
-                name: b.name.clone(),
-                exe_path: b.path.clone(),
-                icon_key: String::new(),
-                pinned: true,
-                running: false,
-                active: false,
-                windows: Vec::new(),
-                kind: DockEntryKind::FolderBox,
-            });
-        }
         if cfg.dock.show_downloads {
             entries.push(DockAppEntry {
                 uid: "sys:downloads".into(),
@@ -1474,12 +1463,6 @@ impl DockView {
         for ha in &cfg.dock.hidden_apps {
             ha.hash(&mut h);
         }
-        cfg.dock.custom_boxes.len().hash(&mut h);
-        for b in &cfg.dock.custom_boxes {
-            b.id.hash(&mut h);
-            b.name.hash(&mut h);
-            b.path.hash(&mut h);
-        }
         cfg.pins.len().hash(&mut h);
         for p in &cfg.pins {
             p.id.hash(&mut h);
@@ -1540,8 +1523,7 @@ impl DockView {
         let sys_divider_idx = self.layout.iter().position(|item| {
             matches!(
                 item.entry.kind,
-                DockEntryKind::FolderBox
-                    | DockEntryKind::Downloads
+                    DockEntryKind::Downloads
                     | DockEntryKind::Trash
                     | DockEntryKind::Settings
             )
@@ -1757,7 +1739,6 @@ impl DockView {
         let hovered_uid = self.hovered_uid.as_deref();
         let active_preview_uid = self.active_preview_uid.as_deref();
         let layout = &self.layout;
-        let drag_target = box_at(layout, self.file_drag);
         let show_tooltip = dock.show_tooltip && self.file_drag.is_none();
         let recycle_has_items = snap.stats.recycle_count > 0;
         let shelf_radius = if full_backdrop { 0.0 } else { (shelf_h * 0.30).clamp(14.0, 22.0) };
@@ -1836,45 +1817,6 @@ impl DockView {
                             c.draw_bitmap(&sp, r, 1.0);
                         } else {
                             c.draw_launchpad_icon(r);
-                        }
-                    }
-                    DockEntryKind::FolderBox => {
-                        let ch = it
-                            .entry
-                            .name
-                            .chars()
-                            .next()
-                            .unwrap_or('盒')
-                            .to_uppercase()
-                            .to_string();
-                        let key = format!("sys:box:{ch}");
-                        if let Some(sp) = c.get_or_bake_sprite(&key, 128.0, 128.0, |bc| {
-                            let s = sprite_box;
-                            let rad = s.w * 0.22;
-                            let back = RectF::new(s.x + s.w * 0.12, s.y + s.h * 0.05, s.w * 0.76, s.h * 0.34);
-                            bc.fill_rounded_rect(back, rad * 0.6, Color::rgb_u8(196, 181, 253, 0.85));
-                            let mid = RectF::new(s.x + s.w * 0.07, s.y + s.h * 0.13, s.w * 0.86, s.h * 0.36);
-                            bc.fill_rounded_rect(mid, rad * 0.7, Color::rgb_u8(255, 255, 255, 0.90));
-                            let front = RectF::new(s.x + s.w * 0.02, s.y + s.h * 0.22, s.w * 0.96, s.h * 0.74);
-                            bc.fill_gradient_rounded_rect(
-                                front,
-                                rad,
-                                Color::rgb_u8(99, 102, 241, 0.98),
-                                Color::rgb_u8(59, 130, 246, 0.98),
-                            );
-                            bc.stroke_rounded_rect(front.inset(0.5, 0.5), rad, Color::rgba(1.0, 1.0, 1.0, 0.42), 1.5);
-                            let handle = RectF::new(front.cx() - front.w * 0.18, front.y + front.h * 0.18, front.w * 0.36, 4.5);
-                            bc.fill_rounded_rect(handle, 2.2, Color::rgba(1.0, 1.0, 1.0, 0.68));
-                            bc.draw_text(
-                                &ch,
-                                RectF::new(front.x, front.y + front.h * 0.28, front.w, front.h * 0.62),
-                                s.w * 0.36,
-                                TextWeight::Bold,
-                                Color::rgba(1.0, 1.0, 1.0, 0.96),
-                                TextAlign::Center,
-                            );
-                        }) {
-                            c.draw_bitmap(&sp, r, 1.0);
                         }
                     }
                     DockEntryKind::Downloads => {
@@ -1991,20 +1933,6 @@ impl DockView {
                     }
                 }
 
-                if drag_target.is_some_and(|target| target.uid == it.entry.uid) {
-                    let accent = Color::rgb_u8(12, 75, 220, 1.0);
-                    let ring = r.inset(-3.0, -3.0);
-                    c.stroke_rounded_rect(ring, r.w * 0.24, Color::rgba(1.0, 1.0, 1.0, 1.0), 6.0);
-                    c.stroke_rounded_rect(ring, r.w * 0.24, accent, 3.0);
-                    let label = format!("松开移入「{}」", it.entry.name);
-                    let width = (label.chars().count() as f32 * 14.0 + 26.0).min(win_w - 16.0);
-                    let x = (r.cx() - width * 0.5).clamp(8.0, win_w - width - 8.0);
-                    let tooltip = RectF::new(x, (r.y - 48.0).max(2.0), width, 36.0);
-                    c.fill_rounded_rect(tooltip, 11.0, accent);
-                    c.draw_text(&label, tooltip, 14.0, TextWeight::SemiBold,
-                        Color::rgba(1.0, 1.0, 1.0, 1.0), TextAlign::Center);
-                }
-
                 // Floating glass tooltip over hovered icon (skip duplicate label when live preview card is already open for this icon)
                 if show_tooltip
                     && hovered_uid == Some(it.entry.uid.as_str())
@@ -2073,25 +2001,65 @@ fn compute_dock_fit(
     (fit, base, gap)
 }
 
+fn dropped_file_pins(paths: Vec<String>) -> impl Iterator<Item = AppAction> {
+    paths.into_iter()
+        .filter(|p| !std::path::Path::new(p).is_dir())
+        .map(AppAction::PinFileToDock)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn file_drop_uses_both_axes_and_the_exact_box() {
-        let layout: Vec<_> = (0..3).map(|i| LayoutEntry {
-            rect: RectF::new(i as f32 * 60.0, 30.0, 50.0, 50.0),
-            entry: DockAppEntry {
-                uid: format!("box:{i}"), name: String::new(), exe_path: String::new(),
-                icon_key: String::new(), pinned: true, active: false, running: false, windows: vec![],
-                kind: if i == 2 { DockEntryKind::Downloads } else { DockEntryKind::FolderBox },
-            }
+    fn legacy_folder_links_stay_in_config_only() -> anyhow::Result<()> {
+        let links = serde_json::json!([{"name":"旧目录","path":".","id":"old"}]);
+        let cfg: MacDeskConfig = serde_json::from_value(serde_json::json!({
+            "dock": {"customBoxes": links, "showDownloads": true}
+        }))?;
+        let mut dock = DockView::new(960, 720, &cfg)?;
+        let entries = dock.build_entries(&cfg, &cfg.dock, &AppSnapshot::default());
+        assert!(entries.iter().any(|e| e.kind == DockEntryKind::Downloads));
+        assert!(!entries.iter().any(|e| e.uid.starts_with("box:") || e.name == "旧目录"));
+        assert_eq!(serde_json::to_value(&cfg)?["dock"]["customBoxes"], links);
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_drop_only_pins_the_file() {
+        let file = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let mut actions = dropped_file_pins(vec![".".into(), file.clone()]);
+        assert!(matches!(actions.next(), Some(AppAction::PinFileToDock(p)) if p == file));
+        assert!(actions.next().is_none());
+    }
+
+    #[test]
+    #[ignore = "private desktop only"]
+    fn hover_sweep_and_gap_hits() -> anyhow::Result<()> {
+        let gpu = GpuDevice::new_with_mode(macdesk_gfx::device::RendererMode::Warp)?;
+        let mut cfg = MacDeskConfig::default();
+        cfg.dock.magnify = true;
+        cfg.pins = (0..8).map(|i| macdesk_core::config::DockPin {
+            id: format!("pin-{i}"),name:format!("App {i}"),path:format!("app{i}.exe"),
+            ..Default::default()
         }).collect();
-        assert_eq!(box_at(&layout, Some((25., 55.))).unwrap().uid, "box:0");
-        assert_eq!(box_at(&layout, Some((85., 55.))).unwrap().uid, "box:1");
-        for point in [None, Some((85., 12.)), Some((55., 55.)), Some((135., 55.))] {
-            assert!(box_at(&layout, point).is_none());
+        let mut dock = DockView::new(1280,720,&cfg)?;
+        let snap = AppSnapshot::default();
+        let order = cfg.pins.iter().map(|p|p.id.clone()).collect::<Vec<_>>();
+        for hz in [60,165] {
+            let mut worst = 0.0_f64;
+            for _ in 0..10 {
+                let (_,p95,_) = dock.bench_hover_render(&gpu,&cfg,&snap,&Theme::LIGHT,hz);
+                worst = worst.max(p95);
+                assert!(dock.layout.len() >= 8);
+                for (i,item) in dock.layout.iter().enumerate() {
+                    assert_eq!(dock.hit_test_icon(item.rect.cx(),item.rect.cy()),Some(i));
+                }
+            }
+            println!("frames per pair {hz}, max render P95 {worst:.3} ms");
         }
+        assert!(cfg.pins.iter().map(|p|&p.id).eq(order.iter()));
+        Ok(())
     }
 
     #[test]
@@ -2158,8 +2126,14 @@ mod tests {
             kind: DockEntryKind::App,
         };
         let mut actions = Vec::new();
-        dock.activate_entry(&entry, 45.0, false, false, &mut actions);
+        dock.activate_entry(&entry, 45.0, false, false, false, &mut actions);
         assert!(matches!(&actions[..], [AppAction::LaunchPath(path)] if path == "微信.lnk"));
+        actions.clear();
+        dock.activate_entry(&entry, 45.0, true, false, false, &mut actions);
+        assert!(matches!(&actions[..], [AppAction::ClosePopovers, AppAction::LaunchNewInstance(path)] if path == "微信.lnk"));
+        dock.dock_actions_on_monitor(&mut actions);
+        assert!(matches!(&actions[1], AppAction::DockOnMonitor { action, .. }
+            if matches!(**action, AppAction::LaunchNewInstance(_))));
         Ok(())
     }
 
@@ -2190,7 +2164,7 @@ mod tests {
             assert!(!dock.tick(1.0 / 144.0, &cfg.dock, &mut actions));
             assert_eq!(dock.dirty, step == 0);
         }
-        dock.activate_entry(&entry, 45.0, cfg.dock.bounce, cfg.dock.launch_on_source_monitor, &mut actions);
+        dock.activate_entry(&entry, 45.0, false, cfg.dock.bounce, cfg.dock.launch_on_source_monitor, &mut actions);
         assert!(matches!(&actions[..], [AppAction::LaunchPath(path)] if path == "test.exe"));
         assert!(!dock.tick(1.0 / 144.0, &cfg.dock, &mut actions));
         assert!(!dock.dirty);

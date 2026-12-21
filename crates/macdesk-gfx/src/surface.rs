@@ -366,7 +366,7 @@ pub enum MouseButton {
 pub enum WindowEvent {
     PointerMove { x: f32, y: f32 },
     PointerLeave,
-    PointerDown { x: f32, y: f32, button: MouseButton },
+    PointerDown { x: f32, y: f32, button: MouseButton, shift: bool },
     PointerUp { x: f32, y: f32, button: MouseButton },
     DoubleClick { x: f32, y: f32 },
     Wheel { x: f32, y: f32, delta: i16 },
@@ -536,6 +536,7 @@ unsafe extern "system" fn wnd_proc(
                     let x = low_word_i16(lparam.0) as f32 / scale;
                     let y = high_word_i16(lparam.0) as f32 / scale;
                     push(WindowEvent::PointerDown {
+                        shift: wparam.0 & 0x0004 != 0, // MK_SHIFT at button down
                         x,
                         y,
                         button: MouseButton::Left,
@@ -556,6 +557,7 @@ unsafe extern "system" fn wnd_proc(
                     let x = low_word_i16(lparam.0) as f32 / scale;
                     let y = high_word_i16(lparam.0) as f32 / scale;
                     push(WindowEvent::PointerDown {
+                        shift: wparam.0 & 0x0004 != 0, // MK_SHIFT at button down
                         x,
                         y,
                         button: MouseButton::Right,
@@ -576,6 +578,7 @@ unsafe extern "system" fn wnd_proc(
                     let x = low_word_i16(lparam.0) as f32 / scale;
                     let y = high_word_i16(lparam.0) as f32 / scale;
                     push(WindowEvent::PointerDown {
+                        shift: wparam.0 & 0x0004 != 0, // MK_SHIFT at button down
                         x,
                         y,
                         button: MouseButton::Middle,

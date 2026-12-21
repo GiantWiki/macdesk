@@ -29,12 +29,12 @@ pub enum AppAction {
     ToggleBatteryPopover(f32),
     ToggleAiQuotaPopover(f32),
     ToggleDownloadsPopover(f32),
-    ToggleFolderBox { title: String, path: String, anchor_x: f32 },
     TogglePowerMenu { centered: bool },
     ToggleAppMenu(f32),
     ToggleLaunchpad,
     ToggleSwitcher,
     /// Toggle the cockpit on the display the action originated from (primary for legacy entry points).
+    RequestStagePreview { hwnd: isize, pid: u32 },
     ToggleStageWall,
     /// Toggle the cockpit on one explicit physical display without affecting any other display.
     ToggleStageWallOn {
@@ -119,13 +119,6 @@ pub enum AppAction {
     PickCustomAppForLaunchpad,
     RemoveLaunchpadApp(String),
     RestoreLaunchpadApps,
-    NewDockBox,
-    CreateDockBox(String),
-    PickFolderBoxForDock,
-    AddDockBox(String),
-    RemoveDockBox(String),
-    /// 把拖到程序坞收纳盒图标上的文件/文件夹移动进该收纳盒目录。
-    MoveFilesIntoBox { box_id: String, dir: String, paths: Vec<String> },
     ToggleDockSystemIcon(&'static str),
     RequestCatalogIcons(Vec<String>),
     LaunchpadCreateCategory(String),
@@ -161,6 +154,7 @@ pub enum AppAction {
     OpenRecycleBin,
     EmptyRecycleBin,
     LaunchPath(String),
+    LaunchNewInstance(String),
     ShowInFolder(String),
     FocusWindow(isize),
     MinimizeWindow(isize),
@@ -178,6 +172,7 @@ pub enum AppAction {
     ToggleAppCompatibility(String),
 
     // Media & Audio & Brightness
+    SeekMedia(f64),
     MediaControl(&'static str),
     PickMediaLyrics,
     SetMasterVolume(u8),

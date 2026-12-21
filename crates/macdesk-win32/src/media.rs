@@ -259,6 +259,7 @@ fn read_session_state(session: &GlobalSystemMediaTransportControlsSession, metad
         .unwrap_or((0.0, 0.0));
 
     MediaState {
+        seekable: seek_bounds(session, dur_sec).is_some(),
         active: !metadata.title.is_empty() || playing,
         playing,
         kind: metadata.kind,
@@ -268,6 +269,64 @@ fn read_session_state(session: &GlobalSystemMediaTransportControlsSession, metad
         pos_sec,
         dur_sec,
     }
+}
+
+fn seek_bounds(session: &GlobalSystemMediaTransportControlsSession, duration: f64) -> Option<(i64, i64)> {
+    if !duration.is_finite() || duration <= 1.0
+        || !session.GetPlaybackInfo().ok()?.Controls().ok()?.IsPlaybackPositionEnabled().ok()? {
+        return None;
+    }
+    let timeline = session.GetTimelineProperties().ok()?;
+    let lo = timeline.MinSeekTime().ok()?.Duration;
+    let hi = timeline.MaxSeekTime().ok()?.Duration;
+    // Refuse live/sliding timelines rather than treating their current edge as a fixed end.
+    (lo == 0 && hi > 0 && timeline.EndTime().ok()?.Duration == hi).then_some((lo, hi))
+}
+
+pub fn seek_track(track: &(String, String, String), position: f64) -> Option<bool> {
+    if !position.is_finite() { return None; }
+    let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?.join().ok()?;
+    let sessions = available_sessions(&mgr);
+    let session = sessions.first()?;
+    let meta = read_media_metadata(session)?;
+    if (&meta.app_name, &meta.title, &meta.artist) != (&track.0, &track.1, &track.2)
+        || meta.title.is_empty() { return None; }
+    let duration = session.GetTimelineProperties().ok()?.EndTime().ok()?.Duration as f64 / 10_000_000.0;
+    let (lo, hi) = seek_bounds(session, duration)?;
+    let target = (position * 10_000_000.0).round() as i64;
+    session.TryChangePlaybackPositionAsync(target.clamp(lo, hi)).ok()?.join().ok()
+}
+
+/// Run only on a cover worker. Never wait for a player on the event hub or UI thread.
+pub fn track_cover(track: &(String, String, String)) -> Option<Vec<u8>> {
+    let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?.join().ok()?;
+    let sessions = available_sessions(&mgr);
+    let session = sessions.first()?;
+    if session.SourceAppUserModelId().ok()?.to_string() != track.0 { return None; }
+    let props = session.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
+    if props.Title().ok()?.to_string() != track.1
+        || props.Artist().map(|a| a.to_string()).unwrap_or_default() != track.2 {
+        return None;
+    }
+    let stream = props.Thumbnail().ok()?.OpenReadAsync().ok()?.join().ok()?;
+    decode_cover(stream)
+}
+
+fn decode_cover(stream: windows::Storage::Streams::IRandomAccessStreamWithContentType) -> Option<Vec<u8>> {
+    use windows::Graphics::Imaging::*;
+    if stream.Size().ok()? > 8 * 1024 * 1024 { return None; }
+    let decoder = BitmapDecoder::CreateAsync(&stream).ok()?.join().ok()?;
+    if decoder.PixelWidth().ok()?.checked_mul(decoder.PixelHeight().ok()?)? > 16_777_216 {
+        return None;
+    }
+    let transform = BitmapTransform::new().ok()?;
+    transform.SetScaledWidth(96).ok()?;
+    transform.SetScaledHeight(96).ok()?;
+    let pixels = decoder.GetPixelDataTransformedAsync(
+        BitmapPixelFormat::Bgra8, BitmapAlphaMode::Premultiplied, &transform,
+        ExifOrientationMode::IgnoreExifOrientation, ColorManagementMode::DoNotColorManage,
+    ).ok()?.join().ok()?.DetachPixelData().ok()?;
+    (pixels.len() == 96 * 96 * 4).then(|| pixels.to_vec())
 }
 
 pub fn query_media_state() -> MediaState {
@@ -460,6 +519,24 @@ pub fn lookup_synced_lyrics(track: &MediaState) -> anyhow::Result<Option<Lyrics>
 #[cfg(test)]
 mod lyrics_tests {
     use super::*;
+
+    #[test]
+    fn decodes_local_artwork_to_a_bounded_bgra_tile() -> anyhow::Result<()> {
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+        use windows::Storage::StorageFile;
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent().unwrap().parent().unwrap().join("assets").join("macdesk.png");
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()?; }
+        let decoded = (|| -> windows::core::Result<_> {
+            let png = StorageFile::GetFileFromPathAsync(&windows::core::HSTRING::from(file.as_os_str()))?.join()?;
+            Ok(decode_cover(png.OpenReadAsync()?.join()?))
+        })();
+        unsafe { CoUninitialize(); }
+        let pixels = decoded?.expect("expected decoded cover pixels");
+        assert_eq!(pixels.len(), 96 * 96 * 4);
+        assert!(pixels.chunks_exact(4).any(|p| p[3] > 0));
+        Ok(())
+    }
 
     #[test]
     fn matches_synced_lyrics_by_song_artist_and_duration() {

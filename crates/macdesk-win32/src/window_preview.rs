@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, GetWindowPlacement, GetWindowRect, IsHungAppWindow, IsIconic, IsWindow,
+    GetForegroundWindow, GetSystemMetrics, GetWindowPlacement, GetWindowRect, IsHungAppWindow, IsIconic, IsWindow,
     IsWindowVisible, PW_RENDERFULLCONTENT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WINDOWPLACEMENT,
 };
@@ -106,7 +106,7 @@ fn scaled_size(width: u32, height: u32) -> Option<(u32, u32)> {
 
 // Precompute horizontal samples once per frame. 12 fractional bits per axis
 // keep a weighted 8-bit channel plus rounding within u32.
-fn opaque_bilinear(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+fn opaque_bilinear(src: &[u8], sw: u32, sh: u32, stride: usize, dw: u32, dh: u32) -> Vec<u8> {
     const ONE: u32 = 4096;
     let axis = |i: u32, from: u32, to: u32| {
         let pos = ((i as f64 + 0.5) * from as f64 / to as f64 - 0.5)
@@ -119,11 +119,10 @@ fn opaque_bilinear(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
         return out;
     }
     let xs: Vec<_> = (0..dw).map(|x| axis(x, sw, dw)).collect();
-    let stride = sw as usize * 4;
     for (y, row) in out.chunks_exact_mut(dw as usize * 4).enumerate() {
         let (y0, y1, ty) = axis(y as u32, sh, dh);
-        let top = &src[y0 * stride..(y0 + 1) * stride];
-        let bottom = &src[y1 * stride..(y1 + 1) * stride];
+        let top = &src[y0 * stride..][..sw as usize * 4];
+        let bottom = &src[y1 * stride..][..sw as usize * 4];
         for (pixel, &(x0, x1, tx)) in row.chunks_exact_mut(4).zip(&xs) {
             for c in 0..3 {
                 let l = x0 * 4 + c;
@@ -137,32 +136,35 @@ fn opaque_bilinear(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
     out
 }
 
-fn crop_opaque(src: &[u8], sw: i32, sh: i32, x: i32, y: i32, w: i32, h: i32) -> Option<(Vec<u8>, i32, i32)> {
-    if x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > sw || y + h > sh {
-        return None;
-    }
-    let mut out = vec![0u8; w as usize * h as usize * 4];
-    for row in 0..h {
-        let start = (((y + row) * sw + x) * 4) as usize;
-        let dst = (row * w * 4) as usize;
-        let bytes = w as usize * 4;
-        out[dst..dst + bytes].copy_from_slice(&src[start..start + bytes]);
-    }
-    Some((out, w, h))
+fn make_bitmap(pixels: &[u8], width: u32, height: u32) -> Option<IconBitmap> {
+    make_strided_bitmap(pixels, width, height, width as usize * 4)
 }
 
-fn make_bitmap(pixels: &[u8], width: u32, height: u32) -> Option<IconBitmap> {
+// Read the cropped DIB by stride. A 4K fallback used to allocate another
+// full 31.6 MiB BGRA buffer before shrinking it to thumbnail size.
+fn make_strided_bitmap(pixels: &[u8], width: u32, height: u32, stride: usize) -> Option<IconBitmap> {
     let (dw, dh) = scaled_size(width, height)?;
+    let row_bytes = width as usize * 4;
+    if stride < row_bytes || height == 0 || width == 0
+        || (height as usize - 1).checked_mul(stride)?.checked_add(row_bytes)? > pixels.len()
+    {
+        return None;
+    }
     let out = if dw != width || dh != height {
-        opaque_bilinear(pixels, width, height, dw, dh)
+        opaque_bilinear(pixels, width, height, stride, dw, dh)
     } else {
-        let mut pixels = pixels.to_vec();
-        for p in pixels.chunks_exact_mut(4) {
+        let mut out = Vec::with_capacity(row_bytes * height as usize);
+        for row in pixels.chunks(stride).take(height as usize) {
+            out.extend_from_slice(&row[..row_bytes]);
+        }
+        for p in out.chunks_exact_mut(4) {
             p[3] = 255;
         }
-        pixels
+        out
     };
-    if out.chunks_exact(4).all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0) {
+    if out.chunks_exact(4).all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0)
+        || looks_like_unpainted_body(&out, dw, dh)
+    {
         // A completely empty frame is useless as a preview.
         return None;
     }
@@ -223,12 +225,22 @@ pub fn session_input_idle_ms() -> u32 {
 
 /// Captures what is currently visible on the desktop for `hwnd` (ignored while minimized).
 pub fn capture_window_snapshot(hwnd_id: isize) -> Option<IconBitmap> {
+    capture_snapshot_timed(hwnd_id, &mut 0)
+}
+
+/// Return only the CPU conversion time separately. Reading pixels flushes GDI first.
+pub fn capture_snapshot_timed(hwnd_id: isize, conversion_us: &mut u64) -> Option<IconBitmap> {
+    *conversion_us = 0;
     if hwnd_id == 0 {
         return None;
     }
     unsafe {
         let hwnd = hwnd_from_isize(hwnd_id);
         if hwnd.0.is_null() || !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        // A delayed focus/move event can now point at a covered window.
+        if GetForegroundWindow() != hwnd {
             return None;
         }
         let mut cloaked = 0u32;
@@ -275,10 +287,14 @@ pub fn capture_window_snapshot(hwnd_id: isize) -> Option<IconBitmap> {
         // coordinates (negative on monitors left/above the primary) go straight in.
         let copied = BitBlt(dib.dc, 0, 0, width, height, Some(screen), left, top, SRCCOPY | ROP_CODE(CAPTUREBLT)).is_ok();
         ReleaseDC(None, screen);
-        if !copied {
+        if !copied || GetForegroundWindow() != hwnd || IsIconic(hwnd).as_bool() {
             return None;
         }
-        make_bitmap(dib.pixels()?, width as u32, height as u32)
+        let pixels = dib.pixels()?;
+        let start = std::time::Instant::now();
+        let result = make_bitmap(pixels, width as u32, height as u32);
+        *conversion_us = start.elapsed().as_micros() as u64;
+        result
     }
 }
 
@@ -379,16 +395,142 @@ pub fn capture_window_print(hwnd_id: isize) -> Option<IconBitmap> {
                 crop_h = rh;
             }
         }
-        let (pixels, pw, ph) = crop_opaque(raw, width, height, crop_x, crop_y, crop_w, crop_h)?;
-        // Minimized Qt/Electron windows often paint only the title strip (≈98% black body).
-        // Do not hand that back as a preview; the worker keeps the last visible frame instead.
-        if near_black_ratio(&pixels) > 0.95
-            || (IsIconic(hwnd).as_bool()
-                && looks_like_unpainted_body(&pixels, pw as u32, ph as u32))
-        {
+        if crop_x < 0 || crop_y < 0 || crop_x + crop_w > width || crop_y + crop_h > height {
             return None;
         }
-        make_bitmap(&pixels, pw as u32, ph as u32)
+        let offset = (crop_y as usize * width as usize + crop_x as usize) * 4;
+        let frame = make_strided_bitmap(
+            raw.get(offset..)?, crop_w as u32, crop_h as u32, width as usize * 4,
+        )?;
+        (near_black_ratio(&frame.pixels) <= 0.95).then_some(frame)
+    }
+}
+
+/// Explicit Stage Wall live preview. The target keeps its own size, and DWM
+/// supplies live frames. Neither the Dock nor a cache miss can start this.
+pub struct StageLivePreview {
+    pub hwnd: isize,
+    pub pid: u32,
+    control: std::sync::mpsc::Sender<()>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl StageLivePreview {
+    pub fn finished(&self) -> bool {
+        self.thread.is_finished()
+    }
+
+    /// A real user action transfers ownership. Dropping without this signal
+    /// requests re-minimization instead.
+    pub fn take_over(self) {
+        let _ = self.control.send(());
+    }
+
+    pub fn start(cover: isize, hwnd: isize, pid: u32) -> Option<Self> {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        use std::time::Duration;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            ShowWindow, SW_SHOWNOACTIVATE, SW_SHOWMINNOACTIVE,
+        };
+        // Bound the number of cross-process restores even if an application
+        // stops pumping messages while its card leaves the viewport.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        struct Permit;
+        impl Drop for Permit {
+            fn drop(&mut self) { BUSY.store(false, Ordering::Release); }
+        }
+        if BUSY.swap(true, Ordering::AcqRel) { return None; }
+        let permit = Permit;
+        let (control, rx) = channel();
+        let thread = std::thread::Builder::new()
+            .name("macdesk-stage-live".into())
+            .spawn(move || unsafe {
+                let _permit = permit;
+                let target = hwnd_from_isize(hwnd);
+                let Some(original) = crate::windows::window_restore_rect(hwnd) else { return };
+                if !covered_source(cover, hwnd, pid, original) || !IsIconic(target).as_bool()
+                    || rx.try_recv() != Err(std::sync::mpsc::TryRecvError::Empty)
+                {
+                    return;
+                }
+                // Cross-process ShowWindow may block. Never wait on the UI thread.
+                let _ = ShowWindow(target, SW_SHOWNOACTIVATE);
+                let mut rect = RECT::default();
+                if GetWindowRect(target, &mut rect).is_err() {
+                    return;
+                }
+                loop {
+                    let mut now = RECT::default();
+                    if !crate::windows::window_belongs_to_process(hwnd, pid)
+                        || !IsWindowVisible(target).as_bool() || IsIconic(target).as_bool()
+                        || crate::windows::is_window_foreground(hwnd)
+                        || GetWindowRect(target, &mut now).is_err() || now != rect
+                        || crate::windows::window_restore_rect(hwnd) != Some(original)
+                    {
+                        return;
+                    }
+                    if !IsWindowVisible(hwnd_from_isize(cover)).as_bool() {
+                        break;
+                    }
+                    match rx.recv_timeout(Duration::from_millis(100)) {
+                        Ok(()) => return,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                        Err(RecvTimeoutError::Timeout) => {}
+                    }
+                }
+                // Check again after the wait. Never put an old placement back
+                // onto a window the user moved, activated or replaced.
+                let mut now = RECT::default();
+                if rx.try_recv().is_ok() { return; }
+                if crate::windows::window_belongs_to_process(hwnd, pid)
+                    && IsWindowVisible(target).as_bool() && !IsIconic(target).as_bool()
+                    && GetWindowRect(target, &mut now).is_ok() && now == rect
+                    && crate::windows::window_restore_rect(hwnd) == Some(original)
+                    && !crate::windows::is_window_foreground(hwnd)
+                {
+                    let _ = ShowWindow(target, SW_SHOWMINNOACTIVE);
+                }
+            }).ok()?;
+        Some(Self { hwnd, pid, control, thread })
+    }
+}
+
+fn covered_source(
+    cover: isize, hwnd: isize, pid: u32, original: macdesk_core::dock_metrics::ScreenRect,
+) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TOPMOST, WS_EX_TOOLWINDOW,
+        WPF_RESTORETOMAXIMIZED,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    let wall = hwnd_from_isize(cover);
+    let target = hwnd_from_isize(hwnd);
+    let mut bounds = RECT::default();
+    let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    let mut cloaked = 0u32;
+    unsafe {
+        let monitor = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() { return false; }
+        let style = GetWindowLongPtrW(target, GWL_EXSTYLE) as u32;
+        let (dx, dy) = if style & WS_EX_TOOLWINDOW.0 != 0 { (0, 0) } else {
+            (info.rcWork.left - info.rcMonitor.left, info.rcWork.top - info.rcMonitor.top)
+        };
+        crate::windows::window_belongs_to_process(cover, std::process::id())
+            && crate::windows::window_belongs_to_process(hwnd, pid)
+            && IsWindowVisible(wall).as_bool() && !IsIconic(wall).as_bool()
+            && GetWindowLongPtrW(wall, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0
+            && IsWindowVisible(target).as_bool() && !IsHungAppWindow(target).as_bool()
+            && GetWindowLongPtrW(target, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize == 0
+            && DwmGetWindowAttribute(target, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut c_void, 4).is_ok()
+            && cloaked == 0 && GetWindowPlacement(target, &mut placement).is_ok()
+            && placement.flags.0 & WPF_RESTORETOMAXIMIZED.0 == 0
+            && GetWindowRect(wall, &mut bounds).is_ok()
+            && original.left.saturating_add(dx) >= bounds.left && original.top.saturating_add(dy) >= bounds.top
+            && original.right.saturating_add(dx) <= bounds.right && original.bottom.saturating_add(dy) <= bounds.bottom
     }
 }
 
@@ -414,6 +556,33 @@ mod tests {
             drop(dib);
             assert!(GetCurrentObject(dc, OBJ_BITMAP).is_invalid());
         }
+    }
+
+    #[test]
+    fn cropped_rows_preserve_edges_without_copying_the_source() {
+        for (width, height) in [(3, 2), (720, 480)] {
+            let row = width * 4;
+            let stride = row + 12;
+            let mut src = vec![0; stride * height];
+            let mut expected = Vec::new();
+            for (n, line) in src.chunks_mut(stride).enumerate() {
+                line[4..4 + row].fill(60 + (n % 110) as u8);
+                expected.extend_from_slice(&line[4..4 + row]);
+            }
+            let crop = make_strided_bitmap(&src[4..], width as u32, height as u32, stride).unwrap();
+            let full = make_bitmap(&expected, width as u32, height as u32).unwrap();
+            assert_eq!(crop.pixels, full.pixels);
+            assert!(make_strided_bitmap(&src[4..src.len()-9], width as u32, height as u32, stride).is_none());
+        }
+    }
+
+    #[test]
+    fn restoring_windows_cannot_publish_blank_frames() {
+        let mut pixels = [255u8; 4].repeat(640 * 360);
+        pixels[..640 * 40 * 4].fill(65);
+        assert!(make_bitmap(&pixels, 640, 360).is_none());
+        pixels[640 * 120 * 4..640 * 200 * 4].fill(83);
+        assert!(make_bitmap(&pixels, 640, 360).is_some());
     }
 
     #[test]
@@ -477,10 +646,10 @@ mod tests {
     #[test]
     fn bilinear_preserves_edges_rounding_and_opaque_alpha() {
         let pixels = [0, 255, 0, 0, 255, 0, 255, 0, 255, 0, 255, 0, 0, 255, 0, 0];
-        assert_eq!(opaque_bilinear(&pixels, 2, 2, 1, 1), [128, 128, 128, 255]);
-        assert_eq!(opaque_bilinear(&[255; 16], 2, 2, 1, 1), [255; 4]);
-        assert_eq!(opaque_bilinear(&pixels[..8], 1, 2, 1, 1), [128, 128, 128, 255]);
-        assert_eq!(opaque_bilinear(&pixels[..8], 2, 1, 2, 1), [0, 255, 0, 255, 255, 0, 255, 255]);
+        assert_eq!(opaque_bilinear(&pixels, 2, 2, 8, 1, 1), [128, 128, 128, 255]);
+        assert_eq!(opaque_bilinear(&[255; 16], 2, 2, 8, 1, 1), [255; 4]);
+        assert_eq!(opaque_bilinear(&pixels[..8], 1, 2, 4, 1, 1), [128, 128, 128, 255]);
+        assert_eq!(opaque_bilinear(&pixels[..8], 2, 1, 8, 2, 1), [0, 255, 0, 255, 255, 0, 255, 255]);
     }
 
     #[test]

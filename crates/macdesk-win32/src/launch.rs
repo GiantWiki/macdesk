@@ -344,10 +344,23 @@ pub fn launch_async(
     std::thread::spawn(move || completed(launch(&target, &args)));
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchMode {
+    WakeOrLaunch,
+    NewInstance,
+}
+
+impl LaunchMode {
+    fn try_tray(self, args: &str) -> bool {
+        self == Self::WakeOrLaunch && args.is_empty()
+    }
+}
+
 /// Run tray discovery and activation on the launch thread. Win11 UI Automation
 /// can wait for Explorer, so it must not hold up the shared command worker.
 /// Report only actual launches to the caller, just as for a normal shortcut.
-pub fn wake_or_launch_async_on_monitor(
+pub fn launch_async_on_monitor(
+    mode: LaunchMode,
     target: &str,
     args: &str,
     monitor: Option<ScreenRect>,
@@ -357,7 +370,7 @@ pub fn wake_or_launch_async_on_monitor(
     let args = args.to_string();
     std::thread::spawn(move || {
         let launch = || completed(launch_on_monitor(&target, &args, monitor));
-        if args.is_empty() {
+        if mode.try_tray(&args) {
             crate::traybridge::wake_or_launch(&target, launch);
         } else {
             launch();
@@ -431,6 +444,14 @@ fn place_new_launch_window(outcome: &LaunchOutcome, monitor: ScreenRect, existin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_launch_never_reuses_a_tray_window() {
+        assert!(LaunchMode::WakeOrLaunch.try_tray(""));
+        assert!(!LaunchMode::WakeOrLaunch.try_tray("--profile test"));
+        assert!(!LaunchMode::NewInstance.try_tray(""));
+        assert!(!LaunchMode::NewInstance.try_tray("--profile test"));
+    }
 
     #[test]
     fn package_pin_uses_stable_identity_not_version_or_drive() {

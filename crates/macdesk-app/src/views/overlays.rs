@@ -905,6 +905,7 @@ impl OverlayHost {
                     x,
                     y,
                     button: MouseButton::Left,
+                    ..
                 } => {
                     if matches!(self.active, ActiveOverlay::ColorPicker) {
                         let (gx, gy) = macdesk_win32::windows::get_cursor_pos();
@@ -1164,6 +1165,7 @@ impl OverlayHost {
                     x,
                     y,
                     button: MouseButton::Right,
+                    ..
                 } => {
                     if matches!(self.active, ActiveOverlay::Launchpad) {
                         // Right-clicking a custom category tab enters inline rename mode!
@@ -1337,6 +1339,17 @@ impl OverlayHost {
                     missing.push(app.icon_key.clone());
                 }
                 lp_page_items.push(app);
+            }
+            // Add the next page to the same request, never start a second decoder
+            // for the icons already requested by this visible page.
+            if !missing.is_empty() && self.search_query.is_empty()
+                && self.active_category_id.is_none() && self.selection.page() == 0
+            {
+                for key in launchpad::warm_catalog_keys(&snap.catalog, &cfg.launchpad) {
+                    if gpu.get_cached_bitmap(&key).is_none() && self.requested_icons.insert(key.clone()) {
+                        missing.push(key);
+                    }
+                }
             }
             if !missing.is_empty() {
                 actions.push(AppAction::RequestCatalogIcons(missing));

@@ -14,6 +14,11 @@ use macdesk_gfx::theme::{Color, Theme};
 use std::time::{Duration, Instant};
 
 const CARD_PAD: f32 = 8.0;
+const CARD_HEADING_SIZE: f32 = 14.0;
+
+fn card_heading(card: RectF) -> RectF {
+    RectF::new(card.x + 16.0, card.y + 12.0, card.w - 32.0, 20.0)
+}
 const SMALL_W: f32 = 164.0;
 const SMALL_H: f32 = 154.0;
 const WIDE_W: f32 = 340.0; // exact SMALL_W * 2 + 12
@@ -266,6 +271,10 @@ impl WidgetsView {
     /// automatic collision repair must be persisted just like a manual drag.
     pub fn take_layout_changed(&mut self) -> bool {
         std::mem::take(&mut self.layout_changed)
+    }
+
+    pub fn media_visible(&self) -> bool {
+        self.slots.iter().any(|s| s.kind == "media" && s.win.visible)
     }
 
     pub fn any_visible(&self) -> bool {
@@ -679,6 +688,7 @@ impl WidgetsView {
                         x,
                         y,
                         button: MouseButton::Left,
+                        ..
                     } => {
                         if let Some((_, hit)) =
                             slot.hits.iter().rev().find(|(r, _)| r.contains(x, y)).cloned()
@@ -700,6 +710,7 @@ impl WidgetsView {
                         button: MouseButton::Right,
                         x,
                         y,
+                        ..
                     } => {
                         // Use the original click even if the cursor has since crossed monitors.
                         actions.push(AppAction::ShowWidgetContextMenu {
@@ -985,8 +996,8 @@ pub fn render_widget_card(
 
             c.draw_text_ex(
                 wd,
-                RectF::new(card.x + 16.0, card.y + 14.0, card.w - 32.0, 18.0),
-                12.0,
+                card_heading(card),
+                CARD_HEADING_SIZE,
                 TextWeight::SemiBold,
                 acc,
                 TextAlign::Center,
@@ -1011,9 +1022,9 @@ pub fn render_widget_card(
                 c.draw_text_ex(
                     &format!("{}  {}", now.format("%Y年%m月%d日"), wd),
                     RectF::new(card.x + 16.0, date_y, card.w - 32.0, 22.0),
-                    13.8,
+                    14.0,
                     TextWeight::SemiBold,
-                    theme.text_muted,
+                    theme.text,
                     TextAlign::Center,
                     false,
                     true,
@@ -1022,30 +1033,12 @@ pub fn render_widget_card(
                     c.draw_text_ex(
                         &format!("农历 {}", lunar_only),
                         RectF::new(card.x + 16.0, date_y + 26.0, card.w - 32.0, 20.0),
-                        12.4,
+                        14.0,
                         TextWeight::Medium,
                         acc,
                         TextAlign::Center,
                         false,
                         true,
-                    );
-                }
-                if card.h >= 260.0 {
-                    c.draw_line(
-                        card.x + 16.0,
-                        card.bottom() - 48.0,
-                        card.right() - 16.0,
-                        card.bottom() - 48.0,
-                        theme.glass_divider,
-                        0.8,
-                    );
-                    c.draw_text(
-                        "MacDesk Native 桌面时钟",
-                        RectF::new(card.x + 16.0, card.bottom() - 34.0, card.w - 32.0, 18.0),
-                        11.0,
-                        TextWeight::Normal,
-                        theme.text_tertiary,
-                        TextAlign::Center,
                     );
                 }
             } else if is_wide {
@@ -1067,9 +1060,9 @@ pub fn render_widget_card(
                 c.draw_text_ex(
                     &wide_sub,
                     RectF::new(card.x + 16.0, card.bottom() - 30.0, card.w - 32.0, 18.0),
-                    11.8,
+                    14.0,
                     TextWeight::Medium,
-                    theme.text_muted,
+                    theme.text,
                     TextAlign::Center,
                     false,
                     true,
@@ -1088,9 +1081,9 @@ pub fn render_widget_card(
                 c.draw_text_ex(
                     &short_date_lunar,
                     RectF::new(card.x + 14.0, card.bottom() - 30.0, card.w - 28.0, 18.0),
-                    11.0,
+                    14.0,
                     TextWeight::Medium,
-                    theme.text_muted,
+                    theme.text,
                     TextAlign::Center,
                     false,
                     true,
@@ -1294,19 +1287,19 @@ pub fn render_widget_card(
             if is_wide {
                 c.draw_text(
                     "系统性能",
-                    RectF::new(card.x + 14.0, card.y + 12.0, 90.0, 18.0),
-                    11.8,
+                    card_heading(card),
+                    CARD_HEADING_SIZE,
                     TextWeight::SemiBold,
-                    theme.text_muted,
+                    theme.text,
                     TextAlign::Left,
                 );
                 if hover_pos.is_none() {
                     c.draw_text(
                         &format!("MacDesk {:.1} MB", snap.stats.process_mem_mb),
-                        RectF::new(card.right() - 134.0, card.y + 12.0, 120.0, 18.0),
-                        10.5,
+                        RectF::new(card.right() - 176.0, card.y + 12.0, 160.0, 20.0),
+                        CARD_HEADING_SIZE,
                         TextWeight::SemiBold,
-                        theme.success,
+                        theme.text,
                         TextAlign::Right,
                     );
                 }
@@ -1314,17 +1307,17 @@ pub fn render_widget_card(
                 let ring_r = if is_large && card.h < 250.0 { 23.0 } else { 27.0 };
                 let xs = [card.x + 62.0, card.cx(), card.right() - 62.0];
                 c.draw_arc_ring(xs[0], cy, ring_r, 5.2, snap.stats.cpu_pct as f32 / 100.0, track, theme.accent);
-                c.draw_text(&format!("{}%", snap.stats.cpu_pct), RectF::new(xs[0] - 26.0, cy - 10.0, 52.0, 20.0), 12.0, TextWeight::Bold, theme.text, TextAlign::Center);
-                c.draw_text("CPU", RectF::new(xs[0] - 26.0, cy + ring_r + 5.0, 52.0, 16.0), 10.5, TextWeight::Medium, theme.text_muted, TextAlign::Center);
+                c.draw_text(&format!("{}%", snap.stats.cpu_pct), RectF::new(xs[0] - 26.0, cy - 10.0, 52.0, 20.0), 14.0, TextWeight::Bold, theme.text, TextAlign::Center);
+                c.draw_text("CPU", RectF::new(xs[0] - 26.0, cy + ring_r + 5.0, 52.0, 16.0), 14.0, TextWeight::Medium, theme.text, TextAlign::Center);
 
                 c.draw_arc_ring(xs[1], cy, ring_r, 5.2, snap.stats.ram_pct as f32 / 100.0, track, theme.purple);
-                c.draw_text(&format!("{}%", snap.stats.ram_pct), RectF::new(xs[1] - 26.0, cy - 10.0, 52.0, 20.0), 12.0, TextWeight::Bold, theme.text, TextAlign::Center);
-                c.draw_text("内存", RectF::new(xs[1] - 26.0, cy + ring_r + 5.0, 52.0, 16.0), 10.5, TextWeight::Medium, theme.text_muted, TextAlign::Center);
+                c.draw_text(&format!("{}%", snap.stats.ram_pct), RectF::new(xs[1] - 26.0, cy - 10.0, 52.0, 20.0), 14.0, TextWeight::Bold, theme.text, TextAlign::Center);
+                c.draw_text("内存", RectF::new(xs[1] - 26.0, cy + ring_r + 5.0, 52.0, 16.0), 14.0, TextWeight::Medium, theme.text, TextAlign::Center);
 
                 let net_p = ((snap.stats.net_rx_bps as f32) / (10.0 * 1024.0 * 1024.0)).clamp(0.05, 1.0);
                 c.draw_arc_ring(xs[2], cy, ring_r, 5.2, net_p, track, theme.success);
-                c.draw_text_ex(&format_net_speed_short(snap.stats.net_rx_bps), RectF::new(xs[2] - 26.0, cy - 9.0, 52.0, 18.0), 9.6, TextWeight::Bold, theme.text, TextAlign::Center, false, true);
-                c.draw_text("下行网速", RectF::new(xs[2] - 32.0, cy + ring_r + 5.0, 64.0, 16.0), 10.5, TextWeight::Medium, theme.text_muted, TextAlign::Center);
+                c.draw_text_ex(&format_net_speed_short(snap.stats.net_rx_bps), RectF::new(xs[2] - 26.0, cy - 9.0, 52.0, 18.0), 14.0, TextWeight::Bold, theme.text, TextAlign::Center, false, true);
+                c.draw_text("下行网速", RectF::new(xs[2] - 32.0, cy + ring_r + 5.0, 64.0, 16.0), 14.0, TextWeight::Medium, theme.text, TextAlign::Center);
 
                 if is_large {
                     let by = cy + ring_r + 28.0;
@@ -1337,8 +1330,8 @@ pub fn render_widget_card(
                     let row_gap = ((card.bottom() - by - 16.0) / 3.0).clamp(27.0, 46.0);
                     for (i, (lbl, val, ratio, col)) in rows.iter().enumerate() {
                         let ry = by + 10.0 + i as f32 * row_gap;
-                        c.draw_text(lbl, RectF::new(card.x + 16.0, ry, 160.0, 16.0), 11.0, TextWeight::Medium, theme.text, TextAlign::Left);
-                        c.draw_text(val, RectF::new(card.right() - 110.0, ry, 94.0, 16.0), 11.0, TextWeight::Bold, *col, TextAlign::Right);
+                        c.draw_text(lbl, RectF::new(card.x + 16.0, ry, 160.0, 16.0), 14.0, TextWeight::Medium, theme.text, TextAlign::Left);
+                        c.draw_text(val, RectF::new(card.right() - 110.0, ry, 94.0, 16.0), 14.0, TextWeight::Bold, *col, TextAlign::Right);
                         let pb = RectF::new(card.x + 16.0, ry + (row_gap * 0.52).clamp(18.0, 24.0), card.w - 32.0, 5.5);
                         c.fill_rounded_rect(pb, 2.75, track);
                         c.fill_rounded_rect(RectF::new(pb.x, pb.y, pb.w * ratio.clamp(0.0, 1.0), pb.h), 2.75, *col);
@@ -1349,9 +1342,9 @@ pub fn render_widget_card(
                 c.draw_text(
                     "性能",
                     RectF::new(card.x + 14.0, card.y + 12.0, 48.0, 18.0),
-                    11.5,
+                    14.0,
                     TextWeight::SemiBold,
-                    theme.text_muted,
+                    theme.text,
                     TextAlign::Left,
                 );
                 let cy = card.y + 74.0;
@@ -1360,9 +1353,9 @@ pub fn render_widget_card(
                 c.draw_text_ex(
                     &format!("CPU | 内存 {}%", snap.stats.ram_pct),
                     RectF::new(card.x + 10.0, card.bottom() - 28.0, card.w - 20.0, 16.0),
-                    10.5,
+                    14.0,
                     TextWeight::Medium,
-                    theme.text_muted,
+                    theme.text,
                     TextAlign::Center,
                     false,
                     true,
@@ -2203,11 +2196,11 @@ pub fn render_widget_card(
                     Color::rgb_u8(46, 74, 112, 0.95),
                 ),
                 Some("❄") => (
-                    Color::rgb_u8(84, 148, 210, 0.92),
+                    Color::rgb_u8(54, 101, 153, 0.96),
                     Color::rgb_u8(52, 102, 168, 0.95),
                 ),
                 _ => (
-                    Color::rgb_u8(46, 134, 222, 0.90),
+                    Color::rgb_u8(31, 96, 170, 0.96),
                     Color::rgb_u8(27, 82, 168, 0.94),
                 ),
             };
@@ -2222,8 +2215,8 @@ pub fn render_widget_card(
 
             c.draw_text_ex(
                 display_city,
-                RectF::new(card.x + 14.0, card.y + 12.0, card.w - 28.0, 20.0),
-                13.0,
+                card_heading(card),
+                CARD_HEADING_SIZE,
                 TextWeight::SemiBold,
                 white,
                 TextAlign::Center,
@@ -2256,7 +2249,7 @@ pub fn render_widget_card(
                 c.draw_text_ex(
                     &sub,
                     RectF::new(card.x + 14.0, sub_y, card.w - 28.0, 20.0),
-                    11.0,
+                    14.0,
                     TextWeight::Normal,
                     white.with_alpha(0.90),
                     TextAlign::Center,
@@ -2279,7 +2272,7 @@ pub fn render_widget_card(
                     let tw = (card.w - 38.0) * 0.5;
                     let ty0 = sub_y + 26.0;
                     let th = ((card.bottom() - ty0 - 20.0) * 0.5).clamp(38.0, 68.0);
-                    let val_fs = if th < 50.0 { 13.5 } else { 16.5 };
+                    let val_fs = if th < 50.0 { 14.0 } else { 16.5 };
                     for (i, (k, v)) in tiles.iter().enumerate() {
                         let tr = RectF::new(
                             card.x + 14.0 + (i % 2) as f32 * (tw + 10.0),
@@ -2288,7 +2281,7 @@ pub fn render_widget_card(
                             th,
                         );
                         c.fill_rounded_rect(tr, 12.0, Color::rgba(1.0, 1.0, 1.0, 0.14));
-                        c.draw_text(k, RectF::new(tr.x + 10.0, tr.y + 6.0, tr.w - 20.0, 15.0), 10.0, TextWeight::Medium, white.with_alpha(0.80), TextAlign::Left);
+                        c.draw_text(k, RectF::new(tr.x + 10.0, tr.y + 6.0, tr.w - 20.0, 15.0), 14.0, TextWeight::Medium, white.with_alpha(0.80), TextAlign::Left);
                         c.draw_text_ex(v, RectF::new(tr.x + 10.0, tr.y + (th * 0.44).clamp(19.0, 30.0), tr.w - 20.0, 22.0), val_fs, TextWeight::Bold, white, TextAlign::Left, false, true);
                     }
                 }
@@ -2305,7 +2298,7 @@ pub fn render_widget_card(
                 c.draw_text_ex(
                     err_hint,
                     RectF::new(card.x + 14.0, card.bottom() - 30.0, card.w - 28.0, 18.0),
-                    10.5,
+                    14.0,
                     TextWeight::Normal,
                     white.with_alpha(0.86),
                     TextAlign::Left,
@@ -2319,14 +2312,6 @@ pub fn render_widget_card(
                     22.0,
                     TextWeight::Bold,
                     white,
-                    TextAlign::Left,
-                );
-                c.draw_text(
-                    "点击切换城市 | 拖拽自由摆放",
-                    RectF::new(card.x + 14.0, card.bottom() - 30.0, card.w - 28.0, 18.0),
-                    10.5,
-                    TextWeight::Normal,
-                    white.with_alpha(0.86),
                     TextAlign::Left,
                 );
             }

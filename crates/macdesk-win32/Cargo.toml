@@ -17,6 +17,8 @@ serde_json.workspace = true
 windows-core.workspace = true
 windows = { workspace = true, features = [
     "Media_Control",
+    "Storage_Streams",
+    "Graphics_Imaging",
     "Foundation",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Display",

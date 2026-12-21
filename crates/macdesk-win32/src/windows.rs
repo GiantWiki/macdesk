@@ -1902,7 +1902,7 @@ pub fn is_live_app_window(hwnd_id: isize, process_id: u32) -> bool {
         && !is_cloaked(hwnd)
 }
 
-fn window_process_id(hwnd_id: isize) -> u32 {
+pub fn window_process_id(hwnd_id: isize) -> u32 {
     let mut owner = 0;
     unsafe { GetWindowThreadProcessId(hwnd_from_isize(hwnd_id), Some(&mut owner)) };
     owner
@@ -2358,7 +2358,8 @@ pub fn focus_window_on_monitor_async(
                         // The hotkey may have hidden the client while this request waited.
                         let path = query_exe_path(pid);
                         if tray_chat_group_for_exe_path(&path).is_some() {
-                            crate::launch::wake_or_launch_async_on_monitor(
+                            crate::launch::launch_async_on_monitor(
+                                crate::launch::LaunchMode::WakeOrLaunch,
                                 &path,
                                 "",
                                 monitor,

@@ -13,8 +13,7 @@ use macdesk_core::state::{
 };
 use macdesk_win32::ai_relay::{discover_local_relays, query_relay_quota};
 use macdesk_win32::apps::{
-    discover_recommended_pins, list_folder_entries_with_kind, list_recent_downloads,
-    scan_app_catalog,
+    discover_recommended_pins, list_recent_downloads,
 };
 use macdesk_win32::audio;
 use macdesk_win32::brightness;
@@ -30,7 +29,7 @@ use macdesk_win32::notifications::{
     read_windows_notifications_if_changed, NotificationDirWatcher, WpnDbStamp,
 };
 use macdesk_win32::osd_suppress::suppress_win10_native_osd;
-use macdesk_win32::peripherals::query_peripheral_batteries;
+use macdesk_win32::peripherals::query_peripheral_snapshot;
 use macdesk_win32::proxy::probe_proxy_status;
 use macdesk_win32::traybridge::{
     list_tray_items, read_win11_notify_icon_snapshot,
@@ -39,11 +38,11 @@ use macdesk_win32::updater::{check_github_update, download_release_asset, stage_
 use macdesk_win32::util::is_os_dark_mode;
 use macdesk_win32::wallpapers::{
     apply_wallpaper, build_frosted_wallpaper_bgra_with_blur, current_wallpaper, discover_wallpapers,
-    extract_wallpaper_thumb_bgra, pick_file_dialog, pick_folder_dialog,
+    extract_wallpaper_thumb_bgra, pick_file_dialog,
 };
 use macdesk_win32::wallhaven::fetch_featured_wallpapers;
 use macdesk_win32::weather::{fetch_weather_for_city, normalize_weather_city_key};
-use macdesk_win32::window_preview::{capture_window_print, capture_window_snapshot, session_input_idle_ms};
+use macdesk_win32::window_preview::{capture_window_print, session_input_idle_ms};
 use macdesk_win32::windows::{
     foreground_window_geom_sig, foreground_window_hwnd, get_desktop_icons_visible,
     get_primary_monitor_rects, open_native_system_tray, scan_desktop_windows,
@@ -78,13 +77,22 @@ static SCANS: AtomicU64 = AtomicU64::new(0);
 static SCAN_US: AtomicU64 = AtomicU64::new(0);
 static SCAN_CHANGES: AtomicU64 = AtomicU64::new(0);
 static CAPTURES: AtomicU64 = AtomicU64::new(0);
+static CONVERSION_US: AtomicU64 = AtomicU64::new(0);
+static QUERY_US: AtomicU64 = AtomicU64::new(0);
+static QUERY_COUNT: AtomicU64 = AtomicU64::new(0);
+static FALLBACK_US: AtomicU64 = AtomicU64::new(0);
+static FALLBACK_COUNT: AtomicU64 = AtomicU64::new(0);
+static PREVIEW_HITS: AtomicU64 = AtomicU64::new(0);
 static CAPTURE_US: AtomicU64 = AtomicU64::new(0);
 
 pub fn smoke_counters() -> String {
-    format!("scans={} scan_us={} changed={} captures={} capture_us={}",
+    format!("scans={} scan_us={} changed={} captures={} capture_us={} conversion_us={} peripheral_queries={} peripheral_us={} fallback_calls={} fallback_us={} cache_hits={}",
         SCANS.load(Ordering::Relaxed), SCAN_US.load(Ordering::Relaxed),
         SCAN_CHANGES.load(Ordering::Relaxed), CAPTURES.load(Ordering::Relaxed),
-        CAPTURE_US.load(Ordering::Relaxed))
+        CAPTURE_US.load(Ordering::Relaxed), CONVERSION_US.load(Ordering::Relaxed),
+        QUERY_COUNT.load(Ordering::Relaxed), QUERY_US.load(Ordering::Relaxed),
+        FALLBACK_COUNT.load(Ordering::Relaxed), FALLBACK_US.load(Ordering::Relaxed),
+        PREVIEW_HITS.load(Ordering::Relaxed))
 }
 
 // PrintWindow can block in another application. Limit outstanding calls even
@@ -93,20 +101,35 @@ pub fn smoke_counters() -> String {
 struct PreviewJobs {
     active: HashSet<isize>,
     pending: std::collections::VecDeque<isize>,
+    stage_pending: std::collections::VecDeque<(isize, u32)>,
 }
 
 struct PreviewSlot {
     jobs: Arc<Mutex<PreviewJobs>>,
     hwnd: isize,
+    stage_pid: Option<u32>,
 }
 
 impl PreviewSlot {
     fn reserve(jobs: &Arc<Mutex<PreviewJobs>>, hwnd: isize) -> Option<Self> {
+        Self::reserve_for(jobs, hwnd, None)
+    }
+
+    fn reserve_for(jobs: &Arc<Mutex<PreviewJobs>>, hwnd: isize, stage_pid: Option<u32>) -> Option<Self> {
         let mut state = jobs.lock();
         if state.active.contains(&hwnd) || state.pending.contains(&hwnd) {
             return None;
         }
+        if state.stage_pending.iter().any(|(id, _)| *id == hwnd) {
+            if stage_pid.is_some() { return None; }
+            state.stage_pending.retain(|(id, _)| *id != hwnd);
+        }
         if state.active.len() >= 4 {
+            if let Some(pid) = stage_pid {
+                if state.stage_pending.len() >= 32 { state.stage_pending.pop_front(); }
+                state.stage_pending.push_back((hwnd, pid));
+                return None;
+            }
             // Keep only the latest popover's worth of outstanding requests.
             if state.pending.len() >= 5 {
                 state.pending.pop_front();
@@ -115,7 +138,7 @@ impl PreviewSlot {
             return None;
         }
         state.active.insert(hwnd);
-        Some(Self { jobs: jobs.clone(), hwnd })
+        Some(Self { jobs: jobs.clone(), hwnd, stage_pid })
     }
 
     // Hand off under the same lock so a fifth request cannot be stranded
@@ -123,7 +146,13 @@ impl PreviewSlot {
     fn advance(&mut self) -> bool {
         let mut state = self.jobs.lock();
         state.active.remove(&self.hwnd);
-        let Some(next) = state.pending.pop_front() else {
+        self.stage_pid = None;
+        let next = state.pending.pop_front().or_else(|| {
+            let (hwnd, pid) = state.stage_pending.pop_front()?;
+            self.stage_pid = Some(pid);
+            Some(hwnd)
+        });
+        let Some(next) = next else {
             self.hwnd = 0;
             return false;
         };
@@ -143,13 +172,9 @@ impl Drop for PreviewSlot {
 
 /// Small RAM LRU of minimized-window last frames. Kept outside the app-icon cache so
 /// large previews never evict Dock/Launchpad icons.
-struct WindowPreviewEntry {
-    bmp: Arc<IconBitmap>,
-    fingerprint: u64,
-}
-
 struct WindowPreviewCache {
-    entries: HashMap<isize, WindowPreviewEntry>,
+    generation: u64,
+    entries: HashMap<isize, (u32, Arc<IconBitmap>)>,
     order: std::collections::VecDeque<isize>,
 }
 
@@ -157,26 +182,27 @@ impl WindowPreviewCache {
     const MAX_ENTRIES: usize = 16;
     fn new() -> Self {
         Self {
+            generation: 0,
             entries: HashMap::with_capacity(8),
             order: std::collections::VecDeque::with_capacity(8),
         }
     }
     fn get(&mut self, hwnd: isize) -> Option<Arc<IconBitmap>> {
-        let bmp = self.entries.get(&hwnd)?.bmp.clone();
+        let (pid, bmp) = self.entries.get(&hwnd)?;
+        if *pid != macdesk_win32::windows::window_process_id(hwnd) {
+            self.entries.remove(&hwnd);
+            self.order.retain(|k| *k != hwnd);
+            return None;
+        }
+        let bmp = bmp.clone();
         self.order.retain(|k| *k != hwnd);
         self.order.push_back(hwnd);
         Some(bmp)
     }
-    fn insert(&mut self, hwnd: isize, bmp: Arc<IconBitmap>, fingerprint: u64) {
+    fn insert(&mut self, hwnd: isize, bmp: Arc<IconBitmap>) {
         self.order.retain(|k| *k != hwnd);
         self.order.push_back(hwnd);
-        self.entries.insert(
-            hwnd,
-            WindowPreviewEntry {
-                bmp,
-                fingerprint,
-            },
-        );
+        self.entries.insert(hwnd, (macdesk_win32::windows::window_process_id(hwnd), bmp));
         while self.entries.len() > Self::MAX_ENTRIES {
             if let Some(oldest) = self.order.pop_front() {
                 self.entries.remove(&oldest);
@@ -187,20 +213,25 @@ impl WindowPreviewCache {
     }
     /// Stores a freshly captured frame only when its contents changed. Failed captures never
     /// reach this function, so any previous good frame stays visible instead of being erased.
-    fn insert_if_changed(&mut self, hwnd: isize, bmp: Arc<IconBitmap>, fingerprint: u64) -> bool {
-        if self
-            .entries
-            .get(&hwnd)
-            .is_some_and(|entry| entry.fingerprint == fingerprint)
-        {
+    fn insert_if_changed(&mut self, hwnd: isize, bmp: IconBitmap) -> bool {
+        // The previous frame is already resident. Slice equality can stop at the first
+        // difference and compares the last byte too, without a second lossy digest.
+        if self.entries.get(&hwnd).is_some_and(|(pid, old)| {
+            *pid == macdesk_win32::windows::window_process_id(hwnd) && old.width == bmp.width && old.height == bmp.height && old.pixels == bmp.pixels
+        }) {
             self.order.retain(|k| *k != hwnd);
             self.order.push_back(hwnd);
             return false;
         }
-        self.insert(hwnd, bmp, fingerprint);
+        self.insert(hwnd, Arc::new(bmp));
         true
     }
+    fn prune_closed(&mut self) {
+        self.entries.retain(|hwnd, (pid, _)| macdesk_win32::windows::window_belongs_to_process(*hwnd, *pid));
+        self.order.retain(|h| self.entries.contains_key(h));
+    }
     fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.entries.clear();
         self.order.clear();
     }
@@ -208,46 +239,36 @@ impl WindowPreviewCache {
 
 // Rolling frames stay in RAM. Only RequestWindowPreview should wake the UI
 // and upload a bitmap for an actually minimized window.
+#[cfg(test)]
 fn cache_window_preview(
     cache: &Mutex<WindowPreviewCache>,
     hwnd: isize,
     bmp: IconBitmap,
 ) -> bool {
-    let fp = preview_fingerprint(&bmp);
-    cache.lock().insert_if_changed(hwnd, Arc::new(bmp), fp)
+    cache.lock().insert_if_changed(hwnd, bmp)
+}
+
+fn update_visible_preview(cache: &Mutex<WindowPreviewCache>, hwnd: isize) -> Option<bool> {
+    let generation = cache.lock().generation;
+    let bmp = capture_live_preview(hwnd)?;
+    let mut current = cache.lock();
+    if generation != current.generation {
+        return None;
+    }
+    Some(current.insert_if_changed(hwnd, bmp))
 }
 
 /// Captures the visible frame of `hwnd` with a non-blocking screen BitBlt. Never use
 /// `PrintWindow` here: it can block forever on some Electron windows and freeze the event hub.
 fn capture_live_preview(hwnd: isize) -> Option<IconBitmap> {
+    let owner = macdesk_win32::windows::window_process_id(hwnd);
     let started = Instant::now();
-    let result = capture_window_snapshot(hwnd);
+    let mut conversion = 0;
+    let result = macdesk_win32::window_preview::capture_snapshot_timed(hwnd, &mut conversion);
+    CONVERSION_US.fetch_add(conversion, Ordering::Relaxed);
     CAPTURES.fetch_add(1, Ordering::Relaxed);
     CAPTURE_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-    result
-}
-
-/// Full-frame content fingerprint. Hashing every pixel is cheap at preview resolution and
-/// avoids missing small UI changes between two periodic captures.
-fn preview_fingerprint(bmp: &IconBitmap) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    hash ^= bmp.width as u64;
-    hash = hash.wrapping_mul(0x100_0000_01b3);
-    hash ^= bmp.height as u64;
-    hash = hash.wrapping_mul(0x100_0000_01b3);
-    let mut i = 0;
-    while i + 4 <= bmp.pixels.len() {
-        let px = u32::from_le_bytes([
-            bmp.pixels[i],
-            bmp.pixels[i + 1],
-            bmp.pixels[i + 2],
-            bmp.pixels[i + 3],
-        ]);
-        hash ^= px as u64;
-        hash = hash.wrapping_mul(0x100_0000_01b3);
-        i += 4;
-    }
-    hash
+    result.filter(|_| macdesk_win32::windows::window_belongs_to_process(hwnd, owner))
 }
 
 /// Queries the Recycle Bin on a detached thread. `SHQueryRecycleBinW` can block indefinitely
@@ -283,14 +304,23 @@ fn spawn_peripheral_query(
     if in_flight.swap(true, Ordering::AcqRel) {
         return;
     }
-    std::thread::Builder::new()
+    // Dropped on completion, unwind, or failure to start a thread.
+    struct Reset(Arc<AtomicBool>);
+    impl Drop for Reset {
+        fn drop(&mut self) { self.0.store(false, Ordering::Release); }
+    }
+    let guard = Reset(in_flight);
+    let _ = std::thread::Builder::new()
         .name("macdesk-peripheral-query".into())
         .spawn(move || {
-            let list = query_peripheral_batteries();
-            let _ = tx.send(WorkerEvent::PeripheralsUpdated(list));
+            let start = Instant::now();
+            let (list, headphones) = query_peripheral_snapshot();
+            QUERY_US.fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+            QUERY_COUNT.fetch_add(1, Ordering::Relaxed);
+            let _ = tx.send(WorkerEvent::PeripheralsUpdated(list, headphones));
+            drop(guard);
             notify();
-        })
-        .ok();
+        });
 }
 
 /// Safety-net rescan period in case a shell/WinEvent notification is missed (the event hub
@@ -326,17 +356,15 @@ struct AppIconCacheEntry {
 }
 
 /// Bounded RAM cache of already-extracted application icons, keyed by (icon key, pixel size).
-/// Shell icon extraction is expensive and cannot be cancelled once started; keeping the decoded
-/// bitmaps here means re-opening Launchpad (or re-uploading after a GPU LRU eviction) never
-/// touches the Shell again — only a cheap channel clone + texture upload happens.
+/// Retain decoded copies while the panel is in use, then rely on the shared GPU cache.
 struct AppIconCache {
     entries: HashMap<(String, i32), AppIconCacheEntry>,
     clock: u64,
 }
 
 impl AppIconCache {
-    const MAX_ENTRIES: usize = 512;
-    const EVICT_BATCH: usize = 64;
+    const MAX_ENTRIES: usize = 96;
+    const EVICT_BATCH: usize = 24;
 
     fn new() -> Self {
         Self {
@@ -390,6 +418,20 @@ fn app_icon_cached_or_extract(
     let bmp = Arc::new(extract_icon_bgra(key, px)?);
     cache.lock().insert(key, px, bmp.clone());
     Some(bmp)
+}
+
+/// Ask the Windows heap manager to decommit unused heap pages. Never evict live
+/// working-set pages or change the process working-set limits.
+fn release_free_heap_pages() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn HeapSetInformation(heap: *mut std::ffi::c_void, class: i32, data: *mut u32, len: usize) -> i32;
+    }
+    // HeapOptimizeResources, HEAP_OPTIMIZE_RESOURCES_INFORMATION { Version, Flags }.
+    let mut info = [1u32, 0];
+    unsafe {
+        HeapSetInformation(std::ptr::null_mut(), 3, info.as_mut_ptr(), std::mem::size_of_val(&info));
+    }
 }
 
 impl ComGuard {
@@ -469,6 +511,7 @@ pub enum WorkerCommand {
     OpenNativeTray,
     LoadDownloads,
     LoadCatalog,
+    ReleaseIdleResources,
     LoadWallpapers,
     LoadAudioAndBrightness,
     LoadLogs,
@@ -478,7 +521,6 @@ pub enum WorkerCommand {
     ExtractIconsBatch(Vec<String>),
     ExtractWin11Icons(Vec<String>),
     InvalidateIcons(Vec<String>),
-    ListFolderBox { path: String },
     DiscoverRecommendedPins,
     AutoDiscoverRelays,
     ToggleDesktopIcons,
@@ -490,7 +532,7 @@ pub enum WorkerCommand {
     PickCustomApp { launchpad: bool },
     PickMediaLyrics((String, String, String)),
     LookupMediaLyrics(MediaState),
-    PickFolderBoxForDock,
+    LoadCover(u64, (String, String, String)),
     SetVolume(u8),
     StepVolume(i32),
     ToggleMute,
@@ -498,8 +540,9 @@ pub enum WorkerCommand {
     SetAppVolume(String, u8),
     SetAppMute(String, bool),
     SetBrightness(u8),
+    SeekMedia((String, String, String), f64),
     MediaCmd(&'static str),
-    LaunchApp { path: String, args: String, monitor: Option<ScreenRect> },
+    LaunchApp { mode: macdesk_win32::launch::LaunchMode, path: String, args: String, monitor: Option<ScreenRect> },
     EmptyRecycleBin,
     SuppressOsd(bool),
     DismissNotif(i64),
@@ -511,6 +554,7 @@ pub enum WorkerCommand {
     PulseTrayHover { item: TrayAppItem },
     /// Provide a cached last frame (or an on-demand offscreen capture) for a minimized window.
     RequestWindowPreview(isize),
+    RequestStagePreview(isize, u32),
     CheckUpdate { current_version: String },
     DownloadUpdate { asset: AssetIdentity, mirror: String },
     InstallUpdate(InstallRequest),
@@ -593,8 +637,11 @@ fn command_batch(commands: impl IntoIterator<Item = WorkerCommand>) -> Vec<Worke
 pub enum WorkerEvent {
     WindowsUpdated(Box<WindowScanResult>),
     StatsUpdated(SystemStats),
-    PeripheralsUpdated(Vec<PeripheralBattery>),
+    PeripheralsUpdated(Vec<PeripheralBattery>, Vec<(String, String)>),
+    OutputChanged(String, String),
+    CoverReady(u64, Option<Vec<u8>>),
     AudioUpdated(Box<AudioState>),
+    SeekCompleted((String, String, String), bool),
     MediaUpdated(Box<MediaState>),
     PrivacyUpdated { mic: bool, cam: bool },
     NotificationsUpdated(Vec<NotificationItem>),
@@ -606,7 +653,6 @@ pub enum WorkerEvent {
     TrayActionUnavailable(String),
     AppLaunchFailed { name: String, reason: String },
     DownloadsUpdated(Vec<String>),
-    FolderBoxLoaded { path: String, entries: Vec<(String, bool)> },
     RecommendedPinsReady(Vec<DockPin>),
     RelaysDiscovered(Vec<AiRelayConfig>),
     CatalogUpdated(Vec<AppCatalogItem>),
@@ -632,7 +678,6 @@ pub enum WorkerEvent {
         result: Result<macdesk_core::lyrics::Lyrics, String>,
     },
     MediaLyricsMatched(Option<macdesk_core::lyrics::Lyrics>),
-    PickedFolderBox(String),
     Update(UpdateEvent),
 }
 
@@ -655,6 +700,8 @@ pub struct BackgroundRuntime {
     wake_pending: Arc<AtomicBool>,
     session_locked: Arc<AtomicBool>,
     fullscreen_active: Arc<AtomicBool>,
+    window_previews: Arc<Mutex<WindowPreviewCache>>,
+    preview_jobs: Arc<Mutex<PreviewJobs>>,
     own_hwnds: Arc<Mutex<HashSet<isize>>>,
     shared_dpi: Arc<Mutex<f32>>,
     threads: Vec<std::thread::JoinHandle<()>>,
@@ -688,6 +735,7 @@ impl BackgroundRuntime {
         let seen_icons: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::with_capacity(64)));
         let app_icons: Arc<Mutex<AppIconCache>> = Arc::new(Mutex::new(AppIconCache::new()));
         let cfg_shared = Arc::new(Mutex::new(Arc::new(store.data.clone())));
+        let preview_jobs = Arc::new(Mutex::new(PreviewJobs::default()));
         let window_previews: Arc<Mutex<WindowPreviewCache>> =
             Arc::new(Mutex::new(WindowPreviewCache::new()));
         let shared_dpi = Arc::new(Mutex::new(dpi_scale.max(0.5)));
@@ -736,6 +784,9 @@ impl BackgroundRuntime {
             let ev_tx_d = event_tx.clone();
             let notify_v = make_notify();
             let notify_d = make_notify();
+            let notify_p = make_notify();
+            let tx_p = event_tx.clone();
+            let refreshing = peripherals_in_flight.clone();
             if let Some(h) = audio::spawn_volume_callback_thread(
                 move |vol, muted| {
                     let _ = ev_tx_v.send(WorkerEvent::VolumeOsd { volume: vol, muted });
@@ -743,9 +794,11 @@ impl BackgroundRuntime {
                 },
                 move || {
                     let st = audio::query_audio_state();
+                    let _ = ev_tx_d.send(WorkerEvent::OutputChanged(st.default_id.clone(), st.device_name.clone()));
                     let _ = ev_tx_d.send(WorkerEvent::AudioUpdated(Box::new(st)));
                     notify_d();
                 },
+                move || spawn_peripheral_query(refreshing.clone(), tx_p.clone(), notify_p.clone()),
                 stop_event,
             ) {
                 threads.push(h);
@@ -765,6 +818,7 @@ impl BackgroundRuntime {
             let app_icons_c = app_icons.clone();
             let cfg_c = cfg_shared.clone();
             let locked_c = session_locked.clone();
+            let fs_c = fullscreen_active.clone();
             let preview_cache_c = window_previews.clone();
             let dpi_c = shared_dpi.clone();
             let bsig_c = backdrop_sig.clone();
@@ -772,7 +826,7 @@ impl BackgroundRuntime {
             let notify = make_notify();
             let notify_bg = make_notify();
             let notify_preview = make_notify();
-            let preview_capture_inflight = Arc::new(Mutex::new(PreviewJobs::default()));
+            let preview_capture_inflight = preview_jobs.clone();
             let preview_stop = stop.clone();
 
             if let Ok(h) = std::thread::Builder::new()
@@ -784,11 +838,11 @@ impl BackgroundRuntime {
                     }
                     let mut installer: Option<std::thread::JoinHandle<()>> = None;
                     let mut catalog_loaded = false;
+                    let mut packed_icons = crate::shell_batch::PackedIcons::default();
                     let mut cached_catalog: Vec<AppCatalogItem> = Vec::new();
                     let mut wallpapers_loaded = false;
                     let mut cached_wallpapers: Vec<WallpaperItem> = Vec::new();
                     let cached_remote_wallpapers = Arc::new(Mutex::new(Vec::<WallpaperItem>::new()));
-                    let catalog_icons_preloading = Arc::new(AtomicBool::new(false));
 
                     // Pure blocking recv() — literally 0.000% idle CPU and 0 wakeups/sec!
                     while let Ok(first_cmd) = cmd_rx.recv() {
@@ -879,63 +933,20 @@ impl BackgroundRuntime {
                                     let _ = ev_tx.send(WorkerEvent::DownloadsUpdated(dl));
                                     notify();
                                 }
+                                WorkerCommand::ReleaseIdleResources => {
+                                    // GPU textures remain available on reopen. No shell calls on the UI thread.
+                                    app_icons_c.lock().entries.clear();
+                                    release_free_heap_pages();
+                                }
                                 WorkerCommand::LoadCatalog => {
-                                    if !catalog_loaded {
-                                        cached_catalog = scan_app_catalog();
+                                    let fresh_scan = !catalog_loaded;
+                                    if fresh_scan {
+                                        cached_catalog = crate::shell_batch::catalog();
                                         catalog_loaded = true;
                                     }
                                     let _ = ev_tx
                                         .send(WorkerEvent::CatalogUpdated(cached_catalog.clone()));
                                     notify();
-                                    // Preload EVERY catalog icon once at boot (or on the first load when
-                                    // called later) on a dedicated thread. The command thread must stay free
-                                    // for window/config commands, and Launchpad's first open must find the
-                                    // textures already uploaded instead of waiting on Shell extraction.
-                                    // Warm entries come straight from the RAM cache: a reopen never touches
-                                    // the Shell again, even after a GPU LRU eviction.
-                                    if !catalog_icons_preloading.swap(true, Ordering::AcqRel) {
-                                        let icon_px = if *dpi_c.lock() >= 1.75 { 144 } else { 112 };
-                                        let mut keys: Vec<String> = Vec::with_capacity(cached_catalog.len());
-                                        for app in &cached_catalog {
-                                            if !app.icon_key.is_empty()
-                                                && !keys.iter().any(|k| k == &app.icon_key)
-                                            {
-                                                keys.push(app.icon_key.clone());
-                                            }
-                                        }
-                                        let preload_cache = app_icons_c.clone();
-                                        let preload_tx = ev_tx.clone();
-                                        let preload_notify = notify_bg.clone();
-                                        let preload_flag = catalog_icons_preloading.clone();
-                                        let spawned = std::thread::Builder::new()
-                                            .name("macdesk-catalog-icons".into())
-                                            .spawn(move || {
-                                                let _com = ComGuard::init(COINIT_APARTMENTTHREADED);
-                                                let mut sent = 0usize;
-                                                for key in keys {
-                                                    if let Some(bmp) = app_icon_cached_or_extract(
-                                                        &preload_cache,
-                                                        &key,
-                                                        icon_px,
-                                                    ) {
-                                                        let _ = preload_tx.send(
-                                                            WorkerEvent::IconReady(key, bmp),
-                                                        );
-                                                        sent += 1;
-                                                        if sent % 4 == 0 {
-                                                            preload_notify();
-                                                        }
-                                                    }
-                                                }
-                                                if sent % 4 != 0 {
-                                                    preload_notify();
-                                                }
-                                                preload_flag.store(false, Ordering::Release);
-                                            });
-                                        if spawned.is_err() {
-                                            catalog_icons_preloading.store(false, Ordering::Release);
-                                        }
-                                    }
                                 }
                                 WorkerCommand::LoadWallpapers => {
                                     log_c.debug("wallpaper", "开始加载本地与在线壁纸目录");
@@ -1000,7 +1011,7 @@ impl BackgroundRuntime {
                                                             &wall.thumbnail_url,
                                                         )
                                                     {
-                                                        let _ = macdesk_win32::winhttp::http_download_to_file_direct(
+                                                        let _ = macdesk_win32::winhttp::http_download_to_file(
                                                             &wall.thumbnail_url,
                                                             &thumb_path,
                                                             concat!("User-Agent: MacDesk/", env!("CARGO_PKG_VERSION"), "\r\n"),
@@ -1054,7 +1065,7 @@ impl BackgroundRuntime {
                                                             &w.thumbnail_url,
                                                         )
                                                     {
-                                                        let _ = macdesk_win32::winhttp::http_download_to_file_direct(
+                                                        let _ = macdesk_win32::winhttp::http_download_to_file(
                                                             &w.thumbnail_url,
                                                             &thumb,
                                                             concat!("User-Agent: MacDesk/", env!("CARGO_PKG_VERSION"), "\r\n"),
@@ -1151,6 +1162,7 @@ impl BackgroundRuntime {
                                 }
                                 WorkerCommand::RefreshNow => {
                                     catalog_loaded = false;
+                                    packed_icons = crate::shell_batch::PackedIcons::default();
                                     wallpapers_loaded = false;
                                     let st = audio::query_audio_state();
                                     let _ = ev_tx.send(WorkerEvent::AudioUpdated(Box::new(st)));
@@ -1218,18 +1230,29 @@ impl BackgroundRuntime {
                                 WorkerCommand::ExtractIconsBatch(paths) => {
                                     let icon_px = if *dpi_c.lock() >= 1.75 { 144 } else { 112 };
                                     let mut sent = 0usize;
+                                    let mut emit = |path, bmp| {
+                                        let _ = ev_tx.send(WorkerEvent::IconReady(path, bmp));
+                                        sent += 1;
+                                        if sent % 6 == 0 {
+                                            notify();
+                                        }
+                                    };
+                                    let mut missing = Vec::new();
                                     for path in paths {
-                                        if let Some(bmp) = app_icon_cached_or_extract(
-                                            &app_icons_c,
-                                            &path,
-                                            icon_px,
-                                        ) {
-                                            let _ = ev_tx
-                                                .send(WorkerEvent::IconReady(path, bmp));
-                                            sent += 1;
-                                            if sent % 6 == 0 {
-                                                notify();
-                                            }
+                                        if let Some(bmp) = app_icons_c.lock().get(&path, icon_px) {
+                                            emit(path, bmp);
+                                        } else if let Some(image) = packed_icons.get(&path, icon_px) {
+                                            emit(path, Arc::new(image));
+                                        } else {
+                                            missing.push(path);
+                                        }
+                                    }
+                                    let images = crate::shell_batch::icons(&missing, icon_px);
+                                    for (path, image) in missing.into_iter().zip(images) {
+                                        if let Some(image) = image {
+                                            packed_icons.insert(&path, icon_px, &image);
+                                            // Send each result immediately, including batches larger than the LRU.
+                                            emit(path, Arc::new(image));
                                         }
                                     }
                                     if sent % 6 != 0 {
@@ -1258,11 +1281,6 @@ impl BackgroundRuntime {
                                     for k in keys {
                                         seen.remove(&k);
                                     }
-                                }
-                                WorkerCommand::ListFolderBox { path } => {
-                                    let entries = list_folder_entries_with_kind(&path, 28);
-                                    let _ = ev_tx.send(WorkerEvent::FolderBoxLoaded { path, entries });
-                                    notify();
                                 }
                                 WorkerCommand::DiscoverRecommendedPins => {
                                     let pins = discover_recommended_pins();
@@ -1323,7 +1341,7 @@ impl BackgroundRuntime {
                                     let download_result = if Path::new(&target).exists() {
                                         Ok(0)
                                     } else {
-                                        macdesk_win32::winhttp::http_download_to_file_direct(
+                                        macdesk_win32::winhttp::http_download_to_file(
                                             &url,
                                             Path::new(&target),
                                             concat!("User-Agent: MacDesk/", env!("CARGO_PKG_VERSION"), "\r\n"),
@@ -1465,19 +1483,6 @@ impl BackgroundRuntime {
                                         }
                                     });
                                 }
-                                WorkerCommand::PickFolderBoxForDock => {
-                                    let ev_tx2 = ev_tx.clone();
-                                    let notify2 = notify_bg.clone();
-                                    std::thread::spawn(move || {
-                                        if let Some(folder) = pick_folder_dialog(
-                                            "选择要添加到程序坞右侧的收纳盒文件夹",
-                                        ) {
-                                            let _ =
-                                                ev_tx2.send(WorkerEvent::PickedFolderBox(folder));
-                                            notify2();
-                                        }
-                                    });
-                                }
                                 WorkerCommand::SetVolume(v) => {
                                     audio::set_master_volume(v);
                                     let _ = ev_tx.send(WorkerEvent::VolumeOsd {
@@ -1540,6 +1545,19 @@ impl BackgroundRuntime {
                                         }
                                     });
                                 }
+                                WorkerCommand::LoadCover(id, track) => {
+                                    let tx = ev_tx.clone();
+                                    let notify = notify_bg.clone();
+                                    if std::thread::Builder::new().name("macdesk-cover".into()).spawn(move || {
+                                        let _com = ComGuard::init(COINIT_MULTITHREADED);
+                                        let pixels = media::track_cover(&track);
+                                        let _ = tx.send(WorkerEvent::CoverReady(id, pixels));
+                                        notify();
+                                    }).is_err() {
+                                        let _ = ev_tx.send(WorkerEvent::CoverReady(id, None));
+                                        notify_bg();
+                                    }
+                                }
                                 WorkerCommand::LookupMediaLyrics(track) => {
                                     let tx = ev_tx.clone();
                                     let notify = notify_bg.clone();
@@ -1549,18 +1567,29 @@ impl BackgroundRuntime {
                                         notify();
                                     });
                                 }
+                                WorkerCommand::SeekMedia(track, position) => {
+                                    let tx = ev_tx.clone();
+                                    let notify = notify_bg.clone();
+                                    let _ = std::thread::Builder::new().name("macdesk-seek".into()).spawn(move || {
+                                        let _com = ComGuard::init(COINIT_MULTITHREADED);
+                                        let accepted = media::seek_track(&track, position) == Some(true);
+                                        let _ = tx.send(WorkerEvent::SeekCompleted(track, accepted));
+                                        notify();
+                                    });
+                                }
                                 WorkerCommand::MediaCmd(act) => {
                                     media::media_control(act);
                                     unsafe {
                                         let _ = SetEvent(HANDLE(media_wake_raw as *mut _));
                                     }
                                 }
-                                WorkerCommand::LaunchApp { path: p, args, monitor } => {
+                                WorkerCommand::LaunchApp { mode, path: p, args, monitor } => {
                                     let log = log_c.clone();
                                     let events = ev_tx.clone();
                                     let wake = notify_bg.clone();
                                     let name = macdesk_win32::util::friendly_app_name(&p, &p);
-                                    macdesk_win32::launch::wake_or_launch_async_on_monitor(
+                                    macdesk_win32::launch::launch_async_on_monitor(
+                                        mode,
                                         &p,
                                         &args,
                                         monitor,
@@ -1723,15 +1752,26 @@ impl BackgroundRuntime {
                                         log_c.warn("config", format!("保存配置失败: {err:#}"));
                                     }
                                 }
-                                WorkerCommand::RequestWindowPreview(hwnd) => {
-                                    if locked_c.load(Ordering::Relaxed) || !cfg_c.lock().dock.minimized_preview {
+                                WorkerCommand::RequestWindowPreview(hwnd) | WorkerCommand::RequestStagePreview(hwnd, _) => {
+                                    let stage_pid = match cmd {
+                                        WorkerCommand::RequestStagePreview(_, pid) => Some(pid),
+                                        _ => None,
+                                    };
+                                    if locked_c.load(Ordering::Relaxed) || fs_c.load(Ordering::Relaxed) || !cfg_c.lock().dock.minimized_preview {
                                         continue;
                                     }
                                     let cached = preview_cache_c.lock().get(hwnd);
                                     if let Some(bmp) = cached {
+                                        if !macdesk_win32::windows::is_window_minimized(hwnd) {
+                                            continue;
+                                        }
+                                        PREVIEW_HITS.fetch_add(1, Ordering::Relaxed);
                                         let _ = ev_tx.send(WorkerEvent::WindowPreviewReady { hwnd, bmp });
                                         notify();
-                                    } else if let Some(slot) = PreviewSlot::reserve(&preview_capture_inflight, hwnd) {
+                                    } else if let Some(slot) = match stage_pid {
+                                        Some(_) => PreviewSlot::reserve_for(&preview_capture_inflight, hwnd, stage_pid),
+                                        None => PreviewSlot::reserve(&preview_capture_inflight, hwnd),
+                                    } {
                                         // PrintWindow fallback is intentionally off the shared
                                         // worker: a single unresponsive Electron window must
                                         // never stall app launches, tray clicks or previews.
@@ -1740,6 +1780,8 @@ impl BackgroundRuntime {
                                         let notify = notify_preview.clone();
                                         let config = cfg_c.clone();
                                         let locked = locked_c.clone();
+                                        let fullscreen = fs_c.clone();
+                                        let generation = cache.lock().generation;
                                         let stopping = preview_stop.clone();
                                         std::thread::Builder::new()
                                             .name("macdesk-preview-fallback".into())
@@ -1747,28 +1789,50 @@ impl BackgroundRuntime {
                                                 let mut slot = slot;
                                                 loop {
                                                     let hwnd = slot.hwnd;
-                                                    if stopping.load(Ordering::Relaxed) || locked.load(Ordering::Relaxed)
+                                                    if stopping.load(Ordering::Relaxed) || locked.load(Ordering::Relaxed) || fullscreen.load(Ordering::Relaxed)
                                                         || !config.lock().dock.minimized_preview
                                                     {
-                                                        slot.jobs.lock().pending.clear();
+                                                        let mut jobs = slot.jobs.lock();
+                                                        jobs.pending.clear();
+                                                        jobs.stage_pending.clear();
                                                         break;
                                                     }
+                                                    let owner = macdesk_win32::windows::window_process_id(hwnd);
+                                                    let minimized = macdesk_win32::windows::is_window_minimized(hwnd);
                                                     let cached = cache.lock().get(hwnd);
                                                     let bmp = cached.or_else(|| {
-                                                        let frame = capture_window_print(hwnd)?;
-                                                        let fp = preview_fingerprint(&frame);
+                                                        if slot.stage_pid.is_some_and(|pid| pid != owner || !minimized) {
+                                                            return None;
+                                                        }
+                                                        let start = Instant::now();
+                                                        // While DWM displays a live preview, seed a missing
+                                                        // last-good frame off the UI and event threads.
+                                                        let result = if minimized {
+                                                            capture_window_print(hwnd)
+                                                        } else {
+                                                            macdesk_win32::window_preview::capture_visible_window_print(hwnd)
+                                                        };
+                                                        FALLBACK_US.fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+                                                        FALLBACK_COUNT.fetch_add(1, Ordering::Relaxed);
+                                                        let frame = result?;
+                                                        if !macdesk_win32::windows::window_belongs_to_process(hwnd, owner)
+                                                            || (minimized && !macdesk_win32::windows::is_window_minimized(hwnd))
+                                                        {
+                                                            return None;
+                                                        }
                                                         let mut current = cache.lock();
-                                                        if locked.load(Ordering::Relaxed) || !config.lock().dock.minimized_preview {
+                                                        if generation != current.generation || fullscreen.load(Ordering::Relaxed)
+                                                            || locked.load(Ordering::Relaxed) || !config.lock().dock.minimized_preview {
                                                             return None;
                                                         }
                                                         if let Some(newer) = current.get(hwnd) {
                                                             return Some(newer);
                                                         }
                                                         let bmp = Arc::new(frame);
-                                                        current.insert(hwnd, bmp.clone(), fp);
+                                                        current.insert(hwnd, bmp.clone());
                                                         Some(bmp)
                                                     });
-                                                    if let Some(bmp) = bmp {
+                                                    if let Some(bmp) = bmp.filter(|_| macdesk_win32::windows::is_window_minimized(hwnd)) {
                                                         let _ = ev.send(WorkerEvent::WindowPreviewReady { hwnd, bmp });
                                                         notify();
                                                     }
@@ -1786,6 +1850,7 @@ impl BackgroundRuntime {
                                     let now_enabled = cfg_c.lock().dock.minimized_preview;
                                     if was_enabled && !now_enabled {
                                         preview_capture_inflight.lock().pending.clear();
+                                        preview_capture_inflight.lock().stage_pending.clear();
                                         preview_cache_c.lock().clear();
                                         let _ = ev_tx.send(WorkerEvent::WindowPreviewsCleared);
                                         notify_bg();
@@ -1929,7 +1994,7 @@ impl BackgroundRuntime {
                     let init_blur = init_cfg.glass_blur;
                     let init_sig = wallpaper_backdrop_sig(&init_wall, mw, mh, init_blur);
                     if let Some(bg_bmp) =
-                        build_frosted_wallpaper_bgra_with_blur(&init_wall, mw, mh, init_blur)
+                        crate::shell_batch::initial_backdrop(&init_wall, mw, mh, init_blur)
                     {
                         *bsig_h.lock() = Some(init_sig);
                         let _ = ev_tx_h.send(WorkerEvent::BackdropReady { blur: init_blur, bmp: Arc::new(bg_bmp) });
@@ -1939,18 +2004,19 @@ impl BackgroundRuntime {
                     // Stream pinned Dock icons in micro-batches so Dock looks alive immediately
                     let init_icon_px = if *dpi_h.lock() >= 1.75 { 144 } else { 112 };
                     let mut pin_sent = 0usize;
-                    for pin in &init_cfg.pins {
-                        if !pin.path.is_empty() && seen_h.lock().insert(pin.path.clone()) {
-                            if let Some(bmp) = extract_icon_bgra(&pin.path, init_icon_px) {
-                                let _ = ev_tx_h
-                                    .send(WorkerEvent::IconReady(pin.path.clone(), Arc::new(bmp)));
-                                pin_sent += 1;
-                                if pin_sent % 4 == 0 {
-                                    notify_h();
-                                }
-                            } else {
-                                seen_h.lock().remove(&pin.path);
+                    let paths: Vec<_> = init_cfg.pins.iter()
+                        .filter(|pin| !pin.path.is_empty() && seen_h.lock().insert(pin.path.clone()))
+                        .map(|pin| pin.path.clone()).collect();
+                    let images = crate::shell_batch::icons(&paths, init_icon_px);
+                    for (path, image) in paths.into_iter().zip(images) {
+                        if let Some(bmp) = image {
+                            let _ = ev_tx_h.send(WorkerEvent::IconReady(path, Arc::new(bmp)));
+                            pin_sent += 1;
+                            if pin_sent % 4 == 0 {
+                                notify_h();
                             }
+                        } else {
+                            seen_h.lock().remove(&path);
                         }
                     }
                     if pin_sent % 4 != 0 {
@@ -2007,7 +2073,7 @@ impl BackgroundRuntime {
                     while !stop_h.load(Ordering::Relaxed) {
                         let cfg = Arc::clone(&cfg_h.lock());
                         let is_locked = locked_h.load(Ordering::Relaxed);
-                        if !cfg.dock.minimized_preview || is_locked {
+                        if !cfg.dock.minimized_preview || is_locked || fs_h.load(Ordering::Relaxed) {
                             unchanged_frames = 0;
                             pending_previews.clear();
                         }
@@ -2075,7 +2141,7 @@ impl BackgroundRuntime {
                             let rem = due.saturating_duration_since(Instant::now());
                             timeout_ms = timeout_ms.min(rem.as_millis().clamp(1, 1000) as u32);
                         }
-                        if !is_locked && cfg.dock.minimized_preview {
+                        if !is_locked && !is_fullscreen && cfg.dock.minimized_preview {
                             let at = *next_preview_capture
                                 .get_or_insert_with(|| Instant::now());
                             let rem = at.saturating_duration_since(Instant::now());
@@ -2105,7 +2171,8 @@ impl BackgroundRuntime {
                         }
                         // ---- Minimized-window last-frame previews (opt-out in Dock settings) ----
                         let window_events = take_desktop_window_events();
-                        let preview_enabled = !locked_h.load(Ordering::Relaxed) && cfg_h.lock().dock.minimized_preview;
+                        let preview_enabled = !locked_h.load(Ordering::Relaxed)
+                            && !fs_h.load(Ordering::Relaxed) && cfg_h.lock().dock.minimized_preview;
                         if preview_enabled {
                             let now = Instant::now();
                             // Rolling capture of the foreground app while it is visible. This is
@@ -2121,9 +2188,7 @@ impl BackgroundRuntime {
                                 }
                                 let mut unchanged = false;
                                 if fg != 0 && !hwnds_h.lock().contains(&fg) {
-                                    if let Some(bmp) = capture_live_preview(fg) {
-                                        unchanged = !cache_window_preview(&preview_cache_h, fg, bmp);
-                                    }
+                                    unchanged = update_visible_preview(&preview_cache_h, fg) == Some(false);
                                 }
                                 unchanged_frames = if unchanged { unchanged_frames.saturating_add(1) } else { 0 };
                                 let interval = preview_interval(unchanged_frames, idle_ms);
@@ -2145,9 +2210,7 @@ impl BackgroundRuntime {
                                         // BitBlt), in case it is minimized again before the 350ms
                                         // rolling tick or the 180ms debounce fires.
                                         if !hwnds_h.lock().contains(&hwnd) {
-                                            if let Some(bmp) = capture_live_preview(hwnd) {
-                                                cache_window_preview(&preview_cache_h, hwnd, bmp);
-                                            }
+                                            let _ = update_visible_preview(&preview_cache_h, hwnd);
                                         }
                                         pending_previews
                                             .insert(hwnd, now + Duration::from_millis(180));
@@ -2181,9 +2244,7 @@ impl BackgroundRuntime {
                                 if !Arc::clone(&cfg_h.lock()).dock.minimized_preview {
                                     break;
                                 }
-                                if let Some(bmp) = capture_live_preview(hwnd) {
-                                    cache_window_preview(&preview_cache_h, hwnd, bmp);
-                                }
+                                let _ = update_visible_preview(&preview_cache_h, hwnd);
                             }
                             // Bound the pending set if events arrive for many short-lived windows.
                             if pending_previews.len() > 64 {
@@ -2241,6 +2302,7 @@ impl BackgroundRuntime {
                                     || m.artist != last_media.artist
                                     || m.app_name != last_media.app_name
                                     || (m.pos_sec - last_media.pos_sec).abs() >= 0.1
+                                    || m.seekable != last_media.seekable
                                     || m.dur_sec != last_media.dur_sec
                                 {
                                     last_media = m.clone();
@@ -2404,6 +2466,7 @@ impl BackgroundRuntime {
                             SCANS.fetch_add(1, Ordering::Relaxed);
                             SCAN_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
 
+                            preview_cache_h.lock().prune_closed();
                             // Prune stale per-HWND keys & retry entries so long sessions stay bounded
                             if icon_fail_retries.len() > 256 {
                                 icon_fail_retries
@@ -2709,10 +2772,20 @@ impl BackgroundRuntime {
             wake_pending,
             session_locked,
             fullscreen_active,
+            window_previews,
+            preview_jobs,
             own_hwnds,
             shared_dpi,
             threads,
         }
+    }
+
+    pub fn retain_stage_requests(&self, wanted: impl Fn(isize, u32) -> bool) {
+        self.preview_jobs.lock().stage_pending.retain(|&(hwnd, pid)| wanted(hwnd, pid));
+    }
+
+    pub fn current_preview(&self, hwnd: isize, bmp: &Arc<IconBitmap>) -> bool {
+        self.window_previews.lock().get(hwnd).is_some_and(|latest| Arc::ptr_eq(&latest, bmp))
     }
 
     /// Clears the coalesced UI wakeup flag right BEFORE draining `event_rx` on the UI thread.
@@ -2723,6 +2796,9 @@ impl BackgroundRuntime {
 
     pub fn set_session_locked(&self, locked: bool) {
         let prev = self.session_locked.swap(locked, Ordering::SeqCst);
+        if locked {
+            self.window_previews.lock().clear();
+        }
         if prev && !locked && self.hub_wake_raw != 0 {
             unsafe {
                 let _ = SetEvent(HANDLE(self.hub_wake_raw as *mut _));
@@ -2950,6 +3026,20 @@ mod profile_tests {
     }
 
     #[test]
+    fn peripheral_query_rearms_after_each_snapshot() {
+        let busy = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let (done, wake) = crossbeam_channel::unbounded();
+        for _ in 0..2 {
+            let done = done.clone();
+            spawn_peripheral_query(busy.clone(), tx.clone(), move || { let _ = done.send(()); });
+            wake.recv_timeout(Duration::from_secs(15)).unwrap();
+            assert!(!busy.load(Ordering::Acquire));
+            assert!(matches!(rx.try_recv(), Ok(WorkerEvent::PeripheralsUpdated(..))));
+        }
+    }
+
+    #[test]
     fn normal_batch_coalesces_controls_without_dropping_actions() {
         use WorkerCommand::*;
         let batch = command_batch([SetVolume(1), RefreshOsEnv, SetVolume(3),
@@ -3066,6 +3156,21 @@ mod window_preview_tests {
     }
 
     #[test]
+    fn stage_requests_share_slots_but_do_not_evict_dock_requests() {
+        let jobs = Arc::new(Mutex::new(PreviewJobs::default()));
+        let mut slots: Vec<_> = (1..=5).filter_map(|id| PreviewSlot::reserve(&jobs, id)).collect();
+        for id in 6..=21 {
+            assert!(PreviewSlot::reserve_for(&jobs, id, Some(99)).is_none());
+        }
+        for id in 5..=21 {
+            assert!(slots[0].advance());
+            assert_eq!(slots[0].hwnd, id);
+            assert_eq!(slots[0].stage_pid, (id > 5).then_some(99));
+        }
+        assert!(!slots[0].advance());
+    }
+
+    #[test]
     fn preview_backlog_keeps_only_five_recent_windows() {
         let jobs = Arc::new(Mutex::new(PreviewJobs::default()));
         let mut slots: Vec<_> = (1..=20).filter_map(|id| PreviewSlot::reserve(&jobs, id)).collect();
@@ -3093,6 +3198,64 @@ mod window_preview_tests {
         assert_eq!(scan_fallback(0, true), Duration::from_millis(800));
     }
 
+    /// A private desktop fixture supplies five painted HWNDs and controls their
+    /// lifetime. This test never changes the state of a user's windows.
+    #[test]
+    #[ignore = "requires five isolated test windows"]
+    fn minimized_last_frames_end_to_end() {
+        use macdesk_gfx::device::{GpuDevice, RendererMode};
+        use macdesk_win32::windows::is_window_minimized;
+        let fixtures: Vec<(isize, u32)> = std::env::var("MACDESK_PREVIEW_FIXTURES").unwrap()
+            .split(',').map(|pair| {
+                let (h, color) = pair.split_once(':').unwrap();
+                (h.parse().unwrap(), color.parse().unwrap())
+            }).collect();
+        assert_eq!(fixtures.len(), 5);
+        let gpu = GpuDevice::new_with_mode(RendererMode::Warp).unwrap();
+        let cache = Mutex::new(WindowPreviewCache::new());
+        let mut cold = Vec::new();
+        let mut hot = Vec::new();
+        for round in 0..6 {
+            cache.lock().clear();
+            for &(h, expected) in &fixtures {
+                let start = Instant::now();
+                let frame = macdesk_win32::window_preview::capture_visible_window_print(h).unwrap();
+                let center = ((frame.height / 2 * frame.width + frame.width / 2) * 4) as usize;
+                assert_eq!(u32::from_le_bytes(frame.pixels[center..center+4].try_into().unwrap()), expected);
+                assert!(cache_window_preview(&cache, h, frame));
+                cold.push(start.elapsed().as_micros());
+            }
+            println!("ready {round}");
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !fixtures.iter().all(|&(h, _)| is_window_minimized(h)) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            for _ in 0..5 {
+                for &(h, expected) in fixtures.iter().rev() {
+                    let start = Instant::now();
+                    let pic = cache.lock().get(h).unwrap();
+                    assert_eq!(u32::from_le_bytes(pic.pixels[..4].try_into().unwrap()), expected);
+                    assert!(gpu.put_window_preview(h, pic.width, pic.height, &pic.pixels));
+                    assert!(gpu.get_window_preview(h).is_some());
+                    hot.push(start.elapsed().as_micros());
+                    gpu.forget_window_preview(h);
+                    assert!(gpu.get_window_preview(h).is_none());
+                }
+            }
+            println!("sampled {round}");
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while fixtures.iter().any(|&(h, _)| is_window_minimized(h)) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(350));
+        }
+        cold.sort_unstable();
+        hot.sort_unstable();
+        println!("P95 capture {} us, minimized upload {} us", cold[28], hot[142]);
+    }
+
     #[test]
     fn cached_preview_can_be_uploaded_on_demand_then_released() {
         use macdesk_gfx::device::{GpuDevice, RendererMode};
@@ -3109,6 +3272,40 @@ mod window_preview_tests {
     }
 
     #[test]
+    fn five_window_uploads_keep_identity_across_fifty_release_cycles() {
+        use macdesk_gfx::device::{GpuDevice, RendererMode};
+        let gpu = GpuDevice::new_with_mode(RendererMode::Warp).unwrap();
+        let mut cache = WindowPreviewCache::new();
+        let mut cold = Vec::new();
+        let mut hot = Vec::new();
+        for _ in 0..50 {
+            cache.clear();
+            for hwnd in 1..=5isize {
+                let mut frame = solid_preview(hwnd as u8);
+                frame.width = 480;
+                frame.height = 270;
+                frame.pixels = vec![hwnd as u8;480*270*4];
+                let now = Instant::now();
+                assert!(cache.insert_if_changed(hwnd,frame));
+                let stored = cache.get(hwnd).unwrap();
+                assert!(gpu.put_window_preview(hwnd,stored.width,stored.height,&stored.pixels));
+                cold.push(now.elapsed().as_micros());
+            }
+            for hwnd in (1..=5isize).rev() {
+                let now = Instant::now();
+                assert_eq!(cache.get(hwnd).unwrap().pixels[0],hwnd as u8);
+                assert!(gpu.get_window_preview(hwnd).is_some());
+                hot.push(now.elapsed().as_nanos());
+            }
+            gpu.clear_window_previews();
+            assert!((1..=5).all(|id|gpu.get_window_preview(id).is_none()));
+        }
+        cold.sort_unstable();
+        hot.sort_unstable();
+        println!("Synthetic upload P95 {} us, cache lookup P95 {} ns",cold[237],hot[237]);
+    }
+
+    #[test]
     fn rolling_cache_serves_latest_frame_on_demand() {
         let cache = Mutex::new(WindowPreviewCache::new());
         assert!(cache_window_preview(&cache, 77, solid_preview(10)));
@@ -3118,15 +3315,50 @@ mod window_preview_tests {
         assert!(cache_window_preview(&cache, 77, solid_preview(11)));
         assert_eq!(cache.lock().get(77).unwrap().pixels, solid_preview(11).pixels);
 
-        // Even a change in the very last pixel of the final row must change the fingerprint.
-        let mut a = solid_preview(1);
-        let mut b = solid_preview(1);
-        if let Some(last) = b.pixels.last_mut() {
-            *last = 2;
+        let mut changed = solid_preview(11);
+        *changed.pixels.last_mut().unwrap() = 2;
+        assert!(cache_window_preview(&cache, 77, changed.clone()));
+        changed.pixels[0] = 3;
+        assert!(cache_window_preview(&cache, 77, changed.clone()));
+        changed.width = 1;
+        changed.height = 4;
+        assert!(cache_window_preview(&cache, 77, changed));
+    }
+
+    #[test]
+    fn reset_invalidates_inflight_frames_even_if_reenabled() {
+        let mut cache = WindowPreviewCache::new();
+        cache.insert(17, Arc::new(solid_preview(10)));
+        let generation = cache.generation;
+        cache.clear();
+        assert_ne!(generation, cache.generation);
+        assert!(cache.get(17).is_none());
+        assert!(cache.order.is_empty());
+    }
+
+    #[test]
+    fn recycled_hwnd_drops_previous_process_pixels_and_order() {
+        let mut cache = WindowPreviewCache::new();
+        cache.insert(0, Arc::new(solid_preview(42)));
+        cache.entries.get_mut(&0).unwrap().0 = 1;
+        assert!(cache.get(0).is_none());
+        assert!(cache.order.is_empty());
+        cache.insert(0, Arc::new(solid_preview(42)));
+        cache.prune_closed();
+        assert!(cache.entries.is_empty() && cache.order.is_empty());
+    }
+
+    #[test]
+    fn identical_frames_refresh_recency_without_replacing_pixels() {
+        let mut cache = WindowPreviewCache::new();
+        for i in 1..=WindowPreviewCache::MAX_ENTRIES as isize {
+            assert!(cache.insert_if_changed(i, solid_preview(7)));
         }
-        assert_ne!(preview_fingerprint(&a), preview_fingerprint(&b));
-        a.pixels[0] = 3;
-        assert_ne!(preview_fingerprint(&a), preview_fingerprint(&b));
+        assert!(!cache.insert_if_changed(1, solid_preview(7)));
+        assert!(cache.insert_if_changed(99, solid_preview(7)));
+        assert!(cache.get(1).is_some());
+        assert!(cache.get(2).is_none());
+        assert_eq!(cache.entries.len(), WindowPreviewCache::MAX_ENTRIES);
     }
 }
 

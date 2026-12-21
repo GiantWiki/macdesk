@@ -24,7 +24,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     DesktopWallpaper, FileOpenDialog, IDesktopWallpaper, IFileOpenDialog, IShellItemImageFactory,
-    SHCreateItemFromParsingName, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
+    SHCreateItemFromParsingName, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
     SIGDN_FILESYSPATH, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_THUMBNAILONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -47,8 +47,19 @@ fn is_legacy_studio_preset(stem: &str) -> bool {
     )
 }
 
+static TEST_WALLPAPERS: OnceLock<PathBuf> = OnceLock::new();
+
+/// Called once before starting workers in an isolated smoke or benchmark process.
+pub fn isolate_wallpapers(data_dir: &Path) -> anyhow::Result<()> {
+    TEST_WALLPAPERS
+        .set(data_dir.join("wallpapers"))
+        .map_err(|_| anyhow::anyhow!("重复初始化测试壁纸目录"))
+}
+
 pub fn wallpapers_dir() -> PathBuf {
-    macdesk_core::config::ConfigStore::default_data_dir().join("wallpapers")
+    TEST_WALLPAPERS.get().cloned().unwrap_or_else(|| {
+        macdesk_core::config::ConfigStore::default_data_dir().join("wallpapers")
+    })
 }
 
 fn legacy_wallpapers_dir() -> Option<PathBuf> {
@@ -91,8 +102,10 @@ pub fn discover_wallpapers() -> Vec<WallpaperItem> {
     let mut seen_stems = HashSet::new();
 
     let mut dirs_to_scan = vec![wallpapers_dir()];
-    if let Some(leg) = legacy_wallpapers_dir() {
-        dirs_to_scan.push(leg);
+    if TEST_WALLPAPERS.get().is_none() {
+        if let Some(leg) = legacy_wallpapers_dir() {
+            dirs_to_scan.push(leg);
+        }
     }
 
     for dir in dirs_to_scan {
@@ -300,30 +313,6 @@ pub fn pick_file_dialog(title: &str, filter_label: &str, filter_pattern: &str) -
         let _ = dialog.SetFileTypes(&filters);
         dialog.Show(None).ok()?;
 
-        let item = dialog.GetResult().ok()?;
-        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let path = crate::util::pwstr_to_string(pwstr);
-        CoTaskMemFree(Some(pwstr.0 as *const _));
-        if path.is_empty() {
-            None
-        } else {
-            Some(path)
-        }
-    }
-}
-
-/// Opens a native Windows Folder Picker dialog (`FOS_PICKFOLDERS`) for pinning a custom
-/// Folder Box (收纳盒 / Stack) onto the right side of the Dock!
-pub fn pick_folder_dialog(title: &str) -> Option<String> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let dialog: IFileOpenDialog =
-            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let t_wide = to_wide(title);
-        let _ = dialog.SetTitle(PCWSTR(t_wide.as_ptr()));
-        let opts = dialog.GetOptions().unwrap_or_default();
-        let _ = dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-        dialog.Show(None).ok()?;
         let item = dialog.GetResult().ok()?;
         let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
         let path = crate::util::pwstr_to_string(pwstr);

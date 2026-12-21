@@ -3,7 +3,7 @@ use macdesk_core::state::WallpaperItem;
 use serde::Deserialize;
 
 use crate::wallpapers::wallpapers_dir;
-use crate::winhttp::http_get_text_timeout_direct;
+use crate::winhttp::http_get_text_timeout;
 
 const FEATURED_URL: &str = "https://wallhaven.cc/api/v1/search?categories=111&purity=100&sorting=toplist&topRange=1M&atleast=2560x1440&order=desc&page=1";
 const MAX_FEATURED: usize = 6;
@@ -37,7 +37,7 @@ struct ThumbnailUrls {
 /// Reads a small SFW high-resolution catalog from Wallhaven's documented API.
 /// The catalog contains metadata only. Original files are downloaded after an explicit click.
 pub fn fetch_featured_wallpapers() -> Result<Vec<WallpaperItem>> {
-    let body = http_get_text_timeout_direct(FEATURED_URL, None, 8_000)?;
+    let body = http_get_text_timeout(FEATURED_URL, None, 8_000)?;
     let response: SearchResponse = serde_json::from_str(&body)
         .map_err(|err| anyhow!("Wallhaven API 返回无效 JSON: {err}"))?;
     let mut items = Vec::new();

@@ -25,6 +25,7 @@ fn find_rc_exe() -> Option<PathBuf> {
 fn main() {
     println!("cargo:rerun-if-changed=../../assets/macdesk.ico");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=macdesk.manifest");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -60,8 +61,22 @@ fn main() {
         nums.get(2).copied().unwrap_or(0),
     );
 
+    // Only the desktop executable opts into the segment heap.
+    let arch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("x86_64") => "amd64",
+        Ok("aarch64") => "arm64",
+        Ok("x86") => "x86",
+        Ok("arm") => "arm",
+        _ => return,
+    };
+    let manifest = include_str!("macdesk.manifest")
+        .replace("@ARCH@", arch)
+        .replace("@VERSION@", &format!("{v0}.{v1}.{v2}.0"));
+    fs::write(out_dir.join("macdesk.manifest"), manifest).expect("write desktop manifest");
+
     let rc_src = format!(
         r#"1 ICON "macdesk.ico"
+1 24 "macdesk.manifest"
 1 VERSIONINFO
 FILEVERSION {v0},{v1},{v2},0
 PRODUCTVERSION {v0},{v1},{v2},0

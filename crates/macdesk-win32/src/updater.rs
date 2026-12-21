@@ -412,7 +412,7 @@ pub fn stage_portable_update(
 fn replace_portable_files(source: &Path, install: &Path) -> Result<()> {
     // Only update files shipped by MacDesk. Leave local configuration alone.
     let mut names = vec!["macdesk.exe", "macdesk-guard.exe"];
-    for name in ["恢复Windows任务栏.bat", "readme.txt"] {
+    for name in ["恢复Windows任务栏.bat", "readme.txt", "macdesk_trayhook.dll"] {
         if source.join(name).try_exists()? {
             names.push(name);
         }
@@ -498,6 +498,20 @@ mod tests {
 
     const PACKAGE: &str = "MacDesk-2.0.0-x64-Portable.zip";
     const API: &str = "https://api.github.com/repos/ibi6/macdesk/releases/latest";
+
+    #[test]
+    fn portable_upgrade_is_offered_only_to_older_versions() {
+        let version = env!("CARGO_PKG_VERSION");
+        for (installed, expected) in [("1.8.4", true), ("v1.8.4", true), (version, false)] {
+            let status = check_release(installed, |_, _| Ok(serde_json::json!({
+                "tag_name": format!("v{version}"),
+                "assets": [{"name": format!("MacDesk-{version}-x64-Portable.zip"),
+                            "digest": format!("sha256:{}", "ab".repeat(32)), "size": 2048}]
+            }).to_string()));
+            assert_eq!(status.has_update, expected);
+            if expected { assert!(status.can_download()); }
+        }
+    }
 
     #[test]
     fn official_metadata_selects_the_exact_portable_asset_and_its_digest() {
@@ -792,6 +806,30 @@ mod tests {
     }
 
     #[test]
+    fn locked_optional_hook_rolls_back_both_executables() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = std::env::temp_dir().join(format!("macdesk-hook-rollback-{}", std::process::id()));
+        let install = root.join("install");
+        let source = root.join("package");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&install).unwrap();
+        fs::create_dir(&source).unwrap();
+        let names = ["macdesk.exe","macdesk-guard.exe","macdesk_trayhook.dll"];
+        for name in names {
+            fs::write(install.join(name), b"original").unwrap();
+            fs::write(source.join(name), b"replacement").unwrap();
+        }
+        let held = fs::OpenOptions::new().read(true).share_mode(0)
+            .open(install.join("macdesk_trayhook.dll")).unwrap();
+        assert!(replace_portable_files(&source, &install).is_err());
+        drop(held);
+        for name in names {
+            assert_eq!(fs::read(install.join(name)).unwrap(), b"original");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn incomplete_packages_are_rejected_before_replacing_any_file() {
         let root = std::env::temp_dir().join(format!("macdesk-incomplete-{}", std::process::id()));
         let install = root.join("install");
@@ -821,6 +859,8 @@ mod tests {
         fs::write(pkg.join("macdesk.exe"), b"new app").unwrap();
         fs::write(pkg.join("macdesk-guard.exe"), b"new guard").unwrap();
         fs::write(pkg.join("readme.txt"), b"notes").unwrap();
+        fs::write(pkg.join("macdesk_trayhook.dll"), b"new hook").unwrap();
+        fs::write(install.join("macdesk_trayhook.dll"), b"old hook").unwrap();
         if !tar_exe().is_file() {
             println!("skipping: no bsdtar on this host");
             return;
@@ -839,6 +879,8 @@ mod tests {
         let expected = hash_file(&mut fs::File::open(&zip).unwrap()).unwrap();
         let new_exe = stage_portable_update(&zip, &install, expected).expect("swap");
         assert_eq!(fs::read(&new_exe).unwrap(), b"new app");
+        assert_eq!(fs::read(install.join("macdesk_trayhook.dll")).unwrap(), b"new hook");
+        assert_eq!(fs::read(install.join(".macdesk-backup/macdesk_trayhook.dll")).unwrap(), b"old hook");
         assert_eq!(
             fs::read(install.join("macdesk-guard.exe")).unwrap(),
             b"new guard"
