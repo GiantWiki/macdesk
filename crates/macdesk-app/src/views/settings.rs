@@ -138,7 +138,7 @@ impl SettingsView {
     fn tab_keywords() -> [&'static str; Self::TAB_COUNT] {
         [
             "", "", "", "", "Dynamic Island 接管音量 亮度 OSD 自动匹配歌词 灵动岛形态 悬停 宽度 圆角 速度 动画 减少动态效果", "",
-            "台前 连锁 连锁启动 连锁模式 联动 分离启动 独立启动 自定义规则 主屏启动 副屏启动 切换主屏 切换副屏 实验 实时 最小化 预览 自动 还原",
+            "台前 连锁 连锁启动 连锁模式 联动 分离启动 独立启动 自定义规则 主屏启动 副屏启动 切换主屏 切换副屏 实验 实时 最小化 预览 自动 还原 重排 尺寸 黑名单",
             "", "", "", "", "", "",
         ]
     }
@@ -985,6 +985,9 @@ impl SettingsView {
             "stageWall.showInMenuBar" => cfg.stage_wall.show_in_menu_bar = !cfg.stage_wall.show_in_menu_bar,
             "stageWall.experimentalLiveMinimized" => {
                 cfg.stage_wall.experimental_live_minimized = !cfg.stage_wall.experimental_live_minimized;
+            }
+            "stageWall.experimentalLiveResize" => {
+                cfg.stage_wall.experimental_live_resize = !cfg.stage_wall.experimental_live_resize;
             }
             "stageWall.focusHeroWidthLocked" => {
                 cfg.stage_wall.focus_hero_width_locked = !cfg.stage_wall.focus_hero_width_locked;
@@ -2770,6 +2773,12 @@ impl SettingsView {
                         "自动临时还原最小化卡片以显示清晰实时画面；占用更高，退出后恢复最小化",
                         cfg.stage_wall.experimental_live_minimized,
                         "stageWall.experimentalLiveMinimized",
+                    );
+                    fb.add_toggle(
+                        "实验性：实时预览时按卡片比例重排窗口",
+                        "仅临时改尺寸、不改位置，退出时恢复；需开启上一项。黑名单见 config.json 的 stageWall.experimentalLiveResizeBlacklist（exe 名）",
+                        cfg.stage_wall.experimental_live_resize,
+                        "stageWall.experimentalLiveResize",
                     );
                     for slot in &stage_screens {
                         let monitor = slot.rect;

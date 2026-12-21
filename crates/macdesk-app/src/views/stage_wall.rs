@@ -75,6 +75,33 @@ fn fit_stage_preview_rect(vp: RectF, source_w: f32, source_h: f32) -> Option<Rec
     ))
 }
 
+/// Case-insensitive process-name or executable-path match against the experimental reflow
+/// blacklist. Entries may be bare executable names (`discord.exe`) or full/relative paths with
+/// separators; blank entries are ignored.
+fn resize_blacklist_matches(win: &WindowInfo, blacklist: &[String]) -> bool {
+    if blacklist.is_empty() || win.exe_path.trim().is_empty() {
+        return false;
+    }
+    let exe = win
+        .exe_path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let full = win.exe_path.replace('/', "\\").to_ascii_lowercase();
+    blacklist.iter().any(|entry| {
+        let rule = entry.trim().replace('/', "\\").to_ascii_lowercase();
+        if rule.is_empty() {
+            false
+        } else if rule.contains('\\') {
+            full == rule || full.ends_with(&format!("\\{rule}"))
+        } else {
+            exe == rule
+        }
+    })
+}
+
 #[derive(Clone)]
 enum CockpitHit {
     LivePreview(isize, u32),
@@ -1218,6 +1245,8 @@ pub struct StageWallView {
     auto_live_previews: HashMap<isize, macdesk_win32::window_preview::StageLivePreview>,
     auto_live_failed: HashSet<isize>,
     auto_live_suppressed: HashSet<isize>,
+    auto_live_resize_mode: bool,
+    auto_live_resize_blacklist: Vec<String>,
     hits: Vec<(RectF, CockpitHit)>,
     card_viewports: Vec<(RectF, isize)>,
     card_headers: Vec<(RectF, isize)>,
@@ -1428,6 +1457,8 @@ impl StageWallView {
             auto_live_previews: HashMap::new(),
             auto_live_failed: HashSet::new(),
             auto_live_suppressed: HashSet::new(),
+            auto_live_resize_mode: false,
+            auto_live_resize_blacklist: Vec::new(),
             hits: Vec::new(),
             card_viewports: Vec::new(),
             card_headers: Vec::new(),
@@ -3652,8 +3683,19 @@ impl StageWallView {
         self.auto_live_failed.retain(|hwnd| visible_hwnds.contains(hwnd));
         self.auto_live_suppressed.retain(|hwnd| visible_hwnds.contains(hwnd));
         let experimental_live = allow_preview && cfg.stage_wall.experimental_live_minimized;
+        let resize_cfg_changed = self.auto_live_resize_mode != cfg.stage_wall.experimental_live_resize
+            || self.auto_live_resize_blacklist != cfg.stage_wall.experimental_live_resize_blacklist;
+        if resize_cfg_changed {
+            self.auto_live_resize_mode = cfg.stage_wall.experimental_live_resize;
+            self.auto_live_resize_blacklist =
+                cfg.stage_wall.experimental_live_resize_blacklist.clone();
+            // Existing leases run with the old geometry. Release them and let the next render
+            // (after the minimized snapshot returns) recreate leases with the new policy.
+            self.auto_live_previews.clear();
+            self.auto_live_failed.clear();
+        }
         if experimental_live {
-            for win in &visible {
+            for (idx, win) in visible.iter().enumerate() {
                 let hwnd = win.hwnd;
                 if win.minimized
                     && hwnd > 0
@@ -3666,10 +3708,36 @@ impl StageWallView {
                     && !self.native_paths.contains_key(&hwnd)
                     && !self.uipi_fallback_hwnds.contains(&hwnd)
                 {
-                    match macdesk_win32::window_preview::StageLivePreview::start(
+                    let resize_aspect = if cfg.stage_wall.experimental_live_resize
+                        && !resize_blacklist_matches(
+                            win,
+                            &cfg.stage_wall.experimental_live_resize_blacklist,
+                        ) {
+                        card_rects.get(idx).copied().map(|card| {
+                            let is_focus_side =
+                                layout_mode == CockpitLayoutMode::Focus && idx > 0;
+                            let hdr_h = if is_focus_side {
+                                FOCUS_SIDE_HEADER_H
+                            } else {
+                                34.0
+                            };
+                            let pad = if is_focus_side {
+                                FOCUS_SIDE_VP_PAD
+                            } else {
+                                6.0
+                            };
+                            let vw = (card.w - pad * 2.0).max(1.0);
+                            let vh = (card.h - hdr_h - pad * 2.0).max(48.0);
+                            (vw / vh).clamp(0.35, 5.0)
+                        })
+                    } else {
+                        None
+                    };
+                    match macdesk_win32::window_preview::StageLivePreview::start_with_aspect(
                         self.win.hwnd_isize(),
                         hwnd,
                         win.pid,
+                        resize_aspect,
                     ) {
                         Some(lease) => {
                             self.auto_live_previews.insert(hwnd, lease);
@@ -6439,11 +6507,30 @@ mod tests {
     }
 
     #[test]
+    fn experimental_resize_blacklist_matches_process_names_and_paths() {
+        let win = WindowInfo {
+            exe_path: r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(),
+            ..Default::default()
+        };
+        assert!(!resize_blacklist_matches(&win, &[]));
+        assert!(resize_blacklist_matches(&win, &["chrome.exe".into()]));
+        assert!(resize_blacklist_matches(&win, &[" CHROME.EXE ".into()]));
+        assert!(resize_blacklist_matches(
+            &win,
+            &[r"c:/program files/google/chrome/application/chrome.exe".into()]
+        ));
+        assert!(!resize_blacklist_matches(&win, &["msedge.exe".into(), "  ".into()]));
+        let no_path = WindowInfo::default();
+        assert!(!resize_blacklist_matches(&no_path, &["chrome.exe".into()]));
+    }
+
+    #[test]
     #[ignore = "requires isolated desktop"]
     fn experimental_live_minimized_restores_all_visible_cards_and_releases_on_close(
     ) -> anyhow::Result<()> {
         use macdesk_win32::windows::is_window_minimized;
         use windows::core::w;
+        use windows::Win32::Foundation::RECT;
         use windows::Win32::UI::WindowsAndMessaging::*;
 
         fn pump(ms: u64) {
@@ -6492,6 +6579,8 @@ mod tests {
         }
         pump(80);
         assert!(is_window_minimized(id_a) && is_window_minimized(id_b));
+        let original_a = window_restore_rect(id_a).expect("restore rect A");
+        let original_b = window_restore_rect(id_b).expect("restore rect B");
 
         let mut snap = AppSnapshot::default();
         for (hwnd, title) in [(id_a, "Stage live A"), (id_b, "Stage live B")] {
@@ -6533,7 +6622,49 @@ mod tests {
         pump(450);
         assert!(is_window_minimized(id_a));
         assert!(is_window_minimized(id_b));
+        assert_eq!(window_restore_rect(id_a), Some(original_a));
+        assert_eq!(window_restore_rect(id_b), Some(original_b));
         assert!(wall.auto_live_previews.is_empty());
+
+        // Experimental resize: restore, resize to card aspect, keep position; close restores
+        // the exact original size and minimized state.
+        cfg.stage_wall.experimental_live_resize = true;
+        wall.open_with_config(&cfg);
+        wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
+        assert_eq!(wall.auto_live_previews.len(), 2);
+        pump(450);
+        let mut rect_a = RECT::default();
+        unsafe {
+            GetWindowRect(a, &mut rect_a)?;
+        }
+        assert!(
+            rect_a.right - rect_a.left != original_a.width(),
+            "experimental resize should temporarily change the restored browser width"
+        );
+        wall.close();
+        pump(450);
+        assert!(is_window_minimized(id_a) && is_window_minimized(id_b));
+        assert_eq!(window_restore_rect(id_a), Some(original_a));
+        assert_eq!(window_restore_rect(id_b), Some(original_b));
+
+        // A duplicate in the blacklist stays realtime but is never resized.
+        cfg.stage_wall.experimental_live_resize_blacklist = vec!["fixture.exe".into()];
+        wall.open_with_config(&cfg);
+        wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
+        assert_eq!(wall.auto_live_previews.len(), 2);
+        pump(450);
+        let mut rect_b = RECT::default();
+        unsafe {
+            GetWindowRect(a, &mut rect_b)?;
+        }
+        assert!(!is_window_minimized(id_a));
+        assert_eq!(
+            rect_b.right - rect_b.left,
+            original_a.width(),
+            "blacklisted executable must keep its original width"
+        );
+        wall.close();
+        pump(450);
         unsafe {
             let _ = DestroyWindow(a);
             let _ = DestroyWindow(b);

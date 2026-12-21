@@ -552,6 +552,14 @@ pub struct StageWallConfig {
     /// each visible minimized card so its DWM thumbnail becomes live and sharp (multi-window).
     /// Default off: v1.8.5's low-resource cached-frame behavior stays the default.
     pub experimental_live_minimized: bool,
+    /// Experimental sub-option of `experimental_live_minimized`: temporarily resize restored
+    /// minimized windows to roughly the card aspect so Electron/Chromium re-layouts. Position is
+    /// never moved and the original WINDOWPLACEMENT is restored on release unless the user
+    /// touched the window. Default off.
+    pub experimental_live_resize: bool,
+    /// Process names (e.g. `discord.exe`) or full executable paths that must never be
+    /// auto-resized by `experimental_live_resize`. Case-insensitive; trimmed; empty ignored.
+    pub experimental_live_resize_blacklist: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -656,6 +664,8 @@ impl Default for StageWallConfig {
             proxy_controller_url: String::new(),
             proxy_secret: String::new(),
             experimental_live_minimized: false,
+            experimental_live_resize: false,
+            experimental_live_resize_blacklist: Vec::new(),
         }
     }
 }
@@ -1689,6 +1699,11 @@ mod tests {
             !legacy_off.stage_wall.experimental_live_minimized,
             "old configs missing the new field must keep the experimental path off"
         );
+        assert!(
+            !legacy_off.stage_wall.experimental_live_resize,
+            "old configs must keep experimental resize off"
+        );
+        assert!(legacy_off.stage_wall.experimental_live_resize_blacklist.is_empty());
 
         let mut cfg = StageWallConfig::default();
         cfg.set_chain_mode("custom");

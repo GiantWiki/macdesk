@@ -16,10 +16,12 @@ use windows::Win32::Graphics::Gdi::{
     SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, ROP_CODE, SRCCOPY,
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetSystemMetrics, GetWindowPlacement, GetWindowRect, IsHungAppWindow, IsIconic, IsWindow,
-    IsWindowVisible, PW_RENDERFULLCONTENT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WINDOWPLACEMENT,
+    GetForegroundWindow, GetSystemMetrics, GetWindowPlacement, GetWindowRect, IsHungAppWindow,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, SetWindowPlacement, SetWindowPos,
+    PW_RENDERFULLCONTENT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, WINDOWPLACEMENT,
 };
 
 /// Longest edge keeps thumbnails crisp at high DPI without wasting VRAM.
@@ -428,6 +430,19 @@ impl StageLivePreview {
     }
 
     pub fn start(cover: isize, hwnd: isize, pid: u32) -> Option<Self> {
+        Self::start_with_aspect(cover, hwnd, pid, None)
+    }
+
+    /// `resize_aspect = Some(w/h)` is the experimental reflow mode: after restoring the
+    /// minimized window, temporarily resize it (never move it) so Electron/Chromium apps
+    /// re-layout near the Stage Wall card aspect. The pre-existing `WINDOWPLACEMENT` is written
+    /// back when the lease ends only if the window is still untouched and not user-owned.
+    pub fn start_with_aspect(
+        cover: isize,
+        hwnd: isize,
+        pid: u32,
+        resize_aspect: Option<f32>,
+    ) -> Option<Self> {
         use std::sync::mpsc::{channel, RecvTimeoutError};
         use std::time::Duration;
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -473,19 +488,68 @@ impl StageLivePreview {
                 {
                     return;
                 }
+                let mut original_placement = WINDOWPLACEMENT {
+                    length: size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                let has_original_placement =
+                    GetWindowPlacement(target, &mut original_placement).is_ok();
                 // Cross-process ShowWindow may block. Never wait on the UI thread.
                 let _ = ShowWindow(target, SW_SHOWNOACTIVATE);
                 let mut rect = RECT::default();
                 if GetWindowRect(target, &mut rect).is_err() {
                     return;
                 }
+                let mut resized = false;
+                if let Some(aspect) = resize_aspect {
+                    if aspect.is_finite()
+                        && (0.35..=5.0).contains(&aspect)
+                        && has_original_placement
+                        && !IsZoomed(target).as_bool()
+                    {
+                        let normal_w = original.width();
+                        let dpi = GetDpiForWindow(target);
+                        let dpi_scale: f32 = if dpi >= 96 { dpi as f32 / 96.0 } else { 1.0 };
+                        let desired_w = ((1200.0 * dpi_scale).round() as i32).max(normal_w);
+                        let width = desired_w.clamp(640, 2600);
+                        let mut height = ((width as f32) / aspect).round() as i32;
+                        let mut resized_width = width;
+                        if height > 2400 {
+                            height = 2400;
+                            resized_width = ((height as f32) * aspect).round() as i32;
+                        } else if height < 320 {
+                            height = 320;
+                            resized_width = ((height as f32) * aspect).round() as i32;
+                        }
+                        let _ = SetWindowPos(
+                            target,
+                            None,
+                            0,
+                            0,
+                            resized_width,
+                            height,
+                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                        resized = true;
+                        if GetWindowRect(target, &mut rect).is_err() {
+                            let _ = SetWindowPlacement(target, &original_placement);
+                            return;
+                        }
+                    }
+                }
+                let Some(expected_restore) = crate::windows::window_restore_rect(hwnd) else {
+                    if resized && has_original_placement {
+                        let _ = SetWindowPlacement(target, &original_placement);
+                    }
+                    return;
+                };
                 loop {
                     let mut now = RECT::default();
                     if !crate::windows::window_belongs_to_process(hwnd, pid)
                         || !IsWindowVisible(target).as_bool() || IsIconic(target).as_bool()
                         || crate::windows::is_window_foreground(hwnd)
                         || GetWindowRect(target, &mut now).is_err() || now != rect
-                        || crate::windows::window_restore_rect(hwnd) != Some(original)
+                        || crate::windows::window_restore_rect(hwnd) != Some(expected_restore)
                     {
                         return;
                     }
@@ -505,10 +569,14 @@ impl StageLivePreview {
                 if crate::windows::window_belongs_to_process(hwnd, pid)
                     && IsWindowVisible(target).as_bool() && !IsIconic(target).as_bool()
                     && GetWindowRect(target, &mut now).is_ok() && now == rect
-                    && crate::windows::window_restore_rect(hwnd) == Some(original)
+                    && crate::windows::window_restore_rect(hwnd) == Some(expected_restore)
                     && !crate::windows::is_window_foreground(hwnd)
                 {
-                    let _ = ShowWindow(target, SW_SHOWMINNOACTIVE);
+                    if resized && has_original_placement {
+                        let _ = SetWindowPlacement(target, &original_placement);
+                    } else {
+                        let _ = ShowWindow(target, SW_SHOWMINNOACTIVE);
+                    }
                 }
             }).ok()?;
         Some(Self { hwnd, pid, control, thread })
