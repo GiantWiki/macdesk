@@ -6804,6 +6804,30 @@ mod tests {
             assert_eq!(window_restore_rect(id_a), Some(original_a));
             assert_eq!(window_restore_rect(id_b), Some(original_b));
         }
+        // Turning both experiment switches off while Space auto-all-real is active must drop
+        // back to the stock cached-thumbnail path and restore the original minimized windows.
+        cfg.stage_wall.default_mode = "spatial".into();
+        wall.open_with_config(&cfg);
+        for _ in 0..10 {
+            wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
+            pump(90);
+        }
+        assert!(wall.experiment_force_all_real);
+        assert_eq!(wall.mounted_rects.len(), 2);
+        cfg.stage_wall.experimental_live_minimized = false;
+        cfg.stage_wall.experimental_live_resize = false;
+        for _ in 0..3 {
+            wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
+            pump(100);
+        }
+        assert!(!wall.experiment_force_all_real);
+        assert!(wall.mounted_rects.is_empty());
+        assert!(wall.auto_live_previews.is_empty());
+        assert!(is_window_minimized(id_a) && is_window_minimized(id_b));
+        assert_eq!(window_restore_rect(id_a), Some(original_a));
+        assert_eq!(window_restore_rect(id_b), Some(original_b));
+        wall.close();
+        pump(200);
         unsafe {
             let _ = DestroyWindow(a);
             let _ = DestroyWindow(b);
