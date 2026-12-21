@@ -3,7 +3,7 @@
   <h1>MacDesk</h1>
   <p><strong>纯 Rust + DirectComposition 原生渲染的 Windows 10 / 11 液态玻璃桌面外壳与效率套件</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/Version-v1.8.4-007aff?style=flat-square" alt="Version v1.8.4" />
+    <img src="https://img.shields.io/badge/Version-v1.8.5-007aff?style=flat-square" alt="Version v1.8.5" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?style=flat-square&logo=windows" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/Engine-Pure%20Rust%20%2B%20D3D11%20%2F%20DComp-e45a28?style=flat-square&logo=rust" alt="Pure Rust + DirectComposition" />
     <img src="https://img.shields.io/badge/UI-No%20WebView-34c759?style=flat-square" alt="原生界面，无 WebView" />
@@ -33,7 +33,9 @@ MacDesk v1.3.0 完成了从 Electron 到 **纯 Rust + Windows 原生绘图管线
 
 以下为 v1.3.0 发布时期的历史对比，未代表当前版本重新实测的结果。当前社区反馈的核对、修复及待验证项见[社区反馈记录](docs/community-feedback-2026-12-10.md)。
 
-[v1.8.4](docs/releases/v1.8.4.md) 支持将文件拖入程序坞收纳盒，优化了最小化窗口预览和空闲资源占用。[v1.8.3](docs/releases/v1.8.3.md) 改进了台前驾驶舱的多屏联动、输入框编辑和程序坞窗口识别。
+[v1.8.5](docs/releases/v1.8.5.md) 支持从程序坞右键新建窗口，改进台前最小化预览、灵动岛歌词和空闲资源占用。自定义收纳盒入口已移除，保留原目录及文件。
+
+[v1.8.4](docs/releases/v1.8.4.md) 优化了最小化窗口预览和空闲资源占用。[v1.8.3](docs/releases/v1.8.3.md) 改进了台前驾驶舱的多屏联动、输入框编辑和程序坞窗口识别。
 
 [v1.8.2](docs/releases/v1.8.2.md) 合并了社区贡献（@GiantWiki）：修复 Dock 运行中应用识别、最小化窗口预览、事件枢纽卡死与退出挂起，设置窗口可缩放；[v1.8.1](docs/releases/v1.8.1.md) 修复了偏好设置快速设置页重叠与无法滚动的问题，新增本地 MP4 / GIF 动态壁纸，并精简壁纸画廊为本地高清壁纸。
 
@@ -58,7 +60,7 @@ MacDesk v1.3.0 完成了从 Electron 到 **纯 Rust + Windows 原生绘图管线
 | 模块 | 简介 |
 | :--- | :--- |
 | **程序坞 (Dock)** | 高斯波浪弹簧放大、纯 Rust 高清圆角图标规整、标准 macOS 三区隔离（固定应用 \| 临时运行 \| 系统工具）、程序坞直接拖拽排序、全盘推荐应用一键补全、跨进程前台置顶聚焦、多窗口角标、DWM 实时缩略图预览与最小化窗口画面预览、完整 macOS 右键上下文菜单（支持一键直达任务管理器 / 终端 / 显示桌面 / Windows 设置 / 临时任务栏）与全屏游戏自动避让。 |
-| **灵动岛 (Dynamic Island)** | 分翼悬浮 / 顶栏下方 / 顶部刘海三种形态；内置 SMTC 媒体播放控制、番茄专注钟、文件暂存架（支持 OLE 拖出至微信/QQ/桌面）、通知角标与麦克风/摄像头隐私指示灯、音量/亮度 OSD 接管（同时彻底屏蔽 Win10 原生黑框 OSD）。 |
+| **灵动岛 (Dynamic Island)** | 分翼悬浮 / 顶栏下方 / 顶部刘海三种形态；切歌时短暂显示播放器提供的封面和歌名，支持蓝牙耳机连接和音频输出切换提示。展开媒体页可导入增强型 LRC 歌词，按逐字时间戳高亮，同一时间的第二行显示译文。内置 SMTC 媒体播放控制、番茄专注钟、文件暂存架（支持 OLE 拖出至微信/QQ/桌面）、通知角标与麦克风/摄像头隐私指示灯、音量/亮度 OSD 接管（同时彻底屏蔽 Win10 原生黑框 OSD）。 |
 | **顶部菜单栏与控制中心** | 分翼悬浮玻璃顶栏 + 顶/底安全工作区预留（最大化窗口完整露出标题栏与关闭按钮，退出/崩溃自动还原）、实时 CPU/内存/网速/电量/代理延迟/AI 额度显示、控制中心矢量图标快捷磁贴、CoreAudio 主音量与独立应用混音器（滚轮微调 + 百分比显示）、笔记本原生 `\\.\LCD` <1ms 硬件亮度 + 外接屏 DDC/CI、护眼夜览与 Win10 任务栏彻底隐藏。 |
 | **系统后台托盘** | 直接读取 Explorer 通知区与溢出区真实 `HICON` 图标（黑白双底精准 Alpha 抠图），自动过滤冗余系统图标；支持**列表 / 网格双视图**、滚轮翻页、**左键唤起窗口 + 右键呼出应用原生托盘菜单**。 |
 | **液态玻璃悬浮启动台** | `Alt + F1` 在程序坞上方打开启动台。按应用名或文件名搜索，滚轮翻页，`Enter` 打开高亮项。点 `+` 添加应用，右键可固定到程序坞。已分类应用只显示在所属分类页，不再重复出现在「全部」，取消归类后回到「全部」。 |
@@ -104,7 +106,6 @@ MacDesk 内置纯 MIT 原生外设电量引擎（无需安装厂商驱动、零�
 
 ## 使用技巧
 
-- **收纳盒**　右键程序坞的「下载」图标，选择「新建收纳盒」，输入名称即可创建。也可在「偏好设置 → 程序坞 Dock → 收纳盒」中关联已有文件夹。将文件拖到目标图标，看到蓝框并确认名称后松手，文件会移入对应目录。同名时自动尝试加序号。
 - **低内存模式**　在偏好设置的「图形渲染」中选择「低内存」，重启后生效。
 
 - **找回偏好设置**　关闭顶栏和程序坞后，右键单击任意桌面小组件，选择「MacDesk 偏好设置…」。如果桌面上也没有小组件，MacDesk 运行时再双击一次 `macdesk.exe` 就能打开设置。也可直接运行 `macdesk.exe --settings`。这些操作会保留原有的显示设置。
