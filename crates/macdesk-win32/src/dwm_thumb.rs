@@ -32,6 +32,10 @@ pub struct DwmThumbManager {
 }
 
 impl DwmThumbManager {
+    pub fn is_live(&self, hwnd: isize) -> bool {
+        self.thumbs.get(&hwnd).is_some_and(|entry| entry.last_dst.is_some())
+    }
+
     pub fn clear(&mut self) {
         unsafe {
             for (_, entry) in self.thumbs.drain() {

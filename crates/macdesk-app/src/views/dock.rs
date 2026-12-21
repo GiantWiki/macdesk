@@ -118,6 +118,7 @@ pub struct DockView {
     file_drag: Option<(f32, f32)>,
     last_local_x: Option<f32>,
     rest_shelf_span: (f32, f32),
+    wechat_attention: Option<u32>,
     bounce_times: HashMap<String, Instant>,
     drag_pin: Option<DragPinState>,
     running_order: Vec<String>,
@@ -205,6 +206,7 @@ impl DockView {
             file_drag: None,
             last_local_x: None,
             rest_shelf_span: (0.0, 0.0),
+            wechat_attention: None,
             bounce_times: HashMap::new(),
             drag_pin: None,
             running_order: Vec::new(),
@@ -935,6 +937,24 @@ impl DockView {
             }
         }
         self.dock_actions_on_monitor(&mut actions[start..]);
+    }
+
+    fn is_wechat_entry(entry: &DockAppEntry, pid: u32) -> bool {
+        let is_chat = |path: &str| macdesk_win32::windows::tray_chat_group_for_exe_path(path) == Some("wechat");
+        entry.kind == DockEntryKind::App && ((entry.windows.is_empty() && is_chat(&entry.exe_path))
+            || entry.windows.iter().any(|w| (pid == 0 || w.pid == pid) && is_chat(&w.exe_path)))
+    }
+
+    pub fn set_wechat_attention(&mut self, pid: Option<u32>, bounce: bool) {
+        if self.wechat_attention == pid { return; }
+        let first = self.wechat_attention.is_none();
+        self.wechat_attention = pid;
+        self.dirty = true;
+        if let Some(owner) = pid.filter(|_| first && bounce) {
+            if let Some(it) = self.layout.iter().find(|it| Self::is_wechat_entry(&it.entry, owner)) {
+                self.bounce_times.insert(it.entry.uid.clone(), Instant::now());
+            }
+        }
     }
 
     /// Advances 180Hz springs & bounce animations. Returns `true` if another frame is needed immediately.
@@ -1741,6 +1761,7 @@ impl DockView {
         let layout = &self.layout;
         let show_tooltip = dock.show_tooltip && self.file_drag.is_none();
         let recycle_has_items = snap.stats.recycle_count > 0;
+        let wechat_attention = self.wechat_attention;
         let shelf_radius = if full_backdrop { 0.0 } else { (shelf_h * 0.30).clamp(14.0, 22.0) };
 
         let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| {
@@ -1904,6 +1925,12 @@ impl DockView {
                     }
                 }
 
+                // Opposite the window count. A flash is not an unread count.
+                if wechat_attention.is_some_and(|pid| Self::is_wechat_entry(&it.entry, pid)) {
+                    let rad = (r.w * 0.11).clamp(4.0, 7.0);
+                    c.fill_circle(r.x + rad, r.y + rad, rad + 1.5, Color::rgba(1.0, 1.0, 1.0, 1.0));
+                    c.fill_circle(r.x + rad, r.y + rad, rad, Color::rgb_u8(236, 53, 70, 1.0));
+                }
                 // Running / Active indicator dot + crisp multi-window count badge when app has 2+ windows
                 if it.entry.windows.len() > 1 {
                     const WINDOW_COUNTS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
@@ -2010,6 +2037,29 @@ fn dropped_file_pins(paths: Vec<String>) -> impl Iterator<Item = AppAction> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wechat_attention_bounces_once_and_matches_owner() -> anyhow::Result<()> {
+        let cfg = MacDeskConfig::default();
+        let mut dock = DockView::new(1280, 720, &cfg)?;
+        let entry = DockAppEntry {
+            uid: "chat".into(), name: "微信".into(), exe_path: "微信.lnk".into(),
+            icon_key: String::new(), pinned: true, running: true, active: false,
+            windows: vec![WindowInfo { exe_path: "WeChat.exe".into(), pid: 12, ..Default::default() }],
+            kind: DockEntryKind::App,
+        };
+        assert!(!DockView::is_wechat_entry(&entry, 13));
+        dock.layout.push(LayoutEntry { entry, rect: RectF::new(0.0, 0.0, 48.0, 48.0) });
+        dock.set_wechat_attention(Some(12), true);
+        let first = dock.bounce_times["chat"];
+        dock.set_wechat_attention(Some(12), true);
+        assert_eq!(dock.bounce_times["chat"], first);
+        dock.set_wechat_attention(None, true);
+        dock.bounce_times.clear();
+        dock.set_wechat_attention(Some(12), false);
+        assert!(dock.bounce_times.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn legacy_folder_links_stay_in_config_only() -> anyhow::Result<()> {

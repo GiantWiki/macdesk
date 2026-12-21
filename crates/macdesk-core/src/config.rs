@@ -43,6 +43,7 @@ pub struct MacDeskConfig {
     pub brand_style: String, // clean | classic
     pub renderer: String,    // warp | hw | low-memory
     pub launch_at_login: bool,
+    pub start_as_admin: bool,
     pub dock: DockConfig,
     pub menubar: MenuBarConfig,
     pub taskbar: TaskbarConfig,
@@ -83,6 +84,7 @@ impl Default for MacDeskConfig {
             brand_style: "clean".into(),
             renderer: "warp".into(),
             launch_at_login: false,
+            start_as_admin: true,
             dock: DockConfig::default(),
             menubar: MenuBarConfig::default(),
             taskbar: TaskbarConfig::default(),
@@ -506,6 +508,17 @@ impl Default for LaunchpadConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct StageWallConfig {
+    #[serde(alias = "experimentalLiveMinimized")]
+    pub experimental_live_previews: bool,
+    /// Experimental sub-option of `experimental_live_previews`: temporarily resize restored
+    /// minimized windows to roughly the card aspect so Electron/Chromium re-layouts. Position is
+    /// never moved and the original WINDOWPLACEMENT is restored on release unless the user
+    /// touched the window. Default off.
+    pub experimental_live_resize: bool,
+    /// Process names (e.g. `discord.exe`) or full executable paths that must never be
+    /// auto-resized by `experimental_live_resize`. Case-insensitive; trimmed; empty ignored.
+    pub experimental_live_resize_blacklist: Vec<String>,
+
     pub enabled: bool,
     pub hotkey: String,
     pub default_mode: String, // spatial | focus | strip
@@ -629,6 +642,10 @@ impl StageWallConfig {
 impl Default for StageWallConfig {
     fn default() -> Self {
         Self {
+            experimental_live_previews: false,
+            experimental_live_resize: false,
+            experimental_live_resize_blacklist: Vec::new(),
+
             enabled: true,
             hotkey: "Alt+Space".into(),
             default_mode: "spatial".into(),

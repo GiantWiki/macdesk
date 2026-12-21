@@ -1,6 +1,14 @@
 use macdesk_core::state::{DockAppEntry, TrayAppItem};
 use macdesk_win32::windows::SnapLayout;
 
+/// Each visible card owns one request. Pointer identity distinguishes reopen/resize
+/// from a late capture of the same minimized HWND.
+#[derive(Debug)]
+pub struct StageCapture {
+    pub pid: u32,
+    pub bounds: (u32, u32),
+}
+
 pub const BEAUTIFY_PRESET_ID: &str = "macos_minimal";
 
 pub fn is_known_beautify_preset(id: &str) -> bool {
@@ -33,8 +41,8 @@ pub enum AppAction {
     ToggleAppMenu(f32),
     ToggleLaunchpad,
     ToggleSwitcher,
+    RequestStagePreview { hwnd: isize, request: std::sync::Arc<StageCapture> },
     /// Toggle the cockpit on the display the action originated from (primary for legacy entry points).
-    RequestStagePreview { hwnd: isize, pid: u32 },
     ToggleStageWall,
     /// Toggle the cockpit on one explicit physical display without affecting any other display.
     ToggleStageWallOn {
@@ -156,6 +164,7 @@ pub enum AppAction {
     LaunchPath(String),
     LaunchNewInstance(String),
     ShowInFolder(String),
+    OpenWechatAlert(u32),
     FocusWindow(isize),
     MinimizeWindow(isize),
     MinimizeAllWindows(Vec<isize>),

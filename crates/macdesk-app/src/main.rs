@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod actions;
+mod raw_mouse;
 mod shell_batch;
 mod test_run;
 mod text_caret;
@@ -8,6 +9,7 @@ mod updater_flow;
 mod updater_ui;
 mod views;
 mod worker;
+mod wechat;
 
 use crate::actions::{is_known_beautify_preset, AppAction};
 use crate::views::dock::DockView;
@@ -463,6 +465,33 @@ fn append_launchpad_apps(catalog: &mut Vec<AppCatalogItem>, paths: &[String]) {
     }
 }
 
+// A toast often has no process identity. Never pick an arbitrary account.
+fn wechat_alert_action(pid: u32, snap: &AppSnapshot) -> AppAction {
+    let matches = |owner: u32, path: &str| {
+        (pid == 0 || owner == pid)
+            && macdesk_win32::windows::tray_chat_group_for_exe_path(path) == Some("wechat")
+    };
+    let mut windows = snap.windows.iter().filter(|win| matches(win.pid, &win.exe_path)
+        && macdesk_win32::windows::window_belongs_to_process(win.hwnd, win.pid));
+    let mut tray = snap.tray_items.iter().filter(|item| matches(item.pid, &item.exe_path)
+        && macdesk_win32::windows::window_belongs_to_process(item.hwnd, item.pid));
+    let window = windows.next();
+    let item = tray.next();
+    if tray.next().is_none() {
+        if let Some(item) = item {
+            if window.into_iter().chain(windows.clone()).all(|w| w.pid == item.pid) {
+                return AppAction::TrayDoubleClick { item: item.clone() };
+            }
+        }
+        if let Some(win) = window {
+            if item.is_none() && windows.next().is_none() {
+                return AppAction::FocusWindow(win.hwnd);
+            }
+        }
+    }
+    AppAction::ToggleNotifications(0.0)
+}
+
 fn mark_docks_dirty(primary: &mut DockView, secondary: &mut [DockView]) {
     primary.dirty = true;
     for dock in secondary {
@@ -582,6 +611,27 @@ impl SettingsRequest {
     }
 }
 
+// Elevate before creating the desktop shell. Only forward known, validated flags.
+fn admin_start_args(args: &[String], renderer: Option<RendererMode>) -> String {
+    let mut params = String::from("--admin-requested");
+    if args.iter().any(|arg| arg == "--relaunch") { params.push_str(" --relaunch"); }
+    if args.iter().any(|arg| arg == "--settings") {
+        params.push_str(" --settings");
+    }
+    match renderer {
+        Some(RendererMode::Warp) => params.push_str(" --renderer=warp"),
+        Some(RendererMode::LowMemory) => params.push_str(" --renderer=low-memory"),
+        Some(RendererMode::MatchedHardware) => params.push_str(" --renderer=hw"),
+        None => {}
+    }
+    params
+}
+
+fn request_admin_on_start(cfg: &MacDeskConfig, args: &[String], elevated: bool, testing: bool) -> bool {
+    cfg.start_as_admin && !elevated && !testing
+        && !args.iter().any(|arg| matches!(arg.as_str(), "--standard" | "--admin-requested"))
+}
+
 fn recover_settings_on_start(cfg: &MacDeskConfig, first_launch: bool, relaunch: bool) -> bool {
     // Existing Run entries have no separate login switch. Keep login and updates quiet.
     !first_launch && !relaunch && !cfg.launch_at_login && !cfg.menubar.enabled && !cfg.dock.enabled
@@ -656,7 +706,8 @@ fn run() -> anyhow::Result<()> {
                 .and_then(|w| RendererMode::from_str_opt(&w[1]))
         });
     let explicit_settings = args.iter().any(|a| a == "--settings");
-    let wait_relaunch = args.iter().any(|a| a == "--relaunch");
+    let relaunch = args.iter().any(|a| a == "--relaunch");
+    let wait_relaunch = relaunch || args.iter().any(|a| a == "--admin-requested");
 
     // 2. Single-instance OS mutex (isolated for automated benchmark / smoke runs so live shell stays untouched!)
     let data_dir = test_run.data_dir(ConfigStore::default_data_dir())?;
@@ -683,12 +734,20 @@ fn run() -> anyhow::Result<()> {
         macdesk_win32::wallpapers::isolate_wallpapers(&data_dir)?;
     }
     let mut cfg_store = ConfigStore::load_from(data_dir)?;
+    if request_admin_on_start(
+        &cfg_store.data, &args, macdesk_win32::windows::is_current_process_elevated(),
+        is_test_run || desktop_test,
+    ) && relaunch_as_admin(&admin_start_args(&args, cli_renderer_mode)) {
+        // The child waits for this instance's lock. On UAC cancellation keep
+        // running here with standard rights, without a second prompt.
+        return Ok(());
+    }
     let open_settings_on_start = explicit_settings
         || (!desktop_test
             && recover_settings_on_start(
                 &cfg_store.data,
                 cfg_store.is_first_launch,
-                wait_relaunch,
+                relaunch,
             ));
     let logger = Arc::new(Logger::new(
         cfg_store.data_dir().join("logs"),
@@ -802,7 +861,7 @@ fn run() -> anyhow::Result<()> {
     }
 
     // Register zero-polling Win32 Raw Input mouse sink & WTS session lock/unlock notifications on MenuBar HWND
-    let mut raw_sink_ok = register_raw_mouse_sink(menubar.win.hwnd());
+    register_raw_mouse_sink(menubar.win.hwnd());
     let wts_registered = if is_test_run {
         false
     } else {
@@ -1157,6 +1216,8 @@ fn run() -> anyhow::Result<()> {
     let mut last_pinned_tray_sync = Instant::now();
     let mut last_trayhook_poll: Option<Instant> = None;
     let mut last_trayhook_sig: u64 = 0;
+    let mut window_badges = wechat::Badges::default();
+    let mut tray_badges = wechat::Badges::default();
     let mut last_left_tray_click: Option<(String, Instant)> = None;
     let mut devices_refresh_due: Option<Instant> = None;
     let mut devices_refresh_followup: Option<Instant> = None;
@@ -1330,6 +1391,15 @@ fn run() -> anyhow::Result<()> {
                         }
                     }
                     snap.windows = s.windows;
+                    if let Some(pid) = window_badges.update(
+                        snap.windows.iter().map(|w| (w.pid, w.hwnd, w.exe_path.as_str(), w.title.as_str()))
+                    ) {
+                        if !session_locked && !stage_any_open(&stage_wall, &secondary_stage_walls)
+                            && !macdesk_win32::windows::is_process_foreground(pid)
+                        {
+                            island.wechat_flash(pid, &cfg_store.data, &snap);
+                        }
+                    }
 
                     if fs_changed {
                         logger.info("window-state", format!("全屏避让{}: {} (顶栏模式={})",
@@ -1337,12 +1407,9 @@ fn run() -> anyhow::Result<()> {
                             cfg_store.data.menubar.hide_mode));
                         bg.set_fullscreen_active(next_fs || snap.native_compatibility);
                         set_fullscreen_bypass(session_locked || next_fs);
+                        first_cursor_sync |= !next_fs;
                         if !is_test_run {
-                            if next_fs || snap.native_compatibility || stage_any_open(&stage_wall, &secondary_stage_walls) {
-                                let _ = unregister_raw_mouse_sink();
-                            } else if !session_locked && !is_raw_mouse_sink_active() {
-                                raw_sink_ok = register_raw_mouse_sink(menubar.win.hwnd());
-                            }
+                            raw_mouse::reconcile(menubar.win.hwnd(), session_locked, &snap, &stage_wall);
                         }
                         if cfg_store.data.widgets.enabled || widgets.any_visible() {
                             widgets.dirty = true;
@@ -1624,6 +1691,11 @@ fn run() -> anyhow::Result<()> {
                         island.mark_state_dirty();
                     }
                 }
+                WorkerEvent::WechatFlash(pid) => {
+                    if !session_locked && !stage_any_open(&stage_wall, &secondary_stage_walls) {
+                        island.wechat_flash(pid, &cfg_store.data, &snap);
+                    }
+                }
                 WorkerEvent::NotificationsUpdated(mut list) => {
                     if local_cleared_notif_id > 0 || !local_dismissed_notifs.is_empty() {
                         list.retain(|n| {
@@ -1740,6 +1812,15 @@ fn run() -> anyhow::Result<()> {
                 }
                 WorkerEvent::TrayUpdated(items) => {
                     snap.tray_items = items;
+                    if let Some(pid) = tray_badges.update(
+                        snap.tray_items.iter().map(|t| (t.pid, t.hwnd, t.exe_path.as_str(), t.tooltip.as_str()))
+                    ) {
+                        if !session_locked && !stage_any_open(&stage_wall, &secondary_stage_walls)
+                            && !macdesk_win32::windows::is_process_foreground(pid)
+                        {
+                            island.wechat_flash(pid, &cfg_store.data, &snap);
+                        }
+                    }
                     if stage_any_open(&stage_wall, &secondary_stage_walls) {
                         mark_stage_walls_dirty(&mut stage_wall, &mut secondary_stage_walls);
                     }
@@ -2011,6 +2092,22 @@ fn run() -> anyhow::Result<()> {
                         settings.dirty = true;
                     }
                 }
+                WorkerEvent::StageFrame { hwnd, request, bmp } => {
+                    if !session_locked && !snap.shell_suspended() && cfg_store.data.dock.minimized_preview
+                        && (stage_wall.wants_capture(hwnd, &request)
+                            || secondary_stage_walls.iter().any(|wall| wall.wants_capture(hwnd, &request)))
+                        && macdesk_win32::windows::window_belongs_to_process(hwnd, request.pid)
+                        && macdesk_win32::windows::is_window_minimized(hwnd)
+                    {
+                        if let Some(bitmap) = gpu.create_preview_bitmap(bmp.width, bmp.height, &bmp.pixels) {
+                            for wall in std::iter::once(&mut stage_wall).chain(secondary_stage_walls.iter_mut()) {
+                                if wall.wants_capture(hwnd, &request) {
+                                    wall.receive_preview(hwnd, request.pid, &bitmap);
+                                }
+                            }
+                        }
+                    }
+                }
                 WorkerEvent::WindowPreviewReady { hwnd, bmp } => {
                     let upload_start = Instant::now();
                     let dock_wants = matches!(&popovers.active, ActivePopover::DockPreview { hwnds, .. }
@@ -2265,6 +2362,7 @@ fn run() -> anyhow::Result<()> {
         // When moving a 1000Hz gaming mouse in the middle dead-zone of the screen (far from MenuBar/Dock
         // with no popovers/animations active), coalesce to 60Hz (16ms) to slash idle CPU wakeups by >90%,
         // while keeping screen edges, clicks, hover & animations at zero-latency 180Hz!
+        let raw_sink_ok = is_raw_mouse_sink_active();
         let (raw_mouse_ev, raw_click) = take_raw_mouse_flags();
         let window_event_pending = has_any_window_event();
         if raw_mouse_ev || raw_click || had_hotkey || window_event_pending {
@@ -3487,14 +3585,15 @@ fn run() -> anyhow::Result<()> {
                         overlays.open(ActiveOverlay::Switcher { selected_idx: 0 });
                     }
                 }
-                AppAction::RequestStagePreview { hwnd, pid } => {
+                AppAction::RequestStagePreview { hwnd, request } => {
+                    let pid = request.pid;
                     if !session_locked && !snap.shell_suspended() && cfg_store.data.dock.minimized_preview
-                        && (stage_wall.wants_preview(hwnd, pid)
-                            || secondary_stage_walls.iter().any(|wall| wall.wants_preview(hwnd, pid)))
+                        && (stage_wall.wants_capture(hwnd, &request)
+                            || secondary_stage_walls.iter().any(|wall| wall.wants_capture(hwnd, &request)))
                         && macdesk_win32::windows::window_belongs_to_process(hwnd, pid)
                         && macdesk_win32::windows::is_window_minimized(hwnd)
                     {
-                        bg.send(WorkerCommand::RequestStagePreview(hwnd, pid));
+                        bg.send(WorkerCommand::RequestStagePreview(hwnd, request));
                     }
                 }
                 AppAction::ToggleStageWall => {
@@ -3745,6 +3844,9 @@ fn run() -> anyhow::Result<()> {
                     bg.send(WorkerCommand::LaunchApp { mode, path: p.clone(), args, monitor: launch_monitor });
                 }
                 AppAction::ShowInFolder(p) => show_in_folder(&p),
+                AppAction::OpenWechatAlert(pid) => {
+                    actions.push(wechat_alert_action(pid, &snap));
+                }
                 AppAction::FocusWindow(h) => {
                     // Issue #19: focusing a window costs 20-70ms (AttachThreadInput + foreground
                     // handoff). Running it inline dropped 4-12 frames at 180Hz — the "点击程序坞
@@ -4702,15 +4804,12 @@ fn run() -> anyhow::Result<()> {
                     }
                     bg.set_session_locked(locked);
                     set_fullscreen_bypass(locked || snap.fullscreen_active);
+                    first_cursor_sync |= !locked;
                     logger.debug("lifecycle", if locked { "系统已锁屏，暂停后台采样与输入监听" } else { "系统已解锁，恢复桌面服务" });
                     if !is_test_run {
-                        if locked {
-                            let _ = unregister_raw_mouse_sink();
-                        } else {
+                        raw_mouse::reconcile(menubar.win.hwnd(), session_locked, &snap, &stage_wall);
+                        if !locked {
                             reset_hook_state();
-                            if !snap.shell_suspended() && !is_raw_mouse_sink_active() {
-                                raw_sink_ok = register_raw_mouse_sink(menubar.win.hwnd());
-                            }
                             if cfg_store.data.night_shift.enabled {
                                 set_night_shift(true, cfg_store.data.night_shift.warmth);
                             }
@@ -4938,12 +5037,14 @@ fn run() -> anyhow::Result<()> {
                 stage_wall.close();
                 reconcile_stage_primary_filter(&mut stage_wall, &secondary_stage_walls);
             }
+            if !is_test_run {
+                raw_mouse::reconcile(menubar.win.hwnd(), session_locked, &snap, &stage_wall);
+            }
             if wants_native {
                 widget_gallery.close();
                 pre_compat_taskbar_visible = temp_taskbar_visible;
                 temp_taskbar_visible = true;
                 if !is_test_run {
-                    let _ = unregister_raw_mouse_sink();
                     set_taskbar_guard_hidden(false);
                     suppress_win10_native_osd(false);
                     set_taskbar_mode("normal");
@@ -4961,9 +5062,6 @@ fn run() -> anyhow::Result<()> {
                         false,
                         snap.native_compatibility,
                     );
-                    if !session_locked && !snap.shell_suspended() && !is_raw_mouse_sink_active() {
-                        raw_sink_ok = register_raw_mouse_sink(menubar.win.hwnd());
-                    }
                 }
             }
             sync_taskbar_lift(&mut dock, &mut popovers);
@@ -5184,6 +5282,12 @@ fn run() -> anyhow::Result<()> {
                 any_animating |= secondary.tick(dt, &secondary_config, &mut actions);
             }
             any_animating |= island.tick(dt, &cfg_store.data, &snap, media_widget_visible);
+            let attention = island.wechat_attention();
+            let motion = !cfg_store.data.island.appearance.reduced_motion;
+            dock.set_wechat_attention(attention, motion && cfg_store.data.dock.bounce);
+            for secondary in &mut secondary_docks {
+                secondary.set_wechat_attention(attention, motion && secondary_config.bounce);
+            }
             anim_island = any_animating && !anim_menubar && !anim_dock;
         } else {
             stage_wall.tick();
@@ -5278,11 +5382,12 @@ fn run() -> anyhow::Result<()> {
             cfg_store.data.glass_opacity,
         );
 
-        // Suppress MenuBar / Dock / Island + Raw Input mouse sink while full-screen Cosmic Stage Wall
-        // is open so MenuBar never overlaps HUD and 1000Hz gaming mice generate ZERO wakeups while
-        // interacting with mounted real windows; restore instantaneously on close!
+        // Only the primary Stage Wall replaces the desktop shell.
         if stage_wall.open != prev_stage_open {
             prev_stage_open = stage_wall.open;
+            if !is_test_run {
+                raw_mouse::reconcile(menubar.win.hwnd(), session_locked, &snap, &stage_wall);
+            }
             if stage_wall.open {
                 menubar.win.hide_and_release();
                 for bar in &mut secondary_menubars {
@@ -5293,13 +5398,7 @@ fn run() -> anyhow::Result<()> {
                     secondary.win.hide_and_release();
                 }
                 island.win.hide_and_release();
-                if !is_test_run {
-                    let _ = unregister_raw_mouse_sink();
-                }
             } else {
-                if !is_test_run && !session_locked && !snap.shell_suspended() && !is_raw_mouse_sink_active() {
-                    raw_sink_ok = register_raw_mouse_sink(menubar.win.hwnd());
-                }
                 first_cursor_sync = true;
                 menubar.dirty = true;
                 mark_docks_dirty(&mut dock, &mut secondary_docks);
@@ -5776,8 +5875,9 @@ fn run() -> anyhow::Result<()> {
         // - Completely idle -> sleep until the exact next clock/OSD/deadline event (up to 60s!)
         //   and wake in <50us on ANY Raw Input mouse move/click, global hotkey, or OS worker event!
         unsafe {
-            if !actions.is_empty() && !any_animating {
-                // Immediately dispatch newly queued actions (e.g. hover preview timer firing) without sleeping!
+            // A restore after the cursor pass must not wait for another mouse event or clock tick.
+            let cursor_pending = first_cursor_sync && raw_mouse::wanted(session_locked, &snap, stage_wall.open);
+            if (!actions.is_empty() || cursor_pending) && !any_animating {
                 woke_from_sleep = false;
             } else if in_anchor_burst && !any_animating {
                 // Issue #19: after Win+D the shell raises its wallpaper host over several frames.
@@ -5805,7 +5905,7 @@ fn run() -> anyhow::Result<()> {
             } else {
                 let sleep_ms = if session_locked || snap.shell_suspended() {
                     30_000
-                } else if !raw_sink_ok {
+                } else if !stage_wall.open && !is_raw_mouse_sink_active() {
                     16
                 } else {
                     // Derive sub-second clock deadline monotonically (zero Local::now() syscall per wakeup!)
@@ -6043,6 +6143,43 @@ fn detect_hot_corner_action<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wechat_click_never_launches_or_guesses_between_windows() -> anyhow::Result<()> {
+        let mut snap = AppSnapshot::default();
+        let view = StageWallView::new(1280, 720)?;
+        let other = StageWallView::new(1280, 720)?;
+        let id = view.win.hwnd_isize();
+        let pid = std::process::id();
+        snap.windows.push(macdesk_core::state::WindowInfo {
+            hwnd: id, pid, exe_path: "Weixin.exe".into(), ..Default::default()
+        });
+        assert!(matches!(wechat_alert_action(pid, &snap), AppAction::FocusWindow(h) if h == id));
+        assert!(matches!(wechat_alert_action(pid+1, &snap), AppAction::ToggleNotifications(_)));
+        let mut second = snap.windows[0].clone();
+        second.hwnd = other.win.hwnd_isize();
+        snap.windows.push(second);
+        assert!(matches!(wechat_alert_action(0, &snap), AppAction::ToggleNotifications(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn admin_start_is_optional_and_never_reprompts_or_elevates_tests() {
+        let mut cfg: MacDeskConfig = serde_json::from_str("{}").unwrap();
+        let args = ["--settings".to_owned(), "--other".to_owned()];
+        assert!(request_admin_on_start(&cfg, &args, false, false));
+        assert!(!request_admin_on_start(&cfg, &args, true, false));
+        assert!(!request_admin_on_start(&cfg, &args, false, true));
+        assert!(!request_admin_on_start(&cfg, &["--standard".into()], false, false));
+        let child = admin_start_args(&args, Some(RendererMode::LowMemory));
+        assert_eq!(child, "--admin-requested --settings --renderer=low-memory");
+        assert_eq!(admin_start_args(&["--relaunch".into()], None), "--admin-requested --relaunch");
+        let flags: Vec<_> = child.split_whitespace().map(str::to_string).collect();
+        assert!(!request_admin_on_start(&cfg, &flags, false, false));
+        cfg.start_as_admin = false;
+        let loaded = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(!request_admin_on_start(&loaded, &args, false, false));
+    }
 
     #[test]
     fn copied_config_redacts_nested_secrets_without_mutating_shape() {

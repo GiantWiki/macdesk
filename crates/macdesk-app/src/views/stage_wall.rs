@@ -1,4 +1,4 @@
-use crate::actions::AppAction;
+use crate::actions::{AppAction, StageCapture};
 use chrono::Local;
 use macdesk_core::config::MacDeskConfig;
 use macdesk_core::dock_metrics::ScreenRect;
@@ -51,6 +51,21 @@ fn stage_card_content_mode(win: &WindowInfo, native_only: bool) -> StageCardCont
     } else {
         StageCardContentMode::DwmLive
     }
+}
+
+struct PreviewCard {
+    request: std::sync::Arc<StageCapture>,
+    frame: Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap1>,
+}
+
+// Round up to avoid recapturing for small layout changes. Bound the visible
+// cards on a wall to roughly 4 megapixels, even on a 4K monitor.
+fn stage_bounds(w: f32, h: f32, count: usize) -> (u32, u32) {
+    let bucket = |v: f32| (v / 64.0).ceil().clamp(1.0, 32.0) * 64.0;
+    let (w, h) = (bucket(w), bucket(h));
+    let budget = (4_194_304 / count.max(1)).min(1_572_864) as f32;
+    let scale = (budget / (w * h)).sqrt().min(1.0);
+    ((w * scale) as u32, (h * scale) as u32)
 }
 
 /// Fits a cached last-visible frame inside a card viewport without cropping or stretching it.
@@ -1210,8 +1225,14 @@ pub struct StageWallView {
     cropped_hwnds: HashSet<isize>,
     /// Minimized-card preview requests already sent in this open session. Cleared when the
     /// window is restored so a later minimize can fetch a fresh frame if the cache is empty.
-    preview_cards: HashMap<isize, (u32, Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap1>)>,
+    preview_cards: HashMap<isize, PreviewCard>,
     live_preview: Option<macdesk_win32::window_preview::StageLivePreview>,
+    auto_live: HashMap<isize, macdesk_win32::window_preview::StageLivePreview>,
+    // Remember failures and explicit user actions until the card leaves the viewport.
+    auto_suppressed: HashMap<isize, u32>,
+    auto_attempted: HashSet<(isize, u32)>,
+    reflow_policy: Option<(CockpitLayoutMode, Vec<String>)>,
+    auto_retry: Option<(Instant, u8)>,
     hits: Vec<(RectF, CockpitHit)>,
     card_viewports: Vec<(RectF, isize)>,
     card_headers: Vec<(RectF, isize)>,
@@ -1309,6 +1330,32 @@ impl Drop for StageWallView {
     fn drop(&mut self) {
         self.restore_all_real_windows();
     }
+}
+
+/// Case-insensitive single-entry match against an executable path. Entries may be bare
+/// process names (`discord.exe`) or full/relative paths with separators; blanks never match.
+pub(crate) fn resize_blacklist_entry_matches_exe(exe_path: &str, entry: &str) -> bool {
+    let raw = exe_path.trim();
+    let rule = entry.trim().replace('/', "\\").to_ascii_lowercase();
+    if raw.is_empty() || rule.is_empty() {
+        return false;
+    }
+    let full = raw.replace('/', "\\").to_ascii_lowercase();
+    let exe = full.rsplit('\\').next().unwrap_or("");
+    if rule.contains('\\') {
+        full == rule || full.ends_with(&format!("\\{rule}"))
+    } else {
+        exe == rule
+    }
+}
+
+/// Case-insensitive process-name or executable-path match against the experimental reflow
+/// blacklist.
+fn resize_blacklist_matches(win: &WindowInfo, blacklist: &[String]) -> bool {
+    !win.exe_path.trim().is_empty()
+        && blacklist
+            .iter()
+            .any(|entry| resize_blacklist_entry_matches_exe(&win.exe_path, entry))
 }
 
 impl StageWallView {
@@ -1416,6 +1463,11 @@ impl StageWallView {
             cropped_hwnds: HashSet::new(),
             preview_cards: HashMap::new(),
             live_preview: None,
+            auto_live: HashMap::new(),
+            auto_suppressed: HashMap::new(),
+            auto_attempted: HashSet::new(),
+            reflow_policy: None,
+            auto_retry: None,
             hits: Vec::new(),
             card_viewports: Vec::new(),
             card_headers: Vec::new(),
@@ -1434,16 +1486,115 @@ impl StageWallView {
     pub fn clear_previews(&mut self) {
         self.preview_cards.clear();
         self.live_preview = None;
+        self.auto_live.clear();
+        self.auto_attempted.clear();
+        self.auto_retry = None;
         self.dirty |= self.open;
     }
 
+    fn minimize_card(&mut self, hwnd: isize, snap: &AppSnapshot, actions: &mut Vec<AppAction>) {
+        if let Some(win) = snap.windows.iter().find(|w| w.hwnd == hwnd) {
+            self.auto_suppressed.insert(hwnd, win.pid);
+        }
+        self.restore_single_real_window(hwnd);
+        // A temporary source was already minimized before preview. Let its worker
+        // restore the saved placement, including the pre-reflow normal rectangle.
+        if self.auto_live.remove(&hwnd).is_none() {
+            self.take_preview(hwnd);
+            actions.push(AppAction::MinimizeWindow(hwnd));
+        }
+    }
+
+    fn take_preview(&mut self, hwnd: isize) {
+        if let Some(live) = self.auto_live.remove(&hwnd) {
+            live.take_over();
+        }
+        if self.live_preview.as_ref().is_some_and(|live| live.hwnd == hwnd) {
+            self.live_preview.take().unwrap().take_over();
+        }
+    }
+
+    fn sync_auto_live(&mut self, enabled: bool, visible: &[&WindowInfo], real: &HashSet<isize>,
+        card_rects: &[RectF], mut waiting: bool,
+    ) {
+        if !enabled {
+            self.auto_live.clear();
+            self.auto_attempted.clear();
+            self.auto_retry = None;
+            return;
+        }
+        let eligible = |hwnd: isize, pid: u32| {
+            !self.native_paths.contains_key(&hwnd)
+                && visible.iter().any(|w| w.hwnd == hwnd && w.pid == pid)
+        };
+        self.auto_attempted.retain(|&(hwnd, pid)| eligible(hwnd, pid));
+        self.auto_live.retain(|&hwnd, live| eligible(hwnd, live.pid) && !live.finished());
+        for (idx, win) in visible.iter().enumerate() {
+            let (id, pid) = (win.hwnd, win.pid);
+            if self.auto_suppressed.get(&id) == Some(&pid) || id <= 0 || pid == 0 || real.contains(&id) || self.uipi_fallback_hwnds.contains(&id)
+                || self.original_snapshots.contains_key(&id)
+                || self.native_paths.contains_key(&id) || self.auto_live.contains_key(&id)
+                || self.live_preview.as_ref().is_some_and(|live| live.hwnd == id)
+                || self.auto_attempted.contains(&(id, pid))
+            {
+                continue;
+            }
+            if macdesk_win32::window_preview::StageLivePreview::busy(id) {
+                waiting = true;
+                continue;
+            }
+            if !macdesk_win32::windows::is_window_minimized(id) { continue; }
+            let aspect = self.reflow_policy.as_ref()
+                .filter(|(_, blocked)| !resize_blacklist_matches(win, blocked))
+                .and_then(|_| card_rects.get(idx))
+                .map(|card| {
+                    let side = self.layout_mode == CockpitLayoutMode::Focus && idx > 0;
+                    let header = if side { FOCUS_SIDE_HEADER_H } else { 34.0 };
+                    let pad = if side { FOCUS_SIDE_VP_PAD } else { 6.0 };
+                    ((card.w - pad * 2.0).max(1.0) / (card.h - header - pad * 2.0).max(48.0))
+                        .clamp(0.35, 5.0)
+                });
+            if let Some(live) = macdesk_win32::window_preview::StageLivePreview::start_auto(
+                self.win.hwnd_isize(), id, pid, aspect,
+            ) {
+                self.auto_attempted.insert((id, pid));
+                self.auto_live.insert(id, live);
+            } else {
+                waiting = true;
+            }
+        }
+        // ShowWindow is asynchronous to this UI thread. Allow a short handoff
+        // from the previous viewport even if the scan signature never changes.
+        waiting |= self.auto_live.keys().any(|&id| !self.dwm_thumbs.is_live(id));
+        if !waiting {
+            self.auto_retry = None;
+        } else {
+            let now = Instant::now();
+            let (due, attempts) = self.auto_retry.unwrap_or((now, 0));
+            if due <= now && attempts < 5 {
+                self.auto_retry = Some((now + Duration::from_millis(50 << attempts), attempts + 1));
+            }
+        }
+    }
+
     pub fn wants_preview(&self, hwnd: isize, pid: u32) -> bool {
-        self.open && self.preview_cards.get(&hwnd).is_some_and(|(owner, _)| *owner == pid)
+        self.open && self.preview_cards.get(&hwnd).is_some_and(|card| card.request.pid == pid)
+    }
+
+    pub fn wants_capture(&self, hwnd: isize, request: &std::sync::Arc<StageCapture>) -> bool {
+        self.open && self.preview_cards.get(&hwnd)
+            .is_some_and(|card| std::sync::Arc::ptr_eq(&card.request, request))
     }
 
     pub fn receive_preview(&mut self, hwnd: isize, pid: u32, bitmap: &windows::Win32::Graphics::Direct2D::ID2D1Bitmap1) {
         if self.wants_preview(hwnd, pid) {
-            self.preview_cards.insert(hwnd, (pid, Some(bitmap.clone())));
+            let card = self.preview_cards.get_mut(&hwnd).unwrap();
+            // A delayed Dock cache hit must not downgrade an already sharp card.
+            if let Some(old) = &card.frame {
+                let (a, b) = unsafe { (old.GetPixelSize(), bitmap.GetPixelSize()) };
+                if a.width * a.height >= b.width * b.height { return; }
+            }
+            card.frame = Some(bitmap.clone());
             self.dirty = true;
         }
     }
@@ -1498,6 +1649,7 @@ impl StageWallView {
         self.last_bg_chat_scan_sig = 0;
         self.last_bg_chat_scan_at = None;
         self.session_order.clear();
+        self.auto_suppressed.clear();
         self.clear_previews();
         self.handoff_out.clear();
         self.pending_reveal_hwnd = None;
@@ -1569,6 +1721,7 @@ impl StageWallView {
         if !owned {
             return false;
         }
+        self.take_preview(hwnd);
         remove_stage_confined_slot(self.stage_owner, hwnd);
         if let Some(snapshot) = self.original_snapshots.remove(&hwnd) {
             restore_real_window_snapshot(snapshot);
@@ -1634,6 +1787,9 @@ impl StageWallView {
     pub fn tick(&mut self) {
         if self.open {
             let now = Instant::now();
+            if self.auto_retry.is_some_and(|(due, _)| now >= due) {
+                self.dirty = true;
+            }
             if self
                 .mount_retry_at
                 .is_some_and(|due| now >= due)
@@ -1674,6 +1830,10 @@ impl StageWallView {
         let mut rem: Option<u32> = self.hover_repaint_due.map(|due| {
             due.saturating_duration_since(Instant::now()).as_millis() as u32
         });
+        if let Some((due, _)) = self.auto_retry {
+            let delay = due.saturating_duration_since(Instant::now()).as_millis() as u32;
+            rem = Some(rem.map_or(delay, |d| d.min(delay)));
+        }
         if let Some(due) = self.mount_retry_at {
             let retry_rem = due.saturating_duration_since(Instant::now()).as_millis() as u32;
             rem = Some(rem.map_or(retry_rem, |current| current.min(retry_rem)));
@@ -1904,6 +2064,7 @@ impl StageWallView {
     }
 
     pub fn close(&mut self) {
+        self.auto_suppressed.clear();
         self.clear_previews();
         self.restore_all_real_windows();
         self.dwm_thumbs.clear();
@@ -2363,7 +2524,7 @@ impl StageWallView {
                 // window stays strictly non-activating and falls back to preview if blocked.
                 let allow_foreground = want_activate
                     || self.pending_reveal_hwnd == Some(hwnd)
-                    || !self.mounted_rects.contains_key(&hwnd);
+                    || (self.reflow_policy.is_none() && !self.mounted_rects.contains_key(&hwnd));
                 match mount_real_window_in_stage(hwnd, target, want_activate, allow_foreground) {
                     StageMountOutcome::Mounted => {
                         self.mounted_rects.insert(hwnd, target);
@@ -2434,6 +2595,14 @@ impl StageWallView {
                 self.live_preview.take().unwrap().take_over();
             }
         }
+        if self.auto_live.contains_key(&snap.active_hwnd)
+            && macdesk_win32::windows::is_window_foreground(snap.active_hwnd)
+        {
+            self.take_preview(snap.active_hwnd);
+        }
+        let before = self.auto_live.len();
+        self.auto_live.retain(|_, live| !live.finished());
+        self.dirty |= before != self.auto_live.len();
         self.refresh_handoffs(snap);
         let events = self.win.drain_events();
         if events.is_empty() {
@@ -2791,11 +2960,10 @@ impl StageWallView {
                     {
                         if let CockpitHit::CardSelectViewport(h) | CockpitHit::CardToggleReal(h)
                             | CockpitHit::CardFocusHero(h) | CockpitHit::CardTransfer(h)
-                            | CockpitHit::CardMinimize(h) | CockpitHit::CardClose(h) = &hit
+                            | CockpitHit::LivePreview(h, _) | CockpitHit::CardClose(h) = &hit
                         {
-                            if self.live_preview.as_ref().is_some_and(|live| live.hwnd == *h) {
-                                self.live_preview.take().unwrap().take_over();
-                            }
+                            self.auto_suppressed.remove(h);
+                            self.take_preview(*h);
                         }
                         match hit {
                             CockpitHit::LivePreview(hwnd, pid) => {
@@ -2844,7 +3012,7 @@ impl StageWallView {
                                     if self.selected_hwnd > 0 {
                                         self.focused_hero_hwnd = self.selected_hwnd;
                                     }
-                                    if self.focused_hero_hwnd > 0 && !snap.windows.iter().any(|w| w.hwnd == self.focused_hero_hwnd && w.minimized) {
+                                    if self.focused_hero_hwnd > 0 && !self.auto_live.contains_key(&self.focused_hero_hwnd) && !snap.windows.iter().any(|w| w.hwnd == self.focused_hero_hwnd && w.minimized) {
                                         self.pending_activate_hwnd = Some(self.focused_hero_hwnd);
                                     }
                                 }
@@ -2956,8 +3124,7 @@ impl StageWallView {
                                     if self.layout_mode == CockpitLayoutMode::Strip {
                                         self.strip_suppressed_hwnds.insert(h);
                                     }
-                                    self.restore_single_real_window(h);
-                                    actions.push(AppAction::MinimizeWindow(h));
+                                    self.minimize_card(h, snap, actions);
                                     self.dirty = true;
                                 }
                             }
@@ -2983,6 +3150,16 @@ impl StageWallView {
                             }
                             CockpitHit::CardToggleReal(h) => {
                                 if self.native_paths.contains_key(&h) { continue; }
+                                if self.reflow_policy.is_some() && self.layout_mode != CockpitLayoutMode::Focus
+                                    && self.mounted_rects.contains_key(&h)
+                                {
+                                    if let Some(win) = snap.windows.iter().find(|w| w.hwnd == h) {
+                                        self.auto_suppressed.insert(h, win.pid);
+                                    }
+                                    self.restore_single_real_window(h);
+                                    self.dirty = true;
+                                    continue;
+                                }
                                 self.selected_hwnd = h;
                                 self.uipi_fallback_hwnds.remove(&h);
                                 match self.layout_mode {
@@ -3522,6 +3699,20 @@ impl StageWallView {
         };
 
         // Determine desired real-window set for this frame (skipping UIPI-elevated fallbacks & synthetic tray sentinels)
+        let live = cfg.stage_wall.experimental_live_previews && !snap.shell_suspended();
+        let reflow = live && cfg.stage_wall.experimental_live_resize;
+        let blocked = &cfg.stage_wall.experimental_live_resize_blacklist;
+        let force_real = reflow && matches!(self.layout_mode, CockpitLayoutMode::Spatial | CockpitLayoutMode::Strip);
+        let policy = reflow.then_some((self.layout_mode, blocked));
+        if self.reflow_policy.as_ref().map(|(mode, list)| (*mode, list)) != policy {
+            self.auto_live.clear();
+            self.auto_attempted.clear();
+            self.auto_retry = None;
+            if self.reflow_policy.is_some() {
+                self.restore_all_real_windows();
+            }
+            self.reflow_policy = policy.map(|(mode, list)| (mode, list.clone()));
+        }
         let mut desired_real_ids: HashSet<isize> = HashSet::new();
         match self.layout_mode {
             CockpitLayoutMode::Spatial => {
@@ -3564,15 +3755,35 @@ impl StageWallView {
             macdesk_core::compatibility::native_compatibility_app(&cfg.compatibility, &window.exe_path)
         }).map(|window| (window.hwnd, window.exe_path.clone())).collect();
         // Even in Focus mode, wait for the client to show its own input-ready window.
+        if force_real && self.layout_mode == CockpitLayoutMode::Spatial {
+            desired_real_ids.extend(visible.iter().filter(|w| w.hwnd > 0 && w.pid != 0
+                && !self.uipi_fallback_hwnds.contains(&w.hwnd)).map(|w| w.hwnd));
+        }
+        let mut restoring = HashSet::<isize>::new();
         desired_real_ids.retain(|hwnd| {
+            if live && visible.iter().any(|w| w.hwnd == *hwnd && self.auto_suppressed.get(hwnd) == Some(&w.pid)) {
+                return false;
+            }
+            if reflow && visible.iter().any(|w| w.hwnd == *hwnd && resize_blacklist_matches(w, blocked))
+                && self.pending_activate_hwnd != Some(*hwnd) {
+                return false;
+            }
+            if !self.auto_live.contains_key(hwnd)
+                && !self.live_preview.as_ref().is_some_and(|l| l.hwnd == *hwnd)
+                && macdesk_win32::window_preview::StageLivePreview::busy(*hwnd) {
+                restoring.insert(*hwnd);
+                return false;
+            }
             !self.native_paths.contains_key(hwnd)
-                && (self.pending_activate_hwnd == Some(*hwnd)
+                && (force_real || self.pending_activate_hwnd == Some(*hwnd)
                     || self.original_snapshots.contains_key(hwnd)
                     || (!visible.iter().any(|w| w.hwnd == *hwnd && w.minimized)
+                        && !macdesk_win32::windows::is_window_minimized(*hwnd)
+                        && !self.auto_live.contains_key(hwnd)
                         && !self.live_preview.as_ref().is_some_and(|live| live.hwnd == *hwnd)))
         });
         let all_real_active = !desired_real_ids.is_empty()
-            && (self.all_real_spatial
+            && (force_real || self.all_real_spatial
                 || self.layout_mode == CockpitLayoutMode::Strip
                 || (self.layout_mode == CockpitLayoutMode::Focus && !visible.is_empty()));
 
@@ -3603,8 +3814,15 @@ impl StageWallView {
         let mut card_viewports: Vec<(RectF, isize)> = Vec::with_capacity(8);
         let mut card_headers: Vec<(RectF, isize)> = Vec::with_capacity(8);
         let mut thumb_slots: Vec<ThumbSlot> = Vec::with_capacity(8);
+        let automatic = live && (reflow || self.layout_mode != CockpitLayoutMode::Strip);
+        for &id in &desired_real_ids {
+            self.take_preview(id);
+        }
+        let waiting = !restoring.is_empty();
+        restoring.extend(&desired_real_ids);
+        self.sync_auto_live(automatic, &visible, &restoring, &card_rects, waiting);
         let allow_preview = cfg.dock.minimized_preview && !snap.shell_suspended();
-        let mut requested_minimized_previews: Vec<(isize, u32)> = Vec::new();
+        let mut requested_minimized_previews: Vec<(isize, u32, f32, f32)> = Vec::new();
         if let Some(live) = &self.live_preview {
             if desired_real_ids.contains(&live.hwnd) {
                 self.live_preview.take().unwrap().take_over();
@@ -3613,7 +3831,7 @@ impl StageWallView {
             }
         }
         let preview_cards = &self.preview_cards;
-        let live_active = self.live_preview.is_some();
+        let live_active = automatic || self.live_preview.is_some();
         let mut desired_mounts: Vec<(isize, ScreenRect)> = Vec::with_capacity(8);
         let focus_resize_dragging = self.focus_resize_drag.is_some();
         let focus_portrait = area.h > area.w;
@@ -3702,7 +3920,7 @@ impl StageWallView {
             c.fill_circle(grn_r.cx(), grn_r.cy(), 5.5, pal.mint);
             hits.push((close_r.inset(-4.0, -5.0), CockpitHit::CloseCockpit));
             hits.push((yel_r.inset(-4.0, -5.0), CockpitHit::UnmountAllRealWindows));
-            hits.push((grn_r.inset(-4.0, -5.0), CockpitHit::ToggleAllRealMode));
+            if !force_real { hits.push((grn_r.inset(-4.0, -5.0), CockpitHit::ToggleAllRealMode)); }
 
             let clk_x = 80.0;
             c.draw_text(
@@ -4084,7 +4302,9 @@ impl StageWallView {
                 if all_real_active { pal.gold } else { pal.pill_rim },
                 1.0,
             );
-            let real_lbl = if real_cnt > 0 {
+            let real_lbl = if force_real {
+                format!("自动真窗 ({real_cnt})")
+            } else if real_cnt > 0 {
                 format!("● 真窗互动中 ({real_cnt})")
             } else {
                 "开启全真窗互动".into()
@@ -4092,12 +4312,12 @@ impl StageWallView {
             c.draw_text(
                 &real_lbl,
                 all_real_r,
-                10.6,
+                14.0,
                 TextWeight::SemiBold,
                 if real_cnt > 0 { pal.gold } else { pal.text },
                 TextAlign::Center,
             );
-            hits.push((all_real_r, CockpitHit::ToggleAllRealMode));
+            if !force_real { hits.push((all_real_r, CockpitHit::ToggleAllRealMode)); }
 
             let search_r = RectF::new(all_real_r.right() + 10.0, sub_y, 200.0, sub_h);
             c.fill_rounded_rect(search_r, 14.0, pal.pill_bg);
@@ -4771,7 +4991,13 @@ impl StageWallView {
                             },
                         ));
                     } else {
-                        match stage_card_content_mode(win, native_only) {
+                        // The scanner can lag behind the asynchronous restore. Use the
+                        // actual window state as soon as the source can be composed.
+                        let restored = self.auto_live.contains_key(&win.hwnd)
+                            && !macdesk_win32::windows::is_window_minimized(win.hwnd);
+                        let mode = if restored { StageCardContentMode::DwmLive }
+                            else { stage_card_content_mode(win, native_only) };
+                        match mode {
                             StageCardContentMode::NativeOpen => {
                                 c.draw_text(
                                     "原生窗口 · 点击打开",
@@ -4786,11 +5012,11 @@ impl StageWallView {
                                 let eligible = allow_preview && win.hwnd > 0 && win.pid != 0
                                     && requested_minimized_previews.len() < 16;
                                 if eligible {
-                                    requested_minimized_previews.push((win.hwnd, win.pid));
+                                    requested_minimized_previews.push((win.hwnd, win.pid, vp.w * dpi, vp.h * dpi));
                                 }
                                 let frame = preview_cards.get(&win.hwnd)
-                                    .filter(|(pid, _)| eligible && *pid == win.pid)
-                                    .and_then(|(_, frame)| frame.as_ref());
+                                    .filter(|card| eligible && card.request.pid == win.pid)
+                                    .and_then(|card| card.frame.as_ref());
                                 if let Some(bmp) = frame {
                                     let sz = unsafe { bmp.GetSize() };
                                     if let Some(dst) = fit_stage_preview_rect(vp, sz.width, sz.height) {
@@ -4882,12 +5108,22 @@ impl StageWallView {
             }
         });
 
-        self.preview_cards.retain(|hwnd, (pid, _)| requested_minimized_previews.contains(&(*hwnd, *pid)));
-        for (hwnd, pid) in requested_minimized_previews {
-            if let std::collections::hash_map::Entry::Vacant(entry) = self.preview_cards.entry(hwnd) {
-                entry.insert((pid, None));
-                actions.push(AppAction::RequestStagePreview { hwnd, pid });
+        self.preview_cards.retain(|hwnd, card| requested_minimized_previews.iter()
+            .any(|&(h, pid, _, _)| h == *hwnd && card.request.pid == pid));
+        let count = requested_minimized_previews.len();
+        for (hwnd, pid, w, h) in requested_minimized_previews {
+            let bounds = stage_bounds(w, h, count);
+            if let Some(card) = self.preview_cards.get(&hwnd) {
+                let (x, y) = card.request.bounds;
+                if bounds.0 <= x && bounds.1 <= y && x * y <= bounds.0 * bounds.1 * 2 { continue; }
             }
+            let request = std::sync::Arc::new(StageCapture { pid, bounds });
+            let frame = self.preview_cards.remove(&hwnd).and_then(|card| card.frame).filter(|bmp| {
+                let sz = unsafe { bmp.GetPixelSize() };
+                sz.width * sz.height <= bounds.0 * bounds.1 * 2
+            });
+            self.preview_cards.insert(hwnd, PreviewCard { request: request.clone(), frame });
+            actions.push(AppAction::RequestStagePreview { hwnd, request });
         }
 
         if let Some((cx, cy, ch)) = ime_caret {
@@ -4899,6 +5135,20 @@ impl StageWallView {
             self.dwm_thumbs.sync_slots_ex(self.win.hwnd_isize(), &thumb_slots);
         } else {
             self.dwm_thumbs.clear();
+        }
+
+        if self.auto_retry.is_some_and(|(due, attempts)| attempts >= 5 && Instant::now() >= due) {
+            self.auto_live.retain(|&id, _| self.dwm_thumbs.is_live(id));
+            self.auto_retry = None;
+            for win in &visible {
+                if win.minimized { self.auto_attempted.insert((win.hwnd, win.pid)); }
+            }
+        }
+        // A failed DWM registration must not keep a hidden source restored.
+        for slot in &thumb_slots {
+            if self.auto_live.contains_key(&slot.src_hwnd) && !self.dwm_thumbs.is_live(slot.src_hwnd) {
+                self.auto_live.remove(&slot.src_hwnd);
+            }
         }
 
         // Sync live mounted real windows in deterministic zero-flicker Z-order!
@@ -6086,25 +6336,239 @@ mod tests {
         }
     }
 
+    fn pump_preview(ms: u64) {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let end = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < end {
+            let mut msg = MSG::default();
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated desktop"]
+    fn multi_live_preview_lifecycle() -> anyhow::Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use macdesk_win32::windows::is_window_minimized;
+        let gpu = GpuDevice::new_with_mode(macdesk_gfx::device::RendererMode::Warp)?;
+        let mut cfg = MacDeskConfig::default();
+        cfg.stage_wall.default_mode = "spatial".into();
+        cfg.stage_wall.focus_columns = "double".into();
+        let mut wall = StageWallView::new(1920, 1080)?;
+        let mut actions = Vec::new();
+        let mut snap = AppSnapshot::default();
+        let mut windows = Vec::new();
+        for n in 0..8 {
+            let hwnd = unsafe {
+                CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, windows::core::w!("STATIC"),
+                    windows::core::w!("Live fixture"), WS_POPUP, 60 + 5 * n, 70, 540, 360,
+                    None, None, None, None)?
+            };
+            let id = hwnd.0 as isize;
+            unsafe { let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE); }
+            windows.push((id, window_restore_rect(id)));
+            snap.windows.push(WindowInfo {
+                hwnd: id, pid: std::process::id(), minimized: true, app_name: format!("Live {n}"),
+                exe_path: format!("fixture{n}.exe"), title: format!("Live {n}"), ..Default::default()
+            });
+        }
+        wall.open_with_config(&cfg);
+        wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
+        assert_eq!(wall.card_viewports.len(), 8);
+        assert!(wall.auto_live.is_empty() && windows.iter().all(|&(h, _)| is_window_minimized(h)));
+        cfg.stage_wall.experimental_live_previews = true;
+        for mode in [CockpitLayoutMode::Spatial, CockpitLayoutMode::Focus] {
+            wall.layout_mode = mode;
+            wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
+            pump_preview(400);
+            for win in &mut snap.windows { win.minimized = is_window_minimized(win.hwnd); }
+            wall.handle_events(&snap, &mut actions);
+            wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
+            eprintln!("{mode:?} cards={} leases={}", wall.card_viewports.len(), wall.auto_live.len());
+            assert_eq!(wall.card_viewports.len(), 8);
+            assert_eq!(wall.auto_live.len(), 8);
+            assert!(wall.mounted_rects.is_empty());
+            for &(id, _) in &windows {
+                assert!(!is_window_minimized(id) && wall.dwm_thumbs.is_live(id));
+            }
+        }
+        cfg.stage_wall.experimental_live_previews = false;
+        wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
+        pump_preview(360);
+        for &(id, original) in &windows {
+            assert!(is_window_minimized(id));
+            assert_eq!(window_restore_rect(id), original);
+        }
+        cfg.stage_wall.experimental_live_previews = true;
+        cfg.dock.minimized_preview = false;
+        for win in &mut snap.windows { win.minimized = true; }
+        wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
+        pump_preview(360);
+        wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
+        assert_eq!(wall.auto_live.len(), 8);
+        assert!(windows.iter().all(|&(h, _)| wall.dwm_thumbs.is_live(h)));
+        wall.take_preview(windows[0].0);
+        wall.close();
+        pump_preview(360);
+        for (i, &(id, original)) in windows.iter().enumerate() {
+            assert_eq!(is_window_minimized(id), i != 0);
+            assert_eq!(window_restore_rect(id), original);
+            assert!(!wall.dwm_thumbs.is_live(id));
+        }
+        // One already open hero plus seven minimized windows. Keep the old
+        // scan snapshot until the first retry to exercise the handoff deadline.
+        cfg.stage_wall.default_mode = "focus".into();
+        snap.windows[0].minimized = false;
+        wall.open_with_config(&cfg);
+        wall.focused_hero_hwnd = windows[0].0;
+        wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
+        pump_preview(320);
+        wall.tick();
+        assert!(wall.dirty);
+        wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
+        assert!(wall.mounted_rects.contains_key(&windows[0].0));
+        assert_eq!(wall.auto_live.len(), 7);
+        for &(id, _) in &windows[1..] {
+            assert!(!is_window_minimized(id) && wall.dwm_thumbs.is_live(id));
+        }
+        eprintln!("Focus mounted hero + 7 DWM previews");
+        wall.close();
+        pump_preview(320);
+        for (i, &(id, original)) in windows.iter().enumerate() {
+            assert_eq!(is_window_minimized(id), i != 0);
+            assert_eq!(window_restore_rect(id), original);
+            assert!(!wall.dwm_thumbs.is_live(id));
+            unsafe { DestroyWindow(windows::Win32::Foundation::HWND(id as _))?; }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reflow_exclusions_match_only_whole_executables() {
+        let path = r"C:\Apps\Chat.exe";
+        assert!(resize_blacklist_entry_matches_exe(path, " chat.EXE "));
+        assert!(resize_blacklist_entry_matches_exe(path, "apps/chat.exe"));
+        assert!(!resize_blacklist_entry_matches_exe(path, "hat.exe"));
+        assert!(!resize_blacklist_entry_matches_exe(path, "other/chat.exe"));
+        assert!(!resize_blacklist_entry_matches_exe(path, ""));
+    }
+
+    #[test]
+    #[ignore = "requires isolated desktop"]
+    fn reflow_lifecycle() -> anyhow::Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use macdesk_win32::windows::is_window_minimized;
+        let gpu = GpuDevice::new_with_mode(macdesk_gfx::device::RendererMode::Warp)?;
+        let mut cfg = MacDeskConfig::default();
+        cfg.stage_wall.default_mode = "spatial".into();
+        cfg.stage_wall.focus_columns = "double".into();
+        let mut wall = StageWallView::new(1920, 1080)?;
+        let mut actions = Vec::new();
+        let mut snap = AppSnapshot::default();
+        let mut windows = Vec::new();
+        for n in 0..4 {
+            let hwnd = unsafe {
+                CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, windows::core::w!("STATIC"),
+                    windows::core::w!("Live fixture"), WS_POPUP, 60 + 5 * n, 70, 540, 360,
+                    None, None, None, None)?
+            };
+            let id = hwnd.0 as isize;
+            unsafe { let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE); }
+            windows.push((id, window_restore_rect(id)));
+            snap.windows.push(WindowInfo {
+                hwnd: id, pid: std::process::id(), minimized: true, app_name: format!("Live {n}"),
+                exe_path: format!("fixture{n}.exe"), title: format!("Live {n}"), ..Default::default()
+            });
+        }
+        cfg.stage_wall.experimental_live_previews = true;
+        cfg.stage_wall.experimental_live_resize = true;
+        cfg.stage_wall.experimental_live_resize_blacklist = vec!["FiXtUrE1.exe".into()];
+        wall.open_with_config(&cfg);
+        let mut initial = AppSnapshot::default();
+        initial.windows.clone_from(&snap.windows);
+        let mut settle = |wall: &mut StageWallView, cfg: &MacDeskConfig| {
+            for _ in 0..4 {
+                for win in &mut snap.windows { win.minimized = is_window_minimized(win.hwnd); }
+                wall.handle_events(&snap, &mut actions);
+                wall.render(&gpu, cfg, &snap, &Theme::LIGHT, &mut actions);
+                pump_preview(160);
+            }
+            eprintln!("{:?} resize={} mounted={:?} leases={:?}", wall.layout_mode,
+                cfg.stage_wall.experimental_live_resize, wall.mounted_rects.keys(), wall.auto_live.keys());
+        };
+        wall.layout_mode = CockpitLayoutMode::Focus;
+        settle(&mut wall, &cfg);
+        assert_eq!(wall.auto_live.len(), 4);
+        assert_eq!(window_restore_rect(windows[1].0), windows[1].1);
+        assert_ne!(window_restore_rect(windows[2].0), windows[2].1);
+        let (hidden, normal) = windows[2];
+        let mut clicks = Vec::new();
+        wall.minimize_card(hidden, &initial, &mut clicks);
+        assert!(clicks.is_empty());
+        settle(&mut wall, &cfg);
+        assert!(is_window_minimized(hidden));
+        assert_eq!(window_restore_rect(hidden), normal);
+        assert!(!wall.auto_live.contains_key(&hidden));
+        wall.layout_mode = CockpitLayoutMode::Spatial;
+        settle(&mut wall, &cfg);
+        assert!(is_window_minimized(hidden) && !wall.mounted_rects.contains_key(&hidden));
+        wall.auto_suppressed.remove(&hidden);
+        wall.layout_mode = CockpitLayoutMode::Focus;
+        cfg.stage_wall.experimental_live_resize = false;
+        settle(&mut wall, &cfg);
+        assert_eq!(wall.auto_live.len(), 4);
+        for &(id, original) in &windows {
+            assert!(wall.dwm_thumbs.is_live(id));
+            assert_eq!(window_restore_rect(id), original);
+        }
+        cfg.stage_wall.experimental_live_resize = true;
+        for mode in [CockpitLayoutMode::Spatial, CockpitLayoutMode::Strip] {
+            wall.layout_mode = mode;
+            settle(&mut wall, &cfg);
+            assert_eq!(wall.card_viewports.len(), if mode == CockpitLayoutMode::Strip { 3 } else { 4 });
+            for &(id, _) in &windows {
+                let visible = wall.card_viewports.iter().any(|&(_, h)| h == id);
+                assert_eq!(wall.mounted_rects.contains_key(&id), visible && id != windows[1].0);
+                assert_eq!(is_window_minimized(id), !visible);
+            }
+            assert!(wall.dwm_thumbs.is_live(windows[1].0));
+            assert_eq!(window_restore_rect(windows[1].0), windows[1].1);
+        }
+        let first = wall.card_viewports[0].1;
+        wall.scroll_offset = 3;
+        settle(&mut wall, &cfg);
+        assert!(!wall.card_viewports.iter().any(|&(_, h)| h == first));
+        assert!(is_window_minimized(first));
+        assert_eq!(window_restore_rect(first), windows.iter().find(|w| w.0 == first).unwrap().1);
+        wall.scroll_offset = 0;
+        wall.layout_mode = CockpitLayoutMode::Spatial;
+        cfg.stage_wall.experimental_live_resize = false;
+        settle(&mut wall, &cfg);
+        assert!(wall.mounted_rects.is_empty());
+        assert_eq!(wall.auto_live.len(), 4);
+        cfg.stage_wall.experimental_live_previews = false;
+        settle(&mut wall, &cfg);
+        wall.close();
+        pump_preview(300);
+        for &(id, original) in &windows {
+            assert!(is_window_minimized(id));
+            assert_eq!(window_restore_rect(id), original);
+            unsafe { DestroyWindow(windows::Win32::Foundation::HWND(id as _))?; }
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires isolated desktop"]
     fn stage_preview_lifecycle() -> anyhow::Result<()> {
         use windows::Win32::Foundation::{LPARAM, WPARAM};
         use windows::Win32::UI::WindowsAndMessaging::*;
         use macdesk_win32::windows::is_window_minimized;
-
-        fn pump(ms: u64) {
-            let end = Instant::now() + Duration::from_millis(ms);
-            while Instant::now() < end {
-                let mut msg = MSG::default();
-                unsafe {
-                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                        DispatchMessageW(&msg);
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(3));
-            }
-        }
 
         let gpu = GpuDevice::new_with_mode(macdesk_gfx::device::RendererMode::Warp)?;
         let mut cfg = MacDeskConfig::default();
@@ -6142,14 +6606,20 @@ mod tests {
         let pixels = [40, 50, 60, 255].repeat(48 * 32);
         let bmp = gpu.create_preview_bitmap(48, 32, &pixels).unwrap();
         wall.receive_preview(id, pid + 1, &bmp);
-        assert!(wall.preview_cards[&id].1.is_none());
+        assert!(wall.preview_cards[&id].frame.is_none());
         wall.receive_preview(id, pid, &bmp);
         gpu.clear_window_previews();
         wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
-        assert!(wall.preview_cards[&id].1.is_some());
+        assert!(wall.preview_cards[&id].frame.is_some());
+        let larger = gpu.create_preview_bitmap(960, 640, &[30, 60, 90, 255].repeat(960 * 640)).unwrap();
+        let old_request = wall.preview_cards[&id].request.clone();
+        wall.receive_preview(id, pid, &larger);
+        wall.receive_preview(id, pid, &bmp);
+        assert_eq!(unsafe { wall.preview_cards[&id].frame.as_ref().unwrap().GetPixelSize().width }, 960);
         assert!(is_window_minimized(id));
         wall.clear_previews();
         wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
+        assert!(!wall.wants_capture(id, &old_request));
         let (r, _) = wall.hits.iter().find(|(_, hit)| matches!(hit, CockpitHit::LivePreview(..))).unwrap();
         let x = (r.cx() * wall.win.dpi_scale) as isize;
         let y = ((r.y + r.h / 2.0) * wall.win.dpi_scale) as isize;
@@ -6158,13 +6628,13 @@ mod tests {
         }
         wall.handle_events(&snap, &mut actions);
         assert!(wall.live_preview.is_some());
-        pump(320);
+        pump_preview(320);
         assert!(!is_window_minimized(id), "explicit live preview must restore");
         snap.windows[0].minimized = false;
         wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
         assert!(wall.preview_cards.is_empty());
         wall.close();
-        pump(320);
+        pump_preview(320);
         assert!(is_window_minimized(id));
         assert_eq!(window_restore_rect(id), original);
         assert!(!wall.wants_preview(id, pid));
@@ -6175,11 +6645,11 @@ mod tests {
         wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
         let cover = wall.win.hwnd_isize();
         let lease = macdesk_win32::window_preview::StageLivePreview::start(cover, id, pid).unwrap();
-        pump(300);
+        pump_preview(300);
         assert!(!is_window_minimized(id));
         lease.take_over();
         wall.close();
-        pump(300);
+        pump_preview(300);
         assert!(!is_window_minimized(id), "do not undo user takeover");
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
@@ -6187,23 +6657,31 @@ mod tests {
         wall.open_with_config(&cfg);
         wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
         let lease = macdesk_win32::window_preview::StageLivePreview::start(cover, id, pid).unwrap();
-        pump(250);
+        pump_preview(250);
         assert!(!is_window_minimized(id));
         unsafe { SetWindowPos(hwnd, None, 90, 90, 360, 210, SWP_NOACTIVATE | SWP_NOZORDER)?; }
         drop(lease);
-        pump(250);
+        pump_preview(250);
         assert!(!is_window_minimized(id), "manual moves transfer ownership");
         unsafe {
             SetWindowPos(hwnd, None, 1400, 90, 360, 210, SWP_NOACTIVATE | SWP_NOZORDER)?;
             let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
         }
         let outside = macdesk_win32::window_preview::StageLivePreview::start(cover, id, pid).unwrap();
-        pump(250);
+        pump_preview(250);
         assert!(outside.finished());
         assert!(is_window_minimized(id), "never restore outside the cover");
         wall.close();
         unsafe { DestroyWindow(hwnd)?; }
         Ok(())
+    }
+
+    #[test]
+    fn stage_capture_scales_with_viewport_and_bounds_eight_cards() {
+        assert_eq!(stage_bounds(960.0, 540.0, 1), (960, 576));
+        let (w, h) = stage_bounds(1920.0, 1080.0, 8);
+        assert!(w > 480 && h > 320 && w * h * 8 <= 4_194_304);
+        assert_eq!(stage_bounds(959.0, 539.0, 1), stage_bounds(960.0, 540.0, 1));
     }
 
     #[test]

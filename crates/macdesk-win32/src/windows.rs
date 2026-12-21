@@ -668,6 +668,23 @@ fn query_exe_path(pid: u32) -> String {
 static DESKTOP_WIN_EVENT_HANDLE: AtomicIsize = AtomicIsize::new(0);
 static WIN_HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static STAGE_CONFINEMENT_ACTIVE: AtomicBool = AtomicBool::new(false);
+// The hook only records the window. Process lookup runs on the event hub.
+static FLASH_WINDOW: AtomicIsize = AtomicIsize::new(0);
+const HSHELL_FLASH: u32 = HSHELL_REDRAW | 0x8000;
+
+pub fn is_wechat_process(pid: u32) -> bool {
+    pid != 0 && tray_chat_group_for_exe_path(&query_exe_path(pid)) == Some("wechat")
+}
+
+pub fn take_wechat_flash() -> Option<u32> {
+    let hwnd = FLASH_WINDOW.swap(0, Ordering::AcqRel);
+    if hwnd == 0 { return None; }
+    let pid = window_process_id(hwnd);
+    (pid != 0 && !is_process_foreground(pid)
+        && is_wechat_process(pid)
+        && window_belongs_to_process(hwnd, pid)).then_some(pid)
+}
+
 static SHELLHOOK_MSG_ID: AtomicU32 = AtomicU32::new(0);
 const WM_APP_SYNC_STAGE_HOOKS: u32 = WM_USER + 0x55;
 const HSHELL_RUDEAPPACTIVATED: u32 = 0x8004; // HSHELL_WINDOWACTIVATED | HSHELL_HIGHBIT
@@ -1002,6 +1019,9 @@ unsafe extern "system" fn shell_hook_wnd_proc(
     let sh_msg = SHELLHOOK_MSG_ID.load(Ordering::Relaxed);
     if sh_msg != 0 && msg == sh_msg {
         let code = (wparam.0 & 0xFFFF) as u32;
+        if code == HSHELL_FLASH {
+            FLASH_WINDOW.store(lparam.0, Ordering::Release);
+        }
         if matches!(
             code,
             HSHELL_WINDOWCREATED
@@ -1009,6 +1029,7 @@ unsafe extern "system" fn shell_hook_wnd_proc(
                 | HSHELL_WINDOWACTIVATED
                 | HSHELL_RUDEAPPACTIVATED
                 | HSHELL_REDRAW
+                | HSHELL_FLASH
         ) {
             let raw = DESKTOP_WIN_EVENT_HANDLE.load(Ordering::Relaxed);
             if raw != 0 {

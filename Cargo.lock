@@ -209,7 +209,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "macdesk-app"
-version = "1.8.5"
+version = "1.8.6"
 dependencies = [
  "anyhow",
  "chrono",
@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "macdesk-core"
-version = "1.8.5"
+version = "1.8.6"
 dependencies = [
  "anyhow",
  "chrono",
@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "macdesk-gfx"
-version = "1.8.5"
+version = "1.8.6"
 dependencies = [
  "anyhow",
  "parking_lot",
@@ -248,14 +248,14 @@ dependencies = [
 
 [[package]]
 name = "macdesk-guard"
-version = "1.8.5"
+version = "1.8.6"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "macdesk-win32"
-version = "1.8.5"
+version = "1.8.6"
 dependencies = [
  "anyhow",
  "chrono",

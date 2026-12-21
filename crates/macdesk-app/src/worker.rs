@@ -1,3 +1,4 @@
+use crate::actions::StageCapture;
 use crate::updater_flow::{AssetIdentity, InstallFailure, InstallRequest, UpdateEvent};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use macdesk_core::dock_metrics::ScreenRect;
@@ -100,45 +101,45 @@ pub fn smoke_counters() -> String {
 #[derive(Default)]
 struct PreviewJobs {
     active: HashSet<isize>,
+    active_stage: HashSet<isize>,
     pending: std::collections::VecDeque<isize>,
-    stage_pending: std::collections::VecDeque<(isize, u32)>,
+    stage_pending: std::collections::VecDeque<(isize, Arc<StageCapture>)>,
 }
 
 struct PreviewSlot {
     jobs: Arc<Mutex<PreviewJobs>>,
     hwnd: isize,
-    stage_pid: Option<u32>,
+    stage: Option<Arc<StageCapture>>,
 }
 
 impl PreviewSlot {
+    #[cfg(test)]
     fn reserve(jobs: &Arc<Mutex<PreviewJobs>>, hwnd: isize) -> Option<Self> {
         Self::reserve_for(jobs, hwnd, None)
     }
 
-    fn reserve_for(jobs: &Arc<Mutex<PreviewJobs>>, hwnd: isize, stage_pid: Option<u32>) -> Option<Self> {
+    fn reserve_for(jobs: &Arc<Mutex<PreviewJobs>>, hwnd: isize, stage: Option<Arc<StageCapture>>) -> Option<Self> {
         let mut state = jobs.lock();
-        if state.active.contains(&hwnd) || state.pending.contains(&hwnd) {
-            return None;
-        }
-        if state.stage_pending.iter().any(|(id, _)| *id == hwnd) {
-            if stage_pid.is_some() { return None; }
+        let busy = state.active.contains(&hwnd) || state.active.len() >= 4;
+        if let Some(request) = &stage {
+            // Keep only the latest size. Never lose a resize behind a Dock job.
             state.stage_pending.retain(|(id, _)| *id != hwnd);
-        }
-        if state.active.len() >= 4 {
-            if let Some(pid) = stage_pid {
+            if busy || state.pending.contains(&hwnd) {
                 if state.stage_pending.len() >= 32 { state.stage_pending.pop_front(); }
-                state.stage_pending.push_back((hwnd, pid));
+                state.stage_pending.push_back((hwnd, request.clone()));
                 return None;
             }
-            // Keep only the latest popover's worth of outstanding requests.
-            if state.pending.len() >= 5 {
-                state.pending.pop_front();
+        } else {
+            if state.pending.contains(&hwnd) || (state.active.contains(&hwnd) && !state.active_stage.contains(&hwnd)) { return None; }
+            if busy {
+                if state.pending.len() >= 5 { state.pending.pop_front(); }
+                state.pending.push_back(hwnd);
+                return None;
             }
-            state.pending.push_back(hwnd);
-            return None;
         }
+        if stage.is_some() { state.active_stage.insert(hwnd); }
         state.active.insert(hwnd);
-        Some(Self { jobs: jobs.clone(), hwnd, stage_pid })
+        Some(Self { jobs: jobs.clone(), hwnd, stage })
     }
 
     // Hand off under the same lock so a fifth request cannot be stranded
@@ -146,10 +147,14 @@ impl PreviewSlot {
     fn advance(&mut self) -> bool {
         let mut state = self.jobs.lock();
         state.active.remove(&self.hwnd);
-        self.stage_pid = None;
-        let next = state.pending.pop_front().or_else(|| {
-            let (hwnd, pid) = state.stage_pending.pop_front()?;
-            self.stage_pid = Some(pid);
+        state.active_stage.remove(&self.hwnd);
+        self.stage = None;
+        let dock = state.pending.iter().position(|id| !state.active.contains(id));
+        let next = dock.and_then(|idx| state.pending.remove(idx)).or_else(|| {
+            let idx = state.stage_pending.iter().position(|(id, _)| !state.active.contains(id))?;
+            let (hwnd, request) = state.stage_pending.remove(idx)?;
+            state.active_stage.insert(hwnd);
+            self.stage = Some(request);
             Some(hwnd)
         });
         let Some(next) = next else {
@@ -165,7 +170,9 @@ impl PreviewSlot {
 impl Drop for PreviewSlot {
     fn drop(&mut self) {
         if self.hwnd != 0 {
-            self.jobs.lock().active.remove(&self.hwnd);
+            let mut state = self.jobs.lock();
+            state.active.remove(&self.hwnd);
+            state.active_stage.remove(&self.hwnd);
         }
     }
 }
@@ -554,7 +561,7 @@ pub enum WorkerCommand {
     PulseTrayHover { item: TrayAppItem },
     /// Provide a cached last frame (or an on-demand offscreen capture) for a minimized window.
     RequestWindowPreview(isize),
-    RequestStagePreview(isize, u32),
+    RequestStagePreview(isize, Arc<StageCapture>),
     CheckUpdate { current_version: String },
     DownloadUpdate { asset: AssetIdentity, mirror: String },
     InstallUpdate(InstallRequest),
@@ -645,6 +652,7 @@ pub enum WorkerEvent {
     MediaUpdated(Box<MediaState>),
     PrivacyUpdated { mic: bool, cam: bool },
     NotificationsUpdated(Vec<NotificationItem>),
+    WechatFlash(u32),
     AiQuotaUpdated(Box<AiQuotaSnapshot>),
     RelaysUpdated(Vec<AiProviderQuota>),
     WeatherUpdated { key: String, weather: Box<WeatherSnapshot> },
@@ -661,6 +669,7 @@ pub enum WorkerEvent {
     LogsUpdated { lines: Vec<String>, file_size_kb: u64, log_file_path: String },
     IconReady(String, Arc<IconBitmap>),
     RecycleCountUpdated(u64),
+    StageFrame { hwnd: isize, request: Arc<StageCapture>, bmp: Arc<IconBitmap> },
     WindowPreviewReady { hwnd: isize, bmp: Arc<IconBitmap> },
     WindowPreviewsCleared,
     BackdropReady { blur: u8, bmp: Arc<IconBitmap> },
@@ -1753,8 +1762,8 @@ impl BackgroundRuntime {
                                     }
                                 }
                                 WorkerCommand::RequestWindowPreview(hwnd) | WorkerCommand::RequestStagePreview(hwnd, _) => {
-                                    let stage_pid = match cmd {
-                                        WorkerCommand::RequestStagePreview(_, pid) => Some(pid),
+                                    let stage = match cmd {
+                                        WorkerCommand::RequestStagePreview(_, request) => Some(request),
                                         _ => None,
                                     };
                                     if locked_c.load(Ordering::Relaxed) || fs_c.load(Ordering::Relaxed) || !cfg_c.lock().dock.minimized_preview {
@@ -1765,13 +1774,14 @@ impl BackgroundRuntime {
                                         if !macdesk_win32::windows::is_window_minimized(hwnd) {
                                             continue;
                                         }
+                                        let upgrade = stage.as_ref().is_some_and(|r|
+                                            r.bounds.0 > bmp.width && r.bounds.1 > bmp.height);
                                         PREVIEW_HITS.fetch_add(1, Ordering::Relaxed);
                                         let _ = ev_tx.send(WorkerEvent::WindowPreviewReady { hwnd, bmp });
                                         notify();
-                                    } else if let Some(slot) = match stage_pid {
-                                        Some(_) => PreviewSlot::reserve_for(&preview_capture_inflight, hwnd, stage_pid),
-                                        None => PreviewSlot::reserve(&preview_capture_inflight, hwnd),
-                                    } {
+                                        if !upgrade { continue; }
+                                    }
+                                    if let Some(slot) = PreviewSlot::reserve_for(&preview_capture_inflight, hwnd, stage) {
                                         // PrintWindow fallback is intentionally off the shared
                                         // worker: a single unresponsive Electron window must
                                         // never stall app launches, tray clicks or previews.
@@ -1799,11 +1809,29 @@ impl BackgroundRuntime {
                                                     }
                                                     let owner = macdesk_win32::windows::window_process_id(hwnd);
                                                     let minimized = macdesk_win32::windows::is_window_minimized(hwnd);
+                                                    if let Some(request) = slot.stage.as_ref() {
+                                                        if minimized && request.pid == owner && Arc::strong_count(request) > 1 {
+                                                            let start = Instant::now();
+                                                            let frame = macdesk_win32::window_preview::capture_window_print_fit(hwnd, request.bounds);
+                                                            FALLBACK_US.fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+                                                            FALLBACK_COUNT.fetch_add(1, Ordering::Relaxed);
+                                                            if let Some(frame) = frame.filter(|_| {
+                                                                Arc::strong_count(request) > 1 && generation == cache.lock().generation
+                                                                    && !locked.load(Ordering::Relaxed) && !fullscreen.load(Ordering::Relaxed)
+                                                                    && macdesk_win32::windows::window_belongs_to_process(hwnd, owner)
+                                                                    && macdesk_win32::windows::is_window_minimized(hwnd)
+                                                            }) {
+                                                                let _ = ev.send(WorkerEvent::StageFrame {
+                                                                    hwnd, request: request.clone(), bmp: Arc::new(frame),
+                                                                });
+                                                                notify();
+                                                            }
+                                                        }
+                                                        if !slot.advance() { break; }
+                                                        continue;
+                                                    }
                                                     let cached = cache.lock().get(hwnd);
                                                     let bmp = cached.or_else(|| {
-                                                        if slot.stage_pid.is_some_and(|pid| pid != owner || !minimized) {
-                                                            return None;
-                                                        }
                                                         let start = Instant::now();
                                                         // While DWM displays a live preview, seed a missing
                                                         // last-good frame off the UI and event threads.
@@ -2036,6 +2064,8 @@ impl BackgroundRuntime {
                     // extraction storm on every window title/focus event!
                     let mut icon_fail_retries: HashMap<String, (u8, Instant)> = HashMap::new();
                     let mut last_win_sig: u64 = 0;
+                    let mut chat_icons = crate::wechat::TrayBlink::default();
+                    let mut chat_checked = Instant::now();
                     let mut unchanged_scans = 0u8;
                     // DWM keeps freshly shown windows cloaked for a few hundred ms and clears
                     // the flag without a shell event; a scan that hit one asks for another
@@ -2169,6 +2199,23 @@ impl BackgroundRuntime {
                         if idx == 0 || stop_h.load(Ordering::Relaxed) {
                             break;
                         }
+                        // Reuse existing hub wakeups only. No new timer or Explorer scans.
+                        if chat_checked.elapsed() >= Duration::from_millis(200) {
+                            chat_checked = Instant::now();
+                            if !is_locked && !is_fullscreen && cfg.notifications.enabled
+                                && cfg.notifications.island_alert && !cfg.notifications.dnd
+                                && cfg.tray.hook_enabled && cfg.island.enabled && cfg.island.notif_badge
+                                && cfg.island.modules.notif.enabled && cfg.island.modules.notif.display == "compact"
+                                && macdesk_win32::trayhook::dll_loaded()
+                            {
+                                if let Some(pid) = chat_icons.changed() {
+                                    let _ = ev_tx_h.send(WorkerEvent::WechatFlash(pid));
+                                    notify_h();
+                                }
+                            } else {
+                                chat_icons = Default::default();
+                            }
+                        }
                         // ---- Minimized-window last-frame previews (opt-out in Dock settings) ----
                         let window_events = take_desktop_window_events();
                         let preview_enabled = !locked_h.load(Ordering::Relaxed)
@@ -2259,6 +2306,12 @@ impl BackgroundRuntime {
                             win_dirty_since = Instant::now() - Duration::from_millis(75);
                         }
                         if idx == 1 {
+                            if let Some(pid) = macdesk_win32::windows::take_wechat_flash() {
+                                if !is_locked && !is_fullscreen && !cfg.notifications.dnd {
+                                    let _ = ev_tx_h.send(WorkerEvent::WechatFlash(pid));
+                                    notify_h();
+                                }
+                            }
                             if !win_dirty {
                                 win_dirty = true;
                                 win_dirty_since = Instant::now();
@@ -2781,7 +2834,7 @@ impl BackgroundRuntime {
     }
 
     pub fn retain_stage_requests(&self, wanted: impl Fn(isize, u32) -> bool) {
-        self.preview_jobs.lock().stage_pending.retain(|&(hwnd, pid)| wanted(hwnd, pid));
+        self.preview_jobs.lock().stage_pending.retain(|(hwnd, r)| wanted(*hwnd, r.pid) && Arc::strong_count(r) > 1);
     }
 
     pub fn current_preview(&self, hwnd: isize, bmp: &Arc<IconBitmap>) -> bool {
@@ -3160,14 +3213,30 @@ mod window_preview_tests {
         let jobs = Arc::new(Mutex::new(PreviewJobs::default()));
         let mut slots: Vec<_> = (1..=5).filter_map(|id| PreviewSlot::reserve(&jobs, id)).collect();
         for id in 6..=21 {
-            assert!(PreviewSlot::reserve_for(&jobs, id, Some(99)).is_none());
+            assert!(PreviewSlot::reserve_for(&jobs, id, Some(Arc::new(StageCapture { pid: 99, bounds: (960, 540) }))).is_none());
         }
         for id in 5..=21 {
             assert!(slots[0].advance());
             assert_eq!(slots[0].hwnd, id);
-            assert_eq!(slots[0].stage_pid, (id > 5).then_some(99));
+            assert_eq!(slots[0].stage.as_ref().map(|r| r.pid), (id > 5).then_some(99));
         }
         assert!(!slots[0].advance());
+    }
+
+    #[test]
+    fn resized_stage_capture_waits_for_dock_and_replaces_stale_size() {
+        let jobs = Arc::new(Mutex::new(PreviewJobs::default()));
+        let mut slot = PreviewSlot::reserve(&jobs, 1).unwrap();
+        for w in [640, 960, 1280] {
+            let req = Arc::new(StageCapture { pid: 99, bounds: (w, 720) });
+            assert!(PreviewSlot::reserve_for(&jobs, 1, Some(req)).is_none());
+        }
+        assert!(slot.advance());
+        assert_eq!(slot.stage.as_ref().unwrap().bounds, (1280, 720));
+        for _ in 0..2 { assert!(PreviewSlot::reserve(&jobs, 1).is_none()); }
+        assert!(slot.advance());
+        assert!(slot.stage.is_none());
+        assert!(!slot.advance());
     }
 
     #[test]

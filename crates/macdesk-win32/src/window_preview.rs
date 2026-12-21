@@ -95,11 +95,15 @@ impl Drop for Dib {
 }
 
 fn scaled_size(width: u32, height: u32) -> Option<(u32, u32)> {
-    if width == 0 || height == 0 {
+    fit_pixels(width, height, (PREVIEW_MAX_WIDTH, PREVIEW_MAX_HEIGHT))
+}
+
+fn fit_pixels(width: u32, height: u32, bounds: (u32, u32)) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 || bounds.0 == 0 || bounds.1 == 0 {
         return None;
     }
-    let scale = (PREVIEW_MAX_WIDTH as f32 / width as f32)
-        .min(PREVIEW_MAX_HEIGHT as f32 / height as f32)
+    let scale = (bounds.0 as f32 / width as f32)
+        .min(bounds.1 as f32 / height as f32)
         .min(1.0);
     Some(((width as f32 * scale).round().max(1.0) as u32, (height as f32 * scale).round().max(1.0) as u32))
 }
@@ -143,7 +147,10 @@ fn make_bitmap(pixels: &[u8], width: u32, height: u32) -> Option<IconBitmap> {
 // Read the cropped DIB by stride. A 4K fallback used to allocate another
 // full 31.6 MiB BGRA buffer before shrinking it to thumbnail size.
 fn make_strided_bitmap(pixels: &[u8], width: u32, height: u32, stride: usize) -> Option<IconBitmap> {
-    let (dw, dh) = scaled_size(width, height)?;
+    convert_frame(pixels, width, height, stride, scaled_size(width, height)?)
+}
+
+fn convert_frame(pixels: &[u8], width: u32, height: u32, stride: usize, (dw, dh): (u32, u32)) -> Option<IconBitmap> {
     let row_bytes = width as usize * 4;
     if stride < row_bytes || height == 0 || width == 0
         || (height as usize - 1).checked_mul(stride)?.checked_add(row_bytes)? > pixels.len()
@@ -329,6 +336,11 @@ pub fn capture_visible_window_print(hwnd_id: isize) -> Option<IconBitmap> {
 /// Asks a window (including a minimized one) to paint itself into an offscreen bitmap.
 /// Returns `None` when the app rejects the request or only produces an empty frame.
 pub fn capture_window_print(hwnd_id: isize) -> Option<IconBitmap> {
+    capture_window_print_fit(hwnd_id, (PREVIEW_MAX_WIDTH, PREVIEW_MAX_HEIGHT))
+}
+
+/// Capture into a bounded physical viewport without changing the source window.
+pub fn capture_window_print_fit(hwnd_id: isize, bounds: (u32, u32)) -> Option<IconBitmap> {
     if hwnd_id == 0 {
         return None;
     }
@@ -399,21 +411,61 @@ pub fn capture_window_print(hwnd_id: isize) -> Option<IconBitmap> {
             return None;
         }
         let offset = (crop_y as usize * width as usize + crop_x as usize) * 4;
-        let frame = make_strided_bitmap(
+        let frame = convert_frame(
             raw.get(offset..)?, crop_w as u32, crop_h as u32, width as usize * 4,
+            fit_pixels(crop_w as u32, crop_h as u32, bounds)?,
         )?;
         (near_black_ratio(&frame.pixels) <= 0.95).then_some(frame)
     }
 }
 
 /// Explicit Stage Wall live preview. The target keeps its own size, and DWM
-/// supplies live frames. Neither the Dock nor a cache miss can start this.
+/// supplies live frames. Only the cockpit can request a temporary restore.
 pub struct StageLivePreview {
     pub hwnd: isize,
     pub pid: u32,
     control: std::sync::mpsc::Sender<()>,
     thread: std::thread::JoinHandle<()>,
 }
+
+/// Converts a desired visible-frame width and aspect into an outer window size. `insets` are
+/// the DWM invisible resize borders `(left, top, right, bottom)`; DWM thumbnails show only the
+/// frame inside them, so sizing the outer window to the card aspect would leave black bars.
+fn reflow_outer_size(
+    desired_width: i32,
+    aspect: f32,
+    insets: (i32, i32, i32, i32),
+    available: (i32, i32),
+) -> Option<(i32, i32)> {
+    if !aspect.is_finite() || !(0.35..=5.0).contains(&aspect) {
+        return None;
+    }
+    let (left, top, right, bottom) = insets;
+    let extra_w = left.max(0) + right.max(0);
+    let extra_h = top.max(0) + bottom.max(0);
+    let mut visible_w = (desired_width - extra_w).max(320).clamp(640, 2600);
+    let mut visible_h = ((visible_w as f32) / aspect).round() as i32;
+    if visible_h > 2400 {
+        visible_h = 2400;
+        visible_w = ((visible_h as f32) * aspect).round() as i32;
+    } else if visible_h < 320 {
+        visible_h = 320;
+        visible_w = ((visible_h as f32) * aspect).round() as i32;
+    }
+    // Do not spill a temporary source onto an uncovered adjacent monitor.
+    let max_w = available.0.saturating_sub(extra_w);
+    let max_h = available.1.saturating_sub(extra_h);
+    if max_w < 160 || max_h < 120 { return None; }
+    if visible_w > max_w || visible_h > max_h {
+        visible_w = visible_w.min(max_w).min((max_h as f32 * aspect).floor() as i32);
+        visible_h = (visible_w as f32 / aspect).round() as i32;
+    }
+    (visible_w >= 160 && visible_h >= 120 && visible_h <= max_h)
+        .then_some((visible_w + extra_w, visible_h + extra_h))
+}
+
+static ACTIVE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<isize>>> =
+    std::sync::LazyLock::new(Default::default);
 
 impl StageLivePreview {
     pub fn finished(&self) -> bool {
@@ -427,21 +479,41 @@ impl StageLivePreview {
     }
 
     pub fn start(cover: isize, hwnd: isize, pid: u32) -> Option<Self> {
+        Self::begin(cover, hwnd, pid, false, None)
+    }
+
+    /// Do not mount a real window until the previous worker has restored its placement.
+    pub fn busy(hwnd: isize) -> bool {
+        ACTIVE.lock().map_or(true, |active| active.contains(&hwnd))
+    }
+
+    pub fn start_auto(cover: isize, hwnd: isize, pid: u32, aspect: Option<f32>) -> Option<Self> {
+        Self::begin(cover, hwnd, pid, true, aspect)
+    }
+
+    fn begin(cover: isize, hwnd: isize, pid: u32, auto: bool, resize_aspect: Option<f32>) -> Option<Self> {
         use std::sync::mpsc::{channel, RecvTimeoutError};
         use std::time::Duration;
         use windows::Win32::UI::WindowsAndMessaging::{
-            ShowWindow, SW_SHOWNOACTIVATE, SW_SHOWMINNOACTIVE,
+            ShowWindow, SW_SHOWNOACTIVATE, SW_SHOWMINNOACTIVE, HWND_BOTTOM, IsZoomed,
+            SetWindowPlacement, SetWindowPos, SWP_NOMOVE, SWP_NOACTIVATE, SWP_NOSIZE,
+            WPF_RESTORETOMAXIMIZED,
         };
-        // Bound the number of cross-process restores even if an application
-        // stops pumping messages while its card leaves the viewport.
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static BUSY: AtomicBool = AtomicBool::new(false);
-        struct Permit;
+        // A stalled application must not block the UI or let two monitors own the same HWND.
+        use windows::Win32::UI::HiDpi::GetDpiForWindow;
+        struct Permit(isize);
         impl Drop for Permit {
-            fn drop(&mut self) { BUSY.store(false, Ordering::Release); }
+            fn drop(&mut self) {
+                if let Ok(mut active) = ACTIVE.lock() { active.remove(&self.0); }
+            }
         }
-        if BUSY.swap(true, Ordering::AcqRel) { return None; }
-        let permit = Permit;
+        let permit = {
+            let mut active = ACTIVE.lock().ok()?;
+            if active.len() >= 32 || (!auto && !active.is_empty()) || !active.insert(hwnd) {
+                return None;
+            }
+            Permit(hwnd)
+        };
         let (control, rx) = channel();
         let thread = std::thread::Builder::new()
             .name("macdesk-stage-live".into())
@@ -449,24 +521,134 @@ impl StageLivePreview {
                 let _permit = permit;
                 let target = hwnd_from_isize(hwnd);
                 let Some(original) = crate::windows::window_restore_rect(hwnd) else { return };
-                if !covered_source(cover, hwnd, pid, original) || !IsIconic(target).as_bool()
+                if !covered_source(cover, hwnd, pid, original, auto) || !IsIconic(target).as_bool()
                     || rx.try_recv() != Err(std::sync::mpsc::TryRecvError::Empty)
                 {
                     return;
                 }
-                // Cross-process ShowWindow may block. Never wait on the UI thread.
-                let _ = ShowWindow(target, SW_SHOWNOACTIVATE);
+                let mut original_placement = WINDOWPLACEMENT {
+                    length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default()
+                };
+                if GetWindowPlacement(target, &mut original_placement).is_err() { return; }
+                let restore = || {
+                    if crate::windows::window_belongs_to_process(hwnd, pid)
+                        && !crate::windows::is_window_foreground(hwnd)
+                    {
+                        if resize_aspect.is_some() {
+                            let _ = SetWindowPlacement(target, &original_placement);
+                        } else {
+                            let _ = ShowWindow(target, SW_SHOWMINNOACTIVE);
+                        }
+                    }
+                };
+                // Normalize maximized sources without SW_RESTORE activating the application.
+                if resize_aspect.is_some() && original_placement.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0 {
+                    let mut normal = original_placement;
+                    normal.flags.0 &= !WPF_RESTORETOMAXIMIZED.0;
+                    normal.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+                    if SetWindowPlacement(target, &normal).is_err() { return; }
+                } else {
+                    let _ = ShowWindow(target, SW_SHOWNOACTIVATE);
+                }
+                if !crate::windows::window_belongs_to_process(hwnd, pid)
+                    || crate::windows::is_window_foreground(hwnd) || IsIconic(target).as_bool()
+                    || rx.try_recv().is_ok()
+                { return; }
+                if auto {
+                    let _ = SetWindowPos(target, Some(HWND_BOTTOM), 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
                 let mut rect = RECT::default();
                 if GetWindowRect(target, &mut rect).is_err() {
+                    restore();
                     return;
                 }
+                if let Some(aspect) = resize_aspect {
+                    if aspect.is_finite()
+                        && (0.35..=5.0).contains(&aspect)
+                        && !crate::windows::is_window_foreground(hwnd)
+                        && crate::windows::window_belongs_to_process(hwnd, pid)
+                        && crate::windows::window_restore_rect(hwnd) == Some(original)
+                        && !IsZoomed(target).as_bool()
+                    {
+                        let normal_w = original.width();
+                        let dpi = GetDpiForWindow(target);
+                        let dpi_scale: f32 = if dpi >= 96 { dpi as f32 / 96.0 } else { 1.0 };
+                        let desired_w = ((1200.0 * dpi_scale).round() as i32).max(normal_w);
+                        // DWM thumbnails display the visible frame, excluding invisible resize
+                        // borders. If we sized the outer window to `aspect`, the visible frame
+                        // would be slightly wider than the card and DWM would letterbox it with
+                        // black bars. Measure those insets and make the VISIBLE frame match the
+                        // card aspect exactly (falling back to zero insets when DWM can't tell).
+                        let mut window_rect = RECT::default();
+                        let mut frame_rect = RECT::default();
+                        let (inset_l, inset_t, inset_r, inset_b) = if GetWindowRect(
+                            target,
+                            &mut window_rect,
+                        )
+                        .is_ok()
+                            && DwmGetWindowAttribute(
+                                target,
+                                DWMWA_EXTENDED_FRAME_BOUNDS,
+                                &mut frame_rect as *mut RECT as *mut c_void,
+                                size_of::<RECT>() as u32,
+                            )
+                            .is_ok()
+                        {
+                            (
+                                (frame_rect.left - window_rect.left).clamp(0, 32),
+                                (frame_rect.top - window_rect.top).clamp(0, 32),
+                                (window_rect.right - frame_rect.right).clamp(0, 32),
+                                (window_rect.bottom - frame_rect.bottom).clamp(0, 32),
+                            )
+                        } else {
+                            (0, 0, 0, 0)
+                        };
+                        let mut bounds = RECT::default();
+                        let available = if GetWindowRect(hwnd_from_isize(cover), &mut bounds).is_ok()
+                            && rect.left >= bounds.left && rect.top >= bounds.top
+                        {
+                            (bounds.right.saturating_sub(rect.left), bounds.bottom.saturating_sub(rect.top))
+                        } else { (0, 0) };
+                        if let Some((resized_width, height)) = reflow_outer_size(
+                            desired_w,
+                            aspect,
+                            (inset_l, inset_t, inset_r, inset_b),
+                            available,
+                        ) {
+                            if rx.try_recv().is_ok() || crate::windows::is_window_foreground(hwnd)
+                                || !crate::windows::window_belongs_to_process(hwnd, pid)
+                                || crate::windows::window_restore_rect(hwnd) != Some(original)
+                            { return; }
+                            let _ = SetWindowPos(
+                                target,
+                                Some(HWND_BOTTOM),
+                                0,
+                                0,
+                                resized_width,
+                                height,
+                                SWP_NOMOVE | SWP_NOACTIVATE,
+                            );
+
+                            if GetWindowRect(target, &mut rect).is_err() {
+                                restore();
+                                return;
+                            }
+                        }
+                    }
+                }
+                let Some(expected_restore) = crate::windows::window_restore_rect(hwnd) else {
+                    restore();
+                    return;
+                };
+                if resize_aspect.is_none() && expected_restore != original { return; }
                 loop {
                     let mut now = RECT::default();
                     if !crate::windows::window_belongs_to_process(hwnd, pid)
                         || !IsWindowVisible(target).as_bool() || IsIconic(target).as_bool()
                         || crate::windows::is_window_foreground(hwnd)
                         || GetWindowRect(target, &mut now).is_err() || now != rect
-                        || crate::windows::window_restore_rect(hwnd) != Some(original)
+                        || crate::windows::window_restore_rect(hwnd) != Some(expected_restore)
                     {
                         return;
                     }
@@ -486,10 +668,10 @@ impl StageLivePreview {
                 if crate::windows::window_belongs_to_process(hwnd, pid)
                     && IsWindowVisible(target).as_bool() && !IsIconic(target).as_bool()
                     && GetWindowRect(target, &mut now).is_ok() && now == rect
-                    && crate::windows::window_restore_rect(hwnd) == Some(original)
+                    && crate::windows::window_restore_rect(hwnd) == Some(expected_restore)
                     && !crate::windows::is_window_foreground(hwnd)
                 {
-                    let _ = ShowWindow(target, SW_SHOWMINNOACTIVE);
+                    restore();
                 }
             }).ok()?;
         Some(Self { hwnd, pid, control, thread })
@@ -497,7 +679,7 @@ impl StageLivePreview {
 }
 
 fn covered_source(
-    cover: isize, hwnd: isize, pid: u32, original: macdesk_core::dock_metrics::ScreenRect,
+    cover: isize, hwnd: isize, pid: u32, original: macdesk_core::dock_metrics::ScreenRect, auto: bool,
 ) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TOPMOST, WS_EX_TOOLWINDOW,
@@ -527,8 +709,10 @@ fn covered_source(
             && GetWindowLongPtrW(target, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize == 0
             && DwmGetWindowAttribute(target, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut c_void, 4).is_ok()
             && cloaked == 0 && GetWindowPlacement(target, &mut placement).is_ok()
-            && placement.flags.0 & WPF_RESTORETOMAXIMIZED.0 == 0
             && GetWindowRect(wall, &mut bounds).is_ok()
+            && (placement.flags.0 & WPF_RESTORETOMAXIMIZED.0 == 0
+                || (auto && bounds.left <= info.rcWork.left && bounds.top <= info.rcWork.top
+                    && bounds.right >= info.rcWork.right && bounds.bottom >= info.rcWork.bottom))
             && original.left.saturating_add(dx) >= bounds.left && original.top.saturating_add(dy) >= bounds.top
             && original.right.saturating_add(dx) <= bounds.right && original.bottom.saturating_add(dy) <= bounds.bottom
     }
@@ -653,9 +837,45 @@ mod tests {
     }
 
     #[test]
+    fn stage_preserves_one_pixel_detail_without_changing_dock_limits() {
+        let (w, h) = (960, 540);
+        let pixels: Vec<u8> = [40, 50, 60, 255, 210, 220, 230, 255].repeat(480 * 540);
+        let stage = convert_frame(&pixels, w, h, 3840, fit_pixels(w, h, (960, 640)).unwrap()).unwrap();
+        assert_eq!(stage.pixels, pixels);
+        let dock = make_bitmap(&pixels, w, h).unwrap();
+        assert_eq!((dock.width, dock.height), (480, 270));
+        assert_eq!(fit_pixels(2160, 3840, (896, 1024)), Some((576, 1024)));
+        assert_eq!(fit_pixels(128, 100, (960, 540)), Some((128, 100)));
+        assert_eq!(fit_pixels(128, 100, (0, 540)), None);
+    }
+
+    #[test]
     fn preview_scales_to_fit_limit_without_upscaling() {
         assert_eq!(scaled_size(1920, 1080), Some((480, 270)));
         assert_eq!(scaled_size(300, 200), Some((300, 200)));
         assert_eq!(scaled_size(0, 200), None);
+    }
+
+    #[test]
+    fn reflow_outer_size_gives_the_visible_frame_the_card_aspect() {
+        let aspect = 16.0 / 9.0;
+        let (w, h) = reflow_outer_size(1400, aspect, (8, 7, 8, 7), (1920, 1080)).expect("reflow size");
+        let visible_w = (w - 16) as f32;
+        let visible_h = (h - 14) as f32;
+        assert!(
+            (visible_w / visible_h - aspect).abs() < 0.002,
+            "visible frame must match card aspect to avoid DWM black bars: {w}x{h}"
+        );
+        assert_eq!(reflow_outer_size(1400, f32::NAN, (0, 0, 0, 0), (1920, 1080)), None);
+    }
+
+    #[test]
+    fn reflow_stays_within_the_cover() {
+        for aspect in [0.4, 1.0, 1.6, 3.0] {
+            let (w, h) = reflow_outer_size(1800, aspect, (8, 0, 8, 8), (800, 600)).unwrap();
+            assert!(w <= 800 && h <= 600);
+            assert!(((w - 16) as f32 / (h - 8) as f32 - aspect).abs() < 0.01);
+        }
+        assert!(reflow_outer_size(1200, 1.0, (0, 0, 0, 0), (90, 100)).is_none());
     }
 }

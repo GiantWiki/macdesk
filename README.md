@@ -3,7 +3,7 @@
   <h1>MacDesk</h1>
   <p><strong>纯 Rust + DirectComposition 原生渲染的 Windows 10 / 11 液态玻璃桌面外壳与效率套件</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/Version-v1.8.5-007aff?style=flat-square" alt="Version v1.8.5" />
+    <img src="https://img.shields.io/badge/Version-v1.8.6-007aff?style=flat-square" alt="Version v1.8.6" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?style=flat-square&logo=windows" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/Engine-Pure%20Rust%20%2B%20D3D11%20%2F%20DComp-e45a28?style=flat-square&logo=rust" alt="Pure Rust + DirectComposition" />
     <img src="https://img.shields.io/badge/UI-No%20WebView-34c759?style=flat-square" alt="原生界面，无 WebView" />
@@ -32,6 +32,8 @@ MacDesk v1.3.0 完成了从 Electron 到 **纯 Rust + Windows 原生绘图管线
 ## v1.3.0 纯 Rust 重构亮点
 
 以下为 v1.3.0 发布时期的历史对比，未代表当前版本重新实测的结果。当前社区反馈的核对、修复及待验证项见[社区反馈记录](docs/community-feedback-2026-12-10.md)。
+
+[v1.8.6](docs/releases/v1.8.6.md) 新增默认关闭的驾驶舱多窗口实时预览、临时重排和应用排除名单，改进微信提醒，修复副屏驾驶舱退出全屏后鼠标失灵的问题。启动时默认请求管理员权限，可在偏好设置中关闭。
 
 [v1.8.5](docs/releases/v1.8.5.md) 支持从程序坞右键新建窗口，改进台前最小化预览、灵动岛歌词和空闲资源占用。自定义收纳盒入口已移除，保留原目录及文件。
 

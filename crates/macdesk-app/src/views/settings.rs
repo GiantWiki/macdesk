@@ -26,6 +26,8 @@ enum SettingHit {
     Minimize,
     ToggleMaximize,
     Toggle(&'static str),
+    ToggleResizeBlacklist(String),
+    ClearResizeBlacklist,
     Choice(&'static str, String),
     RecordHotkey(HotkeySlot),
     EditHotkey(HotkeyEdit),
@@ -138,7 +140,7 @@ impl SettingsView {
     fn tab_keywords() -> [&'static str; Self::TAB_COUNT] {
         [
             "", "", "", "", "Dynamic Island 接管音量 亮度 OSD 自动匹配歌词 灵动岛形态 悬停 宽度 圆角 速度 动画 减少动态效果", "",
-            "台前 连锁 连锁启动 连锁模式 联动 分离启动 独立启动 自定义规则 主屏启动 副屏启动 切换主屏 切换副屏",
+            "台前 连锁 连锁启动 连锁模式 联动 分离启动 独立启动 自定义规则 主屏启动 副屏启动 切换主屏 切换副屏 实验 实时 预览 自动 重排 尺寸 排除名单",
             "", "", "", "", "", "",
         ]
     }
@@ -788,6 +790,39 @@ impl SettingsView {
                                 self.win.focus_for_typing();
                                 self.dirty = true;
                             }
+                            SettingHit::ToggleResizeBlacklist(exe_path) => {
+                                self.stop_recording();
+                                let list = &mut cfg
+                                    .stage_wall
+                                    .experimental_live_resize_blacklist;
+                                let already = list.iter().any(|entry| {
+                                    super::stage_wall::resize_blacklist_entry_matches_exe(
+                                        &exe_path, entry,
+                                    )
+                                });
+                                if already {
+                                    list.retain(|entry| {
+                                        !super::stage_wall::resize_blacklist_entry_matches_exe(
+                                            &exe_path, entry,
+                                        )
+                                    });
+                                } else if let Some(name) = std::path::Path::new(&exe_path)
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                {
+                                    list.push(name.to_string());
+                                }
+                                actions.push(AppAction::SaveConfig);
+                                self.dirty = true;
+                            }
+                            SettingHit::ClearResizeBlacklist => {
+                                self.stop_recording();
+                                cfg.stage_wall
+                                    .experimental_live_resize_blacklist
+                                    .clear();
+                                actions.push(AppAction::SaveConfig);
+                                self.dirty = true;
+                            }
                             SettingHit::ClearSearch => {
                                 self.search_query.clear();
                                 self.search_preedit.clear();
@@ -933,6 +968,7 @@ impl SettingsView {
             "tray.hookEnabled" => cfg.tray.hook_enabled = !cfg.tray.hook_enabled,
             "compatibility.enabled" => cfg.compatibility.enabled = !cfg.compatibility.enabled,
             "compatibility.autoGlodon" => cfg.compatibility.auto_glodon = !cfg.compatibility.auto_glodon,
+            "startAsAdmin" => cfg.start_as_admin = !cfg.start_as_admin,
             "launchAtLogin" => {
                 cfg.launch_at_login = !cfg.launch_at_login;
                 macdesk_win32::util::set_launch_at_login(cfg.launch_at_login);
@@ -982,6 +1018,12 @@ impl SettingsView {
             "widgets.media" => cfg.widgets.media = !cfg.widgets.media,
             "aiQuota.enabled" => cfg.ai_quota.enabled = !cfg.ai_quota.enabled,
             "aiQuota.showInMenuBar" => cfg.ai_quota.show_in_menu_bar = !cfg.ai_quota.show_in_menu_bar,
+            "stageWall.experimentalLivePreviews" => {
+                cfg.stage_wall.experimental_live_previews = !cfg.stage_wall.experimental_live_previews;
+            }
+            "stageWall.experimentalLiveResize" if cfg.stage_wall.experimental_live_previews => {
+                cfg.stage_wall.experimental_live_resize = !cfg.stage_wall.experimental_live_resize;
+            }
             "stageWall.showInMenuBar" => cfg.stage_wall.show_in_menu_bar = !cfg.stage_wall.show_in_menu_bar,
             "stageWall.focusHeroWidthLocked" => {
                 cfg.stage_wall.focus_hero_width_locked = !cfg.stage_wall.focus_hero_width_locked;
@@ -1978,6 +2020,15 @@ impl SettingsView {
                         ("低内存", "low-memory"), ("软件 WARP", "warp"), ("硬件 GPU", "hw"),
                     ]);
 
+                    let admin_row = RectF::new(content.x, fb.row_y, content.w, 48.0);
+                    draw_settings_card(c, admin_row, 12.0, theme, 1.0);
+                    c.draw_text("启动时请求管理员权限", RectF::new(admin_row.x + 14.0, admin_row.y,
+                        admin_row.w - 84.0, admin_row.h), 14.0, TextWeight::SemiBold, theme.text, TextAlign::Left);
+                    let admin_switch = RectF::new(admin_row.right() - 54.0, admin_row.cy() - 11.0, 38.0, 22.0);
+                    draw_mac_switch(c, admin_switch, cfg.start_as_admin, theme);
+                    fb.hits.push((admin_switch.inset(-7.0, -7.0), SettingHit::Toggle("startAsAdmin")));
+                    fb.row_y += 58.0;
+
                     // Administrator privilege status + 1-click UAC restart for controlling elevated windows (e.g. AIDA64)
                     let is_admin = macdesk_win32::windows::is_current_process_elevated();
                     let elev_card = RectF::new(
@@ -1987,7 +2038,6 @@ impl SettingsView {
                         if is_admin { 70.0 } else { 48.0 },
                     );
                     draw_settings_card(c, elev_card, 12.0, theme, 1.0);
-                    let is_admin = macdesk_win32::windows::is_current_process_elevated();
                     c.draw_text(
                         if is_admin { "运行权限：管理员模式" } else { "运行权限：标准用户" },
                         RectF::new(elev_card.x + 14.0, elev_card.y + 6.0, elev_card.w - 170.0, 18.0),
@@ -2762,6 +2812,182 @@ impl SettingsView {
                     let ai_mode = if cfg.ai_quota.show_used_pct { "used" } else { "remaining" };
                     fb.add_choices("额度百分比显示模式", ai_mode, "aiQuota.displayMode", &[("显示剩余%", "remaining"), ("显示已用%", "used")]);
                     fb.add_toggle("在菜单栏显示台前调度入口", "一键打开 Stage Wall 实时窗口驾驶舱", cfg.stage_wall.show_in_menu_bar, "stageWall.showInMenuBar");
+                    let live_row = RectF::new(content.x, fb.row_y, content.w, 52.0);
+                    draw_settings_card(c, live_row, 12.0, theme, 1.0);
+                    c.draw_text("多窗口实时预览 · 实验性", RectF::new(live_row.x + 14.0, live_row.y,
+                        live_row.w - 84.0, live_row.h), 14.0, TextWeight::SemiBold, theme.text, TextAlign::Left);
+                    let live_switch = RectF::new(live_row.right() - 54.0, live_row.cy() - 11.0, 38.0, 22.0);
+                    draw_mac_switch(c, live_switch, cfg.stage_wall.experimental_live_previews, theme);
+                    fb.hits.push((live_switch.inset(-7.0, -7.0), SettingHit::Toggle("stageWall.experimentalLivePreviews")));
+                    fb.row_y += 58.0;
+                    if cfg.stage_wall.experimental_live_previews {
+                        let live_row = RectF::new(content.x, fb.row_y, content.w, 52.0);
+                        draw_settings_card(c, live_row, 12.0, theme, 1.0);
+                        c.draw_text("按卡片重排窗口，空间和联排自动挂载真窗", RectF::new(live_row.x + 14.0, live_row.y,
+                            live_row.w - 84.0, live_row.h), 14.0, TextWeight::SemiBold, theme.text, TextAlign::Left);
+                        let live_switch = RectF::new(live_row.right() - 54.0, live_row.cy() - 11.0, 38.0, 22.0);
+                        draw_mac_switch(c, live_switch, cfg.stage_wall.experimental_live_resize, theme);
+                        fb.hits.push((live_switch.inset(-7.0, -7.0), SettingHit::Toggle("stageWall.experimentalLiveResize")));
+                        fb.row_y += 58.0;
+                        if cfg.stage_wall.experimental_live_resize {
+                            let mut live_apps: Vec<(String, String)> = Vec::new();
+                            for win in &snap.windows {
+                                let path = win.exe_path.trim();
+                                if path.is_empty()
+                                    || live_apps
+                                        .iter()
+                                        .any(|(existing, _)| existing.eq_ignore_ascii_case(path))
+                                {
+                                    continue;
+                                }
+                                let label = if win.app_name.trim().is_empty() {
+                                    std::path::Path::new(path)
+                                        .file_name()
+                                        .and_then(|name| name.to_str())
+                                        .unwrap_or(path)
+                                        .to_string()
+                                } else {
+                                    win.app_name.trim().to_string()
+                                };
+                                live_apps.push((path.to_string(), label));
+                            }
+                            for rule in &cfg.stage_wall.experimental_live_resize_blacklist {
+                                if !live_apps.iter().any(|(path, _)| super::stage_wall::resize_blacklist_entry_matches_exe(path, rule)) {
+                                    live_apps.push((rule.clone(), "未运行".into()));
+                                }
+                            }
+                            live_apps.sort_by(|a, b| {
+                                a.1.to_ascii_lowercase()
+                                    .cmp(&b.1.to_ascii_lowercase())
+                                    .then_with(|| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()))
+                            });
+                            let blacklist_rows = live_apps.len().max(1) as f32;
+                            let blacklist_card = RectF::new(
+                                fb.content.x,
+                                fb.row_y,
+                                fb.content.w,
+                                50.0 + blacklist_rows * 38.0 + 8.0,
+                            );
+                            draw_settings_card(c, blacklist_card, 14.0, theme, 1.0);
+                            c.draw_text(
+                                "点击应用可排除或允许自动重排",
+                                RectF::new(
+                                    blacklist_card.x + 16.0,
+                                    blacklist_card.y + 9.0,
+                                    blacklist_card.w - 110.0,
+                                    20.0,
+                                ),
+                                14.0,
+                                TextWeight::SemiBold,
+                                theme.text,
+                                TextAlign::Left,
+                            );
+                            if !cfg.stage_wall.experimental_live_resize_blacklist.is_empty() {
+                                let clear_btn = RectF::new(
+                                    blacklist_card.right() - 76.0,
+                                    blacklist_card.y + 7.0,
+                                    58.0,
+                                    24.0,
+                                );
+                                draw_pill_button(
+                                    c,
+                                    clear_btn,
+                                    "清空",
+                                    false,
+                                    hover_pos.is_some_and(|(x, y)| clear_btn.contains(x, y)),
+                                    theme,
+                                );
+                                fb.hits.push((clear_btn, SettingHit::ClearResizeBlacklist));
+                            }
+                            let mut blacklist_y = blacklist_card.y + 42.0;
+                            if live_apps.is_empty() {
+                                c.draw_text(
+                                    "当前没有可选的打开应用",
+                                    RectF::new(
+                                        blacklist_card.x + 16.0,
+                                        blacklist_y,
+                                        blacklist_card.w - 32.0,
+                                        30.0,
+                                    ),
+                                    14.0,
+                                    TextWeight::Normal,
+                                    theme.text,
+                                    TextAlign::Left,
+                                );
+                            }
+                            for (exe_path, label) in &live_apps {
+                                let blocked = cfg
+                                    .stage_wall
+                                    .experimental_live_resize_blacklist
+                                    .iter()
+                                    .any(|entry| {
+                                        super::stage_wall::resize_blacklist_entry_matches_exe(
+                                            exe_path, entry,
+                                        )
+                                    });
+                                let row = RectF::new(
+                                    blacklist_card.x + 12.0,
+                                    blacklist_y,
+                                    blacklist_card.w - 24.0,
+                                    34.0,
+                                );
+                                let row_hover = hover_pos.is_some_and(|(x, y)| row.contains(x, y));
+                                c.fill_rounded_rect(
+                                    row,
+                                    10.0,
+                                    if blocked {
+                                        theme.danger.with_alpha(0.14)
+                                    } else if row_hover {
+                                        theme.accent.with_alpha(0.14)
+                                    } else {
+                                        theme.text.with_alpha(0.045)
+                                    },
+                                );
+                                c.stroke_rounded_rect(
+                                    row.inset(0.5, 0.5),
+                                    10.0,
+                                    if blocked {
+                                        theme.danger.with_alpha(0.42)
+                                    } else {
+                                        theme.text.with_alpha(0.09)
+                                    },
+                                    0.8,
+                                );
+                                let exe_name = std::path::Path::new(exe_path)
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .unwrap_or(exe_path);
+                                c.draw_text_ex(
+                                    &format!("{label}  ·  {exe_name}"),
+                                    RectF::new(row.x + 12.0, row.y, row.w - 126.0, row.h),
+                                    14.0,
+                                    TextWeight::Medium,
+                                    theme.text,
+                                    TextAlign::Left,
+                                    false,
+                                    true,
+                                );
+                                c.draw_text(
+                                    if blocked {
+                                        "已排除"
+                                    } else {
+                                        "允许重排"
+                                    },
+                                    RectF::new(row.right() - 118.0, row.y, 106.0, row.h),
+                                    14.0,
+                                    TextWeight::SemiBold,
+                                    if blocked { theme.danger } else { theme.text },
+                                    TextAlign::Right,
+                                );
+                                fb.hits.push((
+                                    row,
+                                    SettingHit::ToggleResizeBlacklist(exe_path.clone()),
+                                ));
+                                blacklist_y += 38.0;
+                            }
+                            fb.row_y = blacklist_card.bottom() + 10.0;
+                        }
+                    }
                     for slot in &stage_screens {
                         let monitor = slot.rect;
                         fb.add_action(
@@ -3695,6 +3921,83 @@ impl SettingsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reflow_is_opt_in_and_reads_pr_config() {
+        let mut cfg = MacDeskConfig::default();
+        let key = "stageWall.experimentalLiveResize";
+        SettingsView::apply_toggle(&mut cfg, key, &mut Vec::new());
+        assert!(!cfg.stage_wall.experimental_live_resize);
+        cfg = serde_json::from_str(r#"{"stageWall":{"experimentalLiveMinimized":true}}"#).unwrap();
+        assert!(cfg.stage_wall.experimental_live_previews);
+        assert!(cfg.stage_wall.experimental_live_resize_blacklist.is_empty());
+        SettingsView::apply_toggle(&mut cfg, key, &mut Vec::new());
+        cfg = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(cfg.stage_wall.experimental_live_resize);
+    }
+
+    #[test]
+    fn live_preview_opt_in_round_trips_without_changing_dock() {
+        let mut cfg: MacDeskConfig = serde_json::from_str(r#"{"stageWall":{}}"#).unwrap();
+        let dock = cfg.dock.minimized_preview;
+        assert!(!cfg.stage_wall.experimental_live_previews);
+        for enabled in [true, false] {
+            SettingsView::apply_toggle(&mut cfg, "stageWall.experimentalLivePreviews", &mut Vec::new());
+            cfg = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+            assert_eq!(cfg.stage_wall.experimental_live_previews, enabled);
+            assert_eq!(cfg.dock.minimized_preview, dock);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated desktop"]
+    fn reflow_controls() -> anyhow::Result<()> {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP};
+        let gpu = GpuDevice::new_with_mode(macdesk_gfx::device::RendererMode::Warp)?;
+        let mut cfg = MacDeskConfig::default();
+        let mut snap = AppSnapshot::default();
+        let mut view = SettingsView::new()?;
+        let mut actions = Vec::new();
+        view.open_tab(6);
+        view.win.set_bounds(0, 0, 860, 640);
+        for n in 0..12 {
+            let mut win = macdesk_core::state::WindowInfo::default();
+            win.exe_path = format!(r"C:\Apps\app{n:02}.exe");
+            snap.windows.push(win);
+        }
+        for key in ["stageWall.experimentalLivePreviews", "stageWall.experimentalLiveResize",
+            "exclude", "clear", "stageWall.experimentalLiveResize", "stageWall.experimentalLivePreviews"] {
+            view.render(&gpu, &cfg, &snap, &Theme::LIGHT, 60.0);
+            let find = |view: &SettingsView| view.hits.iter().find_map(|(r,h)| match h {
+                SettingHit::Toggle(k) if *k == key => Some(*r),
+                SettingHit::ToggleResizeBlacklist(path) if key == "exclude" && path.ends_with("app11.exe") => Some(*r),
+                SettingHit::ClearResizeBlacklist if key == "clear" => Some(*r),
+                _ => None,
+            }).expect("reflow control");
+            let rect = find(&view);
+            view.quick_scroll = (view.quick_scroll + rect.cy() - view.quick_viewport().cy()).clamp(0.0, view.quick_max_scroll);
+            view.dirty = true;
+            view.render(&gpu, &cfg, &snap, &Theme::LIGHT, 60.0);
+            let rect = find(&view);
+            assert!(view.quick_viewport().contains(rect.cx(), rect.cy()));
+            let px = |x: f32| (x * view.win.dpi_scale).round() as isize;
+            let point = LPARAM(px(rect.cx()) | (px(rect.cy()) << 16));
+            unsafe {
+                let hwnd = HWND(view.win.hwnd_isize() as *mut _);
+                SendMessageW(hwnd,WM_LBUTTONDOWN,Some(WPARAM(1)),Some(point));
+                SendMessageW(hwnd,WM_LBUTTONUP,None,Some(point));
+            }
+            view.handle_events(&mut cfg,&mut actions);
+            if key == "exclude" {
+                assert_eq!(cfg.stage_wall.experimental_live_resize_blacklist, ["app11.exe"]);
+            } else if key == "clear" {
+                assert!(cfg.stage_wall.experimental_live_resize_blacklist.is_empty());
+            }
+        }
+        assert!(!cfg.stage_wall.experimental_live_resize && !cfg.stage_wall.experimental_live_previews);
+        Ok(())
+    }
 
     #[test]
     #[ignore = "opens settings on a private desktop"]

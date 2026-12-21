@@ -48,7 +48,7 @@ enum LyricsLookup {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-enum BannerKind { Track, Message, Output, Headphones, Control, Battery }
+enum BannerKind { Track, Wechat, Message, Output, Headphones, Control, Battery }
 
 #[derive(Clone)]
 struct IslandOsdBanner {
@@ -75,7 +75,11 @@ pub struct DynamicIslandView {
     waiting: Vec<IslandOsdBanner>,
     motion: visual::Motion,
     lyric_layout: visual::LyricLayout,
-    latest_notification: Option<i64>,
+    latest_notification: Option<(i64, i64)>,
+    pending_wechat: Option<(u32, Instant)>,
+    last_wechat_signal: Option<Instant>,
+    wechat_attention: Option<(u32, Instant)>,
+    wechat_toast: Option<i64>,
     cover: Option<Vec<u8>>,
     previous_cover: Option<Vec<u8>>,
     fade_at: Option<Instant>,
@@ -151,6 +155,10 @@ impl DynamicIslandView {
             motion: visual::Motion::default(),
             lyric_layout: visual::LyricLayout::default(),
             latest_notification: None,
+            pending_wechat: None,
+            last_wechat_signal: None,
+            wechat_attention: None,
+            wechat_toast: None,
             cover: None,
             previous_cover: None,
             fade_at: None,
@@ -230,6 +238,14 @@ impl DynamicIslandView {
                 .saturating_sub(self.last_timer_tick.elapsed());
             let ms = rem.as_millis().clamp(20, 1000) as u32;
             best = Some(best.map_or(ms, |b| b.min(ms)));
+        }
+        if let Some((_, since)) = self.wechat_attention {
+            let ms = 90_000u128.saturating_sub(since.elapsed().as_millis()).max(1) as u32;
+            best = Some(best.map_or(ms, |previous| previous.min(ms)));
+        }
+        if let Some((_, due)) = self.pending_wechat {
+            let ms = due.saturating_duration_since(Instant::now()).as_millis().max(1) as u32;
+            best = Some(best.map_or(ms, |previous| previous.min(ms)));
         }
         if let Some(due) = self.lyric_refresh_at {
             let ms = due.saturating_duration_since(Instant::now()).as_millis().max(1) as u32;
@@ -376,7 +392,9 @@ impl DynamicIslandView {
 
     pub fn set_locked(&mut self, locked: bool) {
         self.locked = locked;
+        self.pending_wechat = None;
         if locked {
+            self.clear_wechat_banner();
             self.cancel_seek();
             self.expanded = false;
             self.waiting.clear();
@@ -450,6 +468,59 @@ impl DynamicIslandView {
             kind, label, charge, pct: 0, muted: false, is_warning: false,
             expires_at: Instant::now() + Duration::from_millis(2800),
         });
+    }
+
+    fn allows_alerts(&self, cfg: &MacDeskConfig, snap: &AppSnapshot) -> bool {
+        self.visible_for_media(cfg, snap) && cfg.notifications.enabled && cfg.notifications.island_alert
+            && !cfg.notifications.dnd && cfg.island.notif_badge
+            && cfg.island.modules.notif.enabled && cfg.island.modules.notif.display == "compact"
+    }
+
+    pub fn wechat_flash(&mut self, pid: u32, cfg: &MacDeskConfig, snap: &AppSnapshot) {
+        if !self.allows_alerts(cfg, snap) || self.expanded { return; }
+        let now = Instant::now();
+        // Windows repeats a flash while the taskbar button is blinking.
+        let previous = self.last_wechat_signal.replace(now);
+        if previous.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(4)) {
+            // Let the normal debounced notification scan win first.
+            self.pending_wechat = Some((pid, now + Duration::from_millis(650)));
+        }
+    }
+
+    pub fn wechat_attention(&self) -> Option<u32> {
+        self.wechat_attention.map(|(pid, _)| pid)
+    }
+
+    fn show_wechat(&mut self, pid: u32, toast: Option<i64>, snap: &AppSnapshot) {
+        self.pending_wechat = None;
+        self.wechat_toast = toast;
+        self.wechat_attention = Some((pid, Instant::now()));
+        // Only count real notification records. Shell flashes can repeat indefinitely.
+        let count = if toast.is_some() {
+            snap.notifications.iter().filter(|n| n.app_name == "微信").count()
+        } else { 0 };
+        let label = match count {
+            0 => "微信有提醒".to_owned(),
+            1 => "微信 · 新通知".to_owned(),
+            n => format!("微信 · {n} 条通知"),
+        };
+        if !self.expanded {
+            self.schedule(IslandOsdBanner {
+                kind: BannerKind::Wechat, label, charge: None, pct: 0, muted: false,
+                is_warning: false, expires_at: Instant::now() + Duration::from_millis(4500),
+            });
+        }
+    }
+
+    fn clear_wechat_banner(&mut self) {
+        self.pending_wechat = None;
+        self.wechat_attention = None;
+        self.wechat_toast = None;
+        self.waiting.retain(|b| b.kind != BannerKind::Wechat);
+        if self.osd_banner.as_ref().is_some_and(|b| b.kind == BannerKind::Wechat) {
+            self.osd_banner = None;
+            self.mark_state_dirty();
+        }
     }
 
     pub fn show_track(&mut self, title: &str) {
@@ -576,6 +647,13 @@ impl DynamicIslandView {
                     }
                     self.hover_open = false;
                     if !self.expanded {
+                        if self.osd_banner.as_ref().is_some_and(|b| b.kind == BannerKind::Wechat) {
+                            if let Some(pid) = self.wechat_attention() {
+                                actions.push(AppAction::OpenWechatAlert(pid));
+                            }
+                            self.clear_wechat_banner();
+                            continue;
+                        }
                         if self.osd_banner.as_ref().is_some_and(|b| b.kind == BannerKind::Message) {
                             self.active_tab = "notif".into();
                             self.osd_banner = None;
@@ -707,24 +785,53 @@ impl DynamicIslandView {
                 }
             } else { self.leave_since = None; }
         }
-        if !visible || cfg.notifications.dnd || snap.notifications.is_empty()
-            || !cfg.island.notif_badge || !cfg.island.modules.notif.enabled
-            || self.latest_notification != snap.notifications.first().map(|n| n.id) {
+        let alerts = self.allows_alerts(cfg, snap);
+        let current = snap.notifications.first().map(|n| (n.id, n.timestamp_sec));
+        if !alerts || current.is_none() || self.latest_notification != current {
             self.waiting.retain(|b| b.kind != BannerKind::Message);
             if self.osd_banner.as_ref().is_some_and(|b| b.kind == BannerKind::Message) {
                 self.osd_banner = None;
                 self.mark_state_dirty();
             }
         }
-        if let Some(item) = snap.notifications.first() {
-            if self.latest_notification.replace(item.id).is_some_and(|id| item.id > id)
-                && visible && cfg.island.notif_badge && !cfg.notifications.dnd
-                && cfg.island.modules.notif.enabled && cfg.island.modules.notif.display == "compact"
-            {
-                self.notice(BannerKind::Message, format!("{} 条未读通知", snap.notifications.len()), None);
+        if let Some((id, at)) = current {
+            let fresh = self.latest_notification.replace((id, at))
+                .is_some_and(|(old, time)| id > old || (id == old && at > time));
+            if fresh && alerts {
+                if snap.notifications[0].app_name == "微信" {
+                    self.last_wechat_signal = Some(now);
+                    let pid = self.pending_wechat.map_or(0, |(pid, _)| pid);
+                    self.show_wechat(pid, Some(id), snap);
+                } else {
+                    self.notice(BannerKind::Message, format!("{} 条未读通知", snap.notifications.len()), None);
+                }
             }
         } else if self.latest_notification.is_none() {
-            self.latest_notification = Some(0);
+            self.latest_notification = Some((0, 0));
+        }
+        let owner = self.pending_wechat.map(|(pid, _)| pid).or_else(|| self.wechat_attention());
+        let acknowledged = owner.is_some_and(|pid| {
+            (pid == 0 || snap.windows.iter().any(|w| w.hwnd == snap.active_hwnd && w.pid == pid))
+                && macdesk_win32::windows::tray_chat_group_for_exe_path(&snap.active_exe_path) == Some("wechat")
+        });
+        if !alerts || acknowledged {
+            self.clear_wechat_banner();
+        } else if self.wechat_attention.is_some_and(|(_, since)| since.elapsed() >= Duration::from_secs(90))
+            || self.wechat_toast.is_some_and(|id| !snap.notifications.iter().any(|n| n.id == id && n.app_name == "微信"))
+        {
+            let next = self.pending_wechat.take();
+            self.clear_wechat_banner();
+            self.pending_wechat = next;
+        }
+        if let Some((pid, due)) = self.pending_wechat {
+            if now >= due {
+                self.pending_wechat = None;
+                if now.duration_since(due) < Duration::from_secs(2)
+                    && !macdesk_win32::windows::is_process_foreground(pid)
+                {
+                    self.show_wechat(pid, None, snap);
+                }
+            }
         }
         // Zero-allocation fast path when idle & state unchanged!
         if self.slot_dirty {
@@ -855,6 +962,7 @@ impl DynamicIslandView {
         let fade = visual::phase(self.fade_at, 0.21);
         let mut seek_rect = None;
         let osd_opt = self.osd_banner.as_ref();
+        let wechat_pid = self.wechat_attention();
         let cover = self.cover.as_ref().filter(|_| self.needs_cover())
             .and_then(|pixels| gpu.get_or_upload_bgra("island:cover", 96, 96, pixels));
         let active_tab = self.active_tab.clone();
@@ -903,6 +1011,25 @@ impl DynamicIslandView {
                     let icon = RectF::new(pill.x + 7.0, pill.cy() - side * 0.5, side, side);
                     let mut right = pill.right() - 14.0;
                     match banner.kind {
+                        BannerKind::Wechat => {
+                            let bitmap = snap.tray_items.iter().find(|item| {
+                                wechat_pid.is_none_or(|pid| pid == 0 || item.pid == pid)
+                                    && macdesk_win32::windows::tray_chat_group_for_exe_path(&item.exe_path) == Some("wechat")
+                            }).and_then(|item| gpu.get_cached_bitmap(&item.icon_key));
+                            if let Some(bmp) = bitmap {
+                                c.draw_bitmap(&bmp, icon, 1.0);
+                            } else {
+                                c.fill_rounded_rect(icon, side * 0.3, Color::rgb_u8(7, 181, 90, 1.0));
+                                for offset in [-0.18, 0.0, 0.18] {
+                                    c.fill_circle(icon.cx() + offset * side, icon.cy(), side * 0.06, white);
+                                }
+                            }
+                            if pill.w > 220.0 {
+                                right -= 26.0;
+                                c.draw_text("›", RectF::new(right, pill.y, 24.0, pill.h),
+                                    22.0, TextWeight::SemiBold, white, TextAlign::Center);
+                            }
+                        }
                         BannerKind::Track => {
                             visual::disc(c,cover.as_ref(),previous.as_ref(),fade, icon, self.motion.angle, accent);
                             visual::waveform(c, right-9.0, pill.cy(), &self.motion.bars, accent, 1.0);
@@ -1449,6 +1576,147 @@ mod tests {
         v.set_locked(false);
         v.tick(0.016, &cfg, &snap, false);
         assert!(v.osd_banner.is_none() && v.waiting.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn wechat_attention_merges_clears_and_routes_clicks() -> anyhow::Result<()> {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_LBUTTONDOWN};
+        let mut view = DynamicIslandView::new(1280)?;
+        let mut cfg = MacDeskConfig::default();
+        cfg.island.enabled = true;
+        let mut snap = AppSnapshot::default();
+        view.tick(0.016, &cfg, &snap, false);
+        snap.notifications.push(macdesk_core::state::NotificationItem {
+            id: 1, app_name: "Other".into(), ..Default::default()
+        });
+        for id in [2, 3] {
+            snap.notifications.insert(0, macdesk_core::state::NotificationItem {
+                id, app_name: "微信".into(), title: "private".into(), ..Default::default()
+            });
+            view.tick(0.016, &cfg, &snap, false);
+        }
+        assert_eq!(view.osd_banner.as_ref().unwrap().label, "微信 · 2 条通知");
+        assert!(view.waiting.is_empty());
+        let mut actions = Vec::new();
+        let x = (view.pill_rect.cx() * view.win.dpi_scale) as isize;
+        let y = (view.pill_rect.cy() * view.win.dpi_scale) as isize;
+        unsafe {
+            let _ = SendMessageW(view.win.hwnd(), WM_LBUTTONDOWN, Some(WPARAM(1)), Some(LPARAM(x | (y << 16))));
+        }
+        view.handle_events(&mut actions, &snap.media);
+        assert!(matches!(actions.as_slice(), [AppAction::OpenWechatAlert(0)]));
+        assert!(view.wechat_attention().is_none() && !view.expanded);
+        view.show_wechat(12, None, &snap);
+        snap.active_exe_path = "Weixin.exe".into();
+        snap.active_hwnd = 42;
+        snap.windows.push(macdesk_core::state::WindowInfo { hwnd: 42, pid: 99, ..Default::default() });
+        view.tick(0.016, &cfg, &snap, false);
+        assert_eq!(view.wechat_attention(), Some(12));
+        snap.windows[0].pid = 12;
+        view.tick(0.016, &cfg, &snap, false);
+        assert!(view.wechat_attention().is_none());
+        snap.active_exe_path.clear();
+        view.wechat_attention = Some((12, Instant::now() - Duration::from_secs(91)));
+        view.tick(0.016, &cfg, &snap, false);
+        assert!(view.wechat_attention().is_none());
+        cfg.notifications.island_alert = false;
+        view.wechat_flash(12, &cfg, &snap);
+        assert!(view.pending_wechat.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn wechat_alerts_prefer_toast_and_suppress_repeats() -> anyhow::Result<()> {
+        let mut view = DynamicIslandView::new(1280)?;
+        let mut cfg = MacDeskConfig::default();
+        cfg.island.enabled = true;
+        let mut snap = AppSnapshot::default();
+        view.tick(0.016, &cfg, &snap, false);
+        view.wechat_flash(123, &cfg, &snap);
+        let pending = view.pending_wechat.unwrap();
+        view.wechat_flash(123, &cfg, &snap);
+        assert_eq!(view.pending_wechat, Some(pending));
+        assert!(view.next_deadline_ms().is_some());
+        snap.notifications.push(macdesk_core::state::NotificationItem {
+            id: 11, timestamp_sec: 7, app_name: "微信".into(), body: "private".into(), ..Default::default()
+        });
+        view.tick(0.016, &cfg, &snap, false);
+        assert!(view.pending_wechat.is_none());
+        let msg = view.osd_banner.take().unwrap();
+        assert_eq!(msg.kind, BannerKind::Wechat);
+        assert!(!msg.label.contains("private"));
+        view.wechat_flash(123, &cfg, &snap);
+        view.tick(0.016, &cfg, &snap, false);
+        assert!(view.pending_wechat.is_none() && view.osd_banner.is_none());
+        snap.notifications[0].timestamp_sec += 1;
+        view.tick(0.016, &cfg, &snap, false);
+        assert_eq!(view.osd_banner.take().unwrap().kind, BannerKind::Wechat);
+        snap.notifications.clear();
+        view.pending_wechat = Some((u32::MAX, Instant::now()));
+        view.tick(0.016, &cfg, &snap, false);
+        assert_eq!(view.osd_banner.as_ref().unwrap().kind, BannerKind::Wechat);
+        assert!(snap.notifications.is_empty());
+        cfg.notifications.dnd = true;
+        view.tick(0.016, &cfg, &snap, false);
+        view.last_wechat_signal = None;
+        view.wechat_flash(123, &cfg, &snap);
+        assert!(view.osd_banner.is_none() && view.pending_wechat.is_none());
+        cfg.notifications.dnd = false;
+        snap.fullscreen_active = true;
+        view.wechat_flash(123, &cfg, &snap);
+        assert!(view.pending_wechat.is_none());
+        snap.fullscreen_active = false;
+        view.wechat_flash(123, &cfg, &snap);
+        view.set_locked(true);
+        assert!(view.pending_wechat.is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "isolated desktop, synthetic Weixin.exe or unrelated process"]
+    fn wechat_shell_flash_fixture() -> anyhow::Result<()> {
+        use macdesk_win32::windows::{spawn_desktop_window_event_hook, stop_desktop_window_event_hook, take_wechat_flash};
+        use windows::Win32::Foundation::{CloseHandle, WPARAM, LPARAM};
+        use windows::Win32::System::Threading::CreateEventW;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let mut cfg = MacDeskConfig::default();
+        cfg.island.enabled = true;
+        let mut view = DynamicIslandView::new(1280)?;
+        let snap = AppSnapshot::default();
+        view.tick(0.016, &cfg, &snap, false);
+        let expected = std::env::var("MACDESK_EXPECT_CHAT").unwrap() == "1";
+        unsafe {
+            let event = CreateEventW(None, false, false, None)?;
+            let hook = spawn_desktop_window_event_hook(event).unwrap();
+            let target = CreateWindowExW(WS_EX_NOACTIVATE, windows::core::w!("STATIC"),
+                windows::core::w!("Synthetic chat"), WS_POPUP, 0, 0, 200, 120, None, None, None, None)?;
+            let mut sink = None;
+            for _ in 0..100 {
+                if let Ok(h) = FindWindowW(windows::core::w!("MacDeskRS_ShellHookSink"), None) {
+                    sink = Some(h);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let sink = sink.unwrap();
+            let msg = RegisterWindowMessageW(windows::core::w!("SHELLHOOK"));
+            for code in [6, 0x8006] {
+                let _ = SendMessageW(sink, msg, Some(WPARAM(code)), Some(LPARAM(target.0 as isize)));
+                let signal = take_wechat_flash();
+                assert_eq!(signal.is_some(), expected && code == 0x8006);
+                if let Some(pid) = signal { view.wechat_flash(pid, &cfg, &snap); }
+                assert!(take_wechat_flash().is_none());
+            }
+            DestroyWindow(target)?;
+            stop_desktop_window_event_hook();
+            hook.join().unwrap();
+            CloseHandle(event)?;
+        }
+        std::thread::sleep(Duration::from_millis(720));
+        view.tick(0.016, &cfg, &snap, false);
+        assert_eq!(view.osd_banner.as_ref().map(|b| b.kind), expected.then_some(BannerKind::Wechat));
         Ok(())
     }
 
