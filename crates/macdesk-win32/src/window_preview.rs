@@ -29,6 +29,32 @@ pub const PREVIEW_MAX_WIDTH: u32 = 480;
 pub const PREVIEW_MAX_HEIGHT: u32 = 320;
 const CAPTUREBLT: u32 = 0x4000_0000;
 
+/// Converts a desired visible-frame width and aspect into an outer window size. `insets` are
+/// the DWM invisible resize borders `(left, top, right, bottom)`; DWM thumbnails show only the
+/// frame inside them, so sizing the outer window to the card aspect would leave black bars.
+fn reflow_outer_size(
+    desired_width: i32,
+    aspect: f32,
+    insets: (i32, i32, i32, i32),
+) -> Option<(i32, i32)> {
+    if !aspect.is_finite() || !(0.35..=5.0).contains(&aspect) {
+        return None;
+    }
+    let (left, top, right, bottom) = insets;
+    let extra_w = left.max(0) + right.max(0);
+    let extra_h = top.max(0) + bottom.max(0);
+    let mut visible_w = (desired_width - extra_w).max(320).clamp(640, 2600);
+    let mut visible_h = ((visible_w as f32) / aspect).round() as i32;
+    if visible_h > 2400 {
+        visible_h = 2400;
+        visible_w = ((visible_h as f32) * aspect).round() as i32;
+    } else if visible_h < 320 {
+        visible_h = 320;
+        visible_w = ((visible_h as f32) * aspect).round() as i32;
+    }
+    Some(((visible_w + extra_w).max(160), (visible_h + extra_h).max(120)))
+}
+
 struct Dib {
     dc: HDC,
     bitmap: windows::Win32::Graphics::Gdi::HBITMAP,
@@ -511,29 +537,54 @@ impl StageLivePreview {
                         let dpi = GetDpiForWindow(target);
                         let dpi_scale: f32 = if dpi >= 96 { dpi as f32 / 96.0 } else { 1.0 };
                         let desired_w = ((1200.0 * dpi_scale).round() as i32).max(normal_w);
-                        let width = desired_w.clamp(640, 2600);
-                        let mut height = ((width as f32) / aspect).round() as i32;
-                        let mut resized_width = width;
-                        if height > 2400 {
-                            height = 2400;
-                            resized_width = ((height as f32) * aspect).round() as i32;
-                        } else if height < 320 {
-                            height = 320;
-                            resized_width = ((height as f32) * aspect).round() as i32;
-                        }
-                        let _ = SetWindowPos(
+                        // DWM thumbnails display the visible frame, excluding invisible resize
+                        // borders. If we sized the outer window to `aspect`, the visible frame
+                        // would be slightly wider than the card and DWM would letterbox it with
+                        // black bars. Measure those insets and make the VISIBLE frame match the
+                        // card aspect exactly (falling back to zero insets when DWM can't tell).
+                        let mut window_rect = RECT::default();
+                        let mut frame_rect = RECT::default();
+                        let (inset_l, inset_t, inset_r, inset_b) = if GetWindowRect(
                             target,
-                            None,
-                            0,
-                            0,
-                            resized_width,
-                            height,
-                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
-                        resized = true;
-                        if GetWindowRect(target, &mut rect).is_err() {
-                            let _ = SetWindowPlacement(target, &original_placement);
-                            return;
+                            &mut window_rect,
+                        )
+                        .is_ok()
+                            && DwmGetWindowAttribute(
+                                target,
+                                DWMWA_EXTENDED_FRAME_BOUNDS,
+                                &mut frame_rect as *mut RECT as *mut c_void,
+                                size_of::<RECT>() as u32,
+                            )
+                            .is_ok()
+                        {
+                            (
+                                (frame_rect.left - window_rect.left).clamp(0, 32),
+                                (frame_rect.top - window_rect.top).clamp(0, 32),
+                                (window_rect.right - frame_rect.right).clamp(0, 32),
+                                (window_rect.bottom - frame_rect.bottom).clamp(0, 32),
+                            )
+                        } else {
+                            (0, 0, 0, 0)
+                        };
+                        if let Some((resized_width, height)) = reflow_outer_size(
+                            desired_w,
+                            aspect,
+                            (inset_l, inset_t, inset_r, inset_b),
+                        ) {
+                            let _ = SetWindowPos(
+                                target,
+                                None,
+                                0,
+                                0,
+                                resized_width,
+                                height,
+                                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                            resized = true;
+                            if GetWindowRect(target, &mut rect).is_err() {
+                                let _ = SetWindowPlacement(target, &original_placement);
+                                return;
+                            }
                         }
                     }
                 }
@@ -744,5 +795,18 @@ mod tests {
         assert_eq!(scaled_size(1920, 1080), Some((480, 270)));
         assert_eq!(scaled_size(300, 200), Some((300, 200)));
         assert_eq!(scaled_size(0, 200), None);
+    }
+
+    #[test]
+    fn reflow_outer_size_gives_the_visible_frame_the_card_aspect() {
+        let aspect = 16.0 / 9.0;
+        let (w, h) = reflow_outer_size(1400, aspect, (8, 7, 8, 7)).expect("reflow size");
+        let visible_w = (w - 16) as f32;
+        let visible_h = (h - 14) as f32;
+        assert!(
+            (visible_w / visible_h - aspect).abs() < 0.002,
+            "visible frame must match card aspect to avoid DWM black bars: {w}x{h}"
+        );
+        assert_eq!(reflow_outer_size(1400, f32::NAN, (0, 0, 0, 0)), None);
     }
 }
