@@ -1246,6 +1246,9 @@ pub struct StageWallView {
     auto_live_suppressed: HashSet<isize>,
     auto_live_resize_mode: bool,
     auto_live_resize_blacklist: Vec<String>,
+    /// True while the opt-in live+resize experiment forces every visible Space/Strip card into
+    /// the official real-window mount path (so toggling cards cannot resize/jump them).
+    experiment_force_all_real: bool,
     hits: Vec<(RectF, CockpitHit)>,
     card_viewports: Vec<(RectF, isize)>,
     card_headers: Vec<(RectF, isize)>,
@@ -1458,6 +1461,7 @@ impl StageWallView {
             auto_live_suppressed: HashSet::new(),
             auto_live_resize_mode: false,
             auto_live_resize_blacklist: Vec::new(),
+            experiment_force_all_real: false,
             hits: Vec::new(),
             card_viewports: Vec::new(),
             card_headers: Vec::new(),
@@ -1480,6 +1484,17 @@ impl StageWallView {
         self.auto_live_failed.clear();
         self.auto_live_suppressed.clear();
         self.dirty |= self.open;
+    }
+
+    fn release_auto_live_leases(&mut self) {
+        if self.auto_live_previews.is_empty() {
+            return;
+        }
+        let leases: Vec<_> = self.auto_live_previews.drain().map(|(_, lease)| lease).collect();
+        for lease in leases {
+            lease.release_and_wait();
+        }
+        self.dirty = true;
     }
 
     pub fn wants_preview(&self, hwnd: isize, pid: u32) -> bool {
@@ -2570,11 +2585,15 @@ impl StageWallView {
                     }
                 }
                 WindowEvent::KeyDown { vk: 0x09 } if !self.search_focused => {
-                    self.layout_mode = match self.layout_mode {
+                    let next = match self.layout_mode {
                         CockpitLayoutMode::Spatial => CockpitLayoutMode::Focus,
                         CockpitLayoutMode::Focus => CockpitLayoutMode::Strip,
                         CockpitLayoutMode::Strip => CockpitLayoutMode::Spatial,
                     };
+                    if next != self.layout_mode {
+                        self.release_auto_live_leases();
+                    }
+                    self.layout_mode = next;
                     self.strip_suppressed_hwnds.clear();
                     self.scroll_offset = 0;
                     self.focus_rail_offset = 0;
@@ -2595,6 +2614,7 @@ impl StageWallView {
                         if let Some(first) = ordered.first() {
                             let h = first.hwnd;
                             self.search_focused = false;
+                            self.release_auto_live_leases();
                             self.layout_mode = CockpitLayoutMode::Focus;
                             self.focus_rail_offset = 0;
                             self.focused_hero_hwnd = h;
@@ -2837,6 +2857,9 @@ impl StageWallView {
                                 .map(|(_, h)| *h)
                         };
                         if let Some(hwnd) = target {
+                            if self.layout_mode != CockpitLayoutMode::Focus {
+                                self.release_auto_live_leases();
+                            }
                             self.layout_mode = CockpitLayoutMode::Focus;
                             self.focus_rail_offset = 0;
                             self.focused_hero_hwnd = hwnd;
@@ -2866,6 +2889,16 @@ impl StageWallView {
                             }
                         }
                         match hit {
+                            CockpitHit::CardToggleReal(_)
+                            | CockpitHit::ToggleAllRealMode
+                            | CockpitHit::UnmountAllRealWindows
+                                if self.experiment_force_all_real =>
+                            {
+                                // The live+resize experiment already owns all visible Space/Strip
+                                // cards as real windows. Per-card unmounting here would just
+                                // resize them back to a thumbnail and immediately remount them.
+                                self.dirty = true;
+                            }
                             CockpitHit::LivePreview(hwnd, pid) => {
                                 if !snap.shell_suspended() && self.wants_preview(hwnd, pid)
                                     && self.live_preview.is_none()
@@ -2904,6 +2937,9 @@ impl StageWallView {
                                 self.dirty = true;
                             }
                             CockpitHit::SetLayout(m) => {
+                                if m != self.layout_mode {
+                                    self.release_auto_live_leases();
+                                }
                                 self.layout_mode = m;
                                 self.strip_suppressed_hwnds.clear();
                                 self.scroll_offset = 0;
@@ -3035,6 +3071,9 @@ impl StageWallView {
                                 }
                             }
                             CockpitHit::CardFocusHero(h) => {
+                                if self.layout_mode != CockpitLayoutMode::Focus {
+                                    self.release_auto_live_leases();
+                                }
                                 self.layout_mode = CockpitLayoutMode::Focus;
                                 self.strip_suppressed_hwnds.clear();
                                 self.focus_rail_offset = 0;
@@ -3076,6 +3115,7 @@ impl StageWallView {
                                             && self.mounted_rects.contains_key(&h)
                                         {
                                             self.restore_single_real_window(h);
+                                            self.release_auto_live_leases();
                                             self.layout_mode = CockpitLayoutMode::Spatial;
                                         } else {
                                             self.focused_hero_hwnd = h;
@@ -3099,6 +3139,9 @@ impl StageWallView {
                                 self.dirty = true;
                             }
                             CockpitHit::CardSelectViewport(h) => {
+                                if self.experiment_force_all_real {
+                                    self.auto_live_suppressed.remove(&h);
+                                }
                                 if self.native_paths.contains_key(&h) {
                                     self.request_close(actions);
                                     actions.push(AppAction::FocusWindow(h));
@@ -3595,8 +3638,29 @@ impl StageWallView {
         };
 
         // Determine desired real-window set for this frame (skipping UIPI-elevated fallbacks & synthetic tray sentinels)
+        let force_all_real = cfg.stage_wall.experimental_live_minimized
+            && cfg.stage_wall.experimental_live_resize
+            && matches!(
+                self.layout_mode,
+                CockpitLayoutMode::Spatial | CockpitLayoutMode::Strip
+            );
+        self.experiment_force_all_real = force_all_real;
         let mut desired_real_ids: HashSet<isize> = HashSet::new();
-        match self.layout_mode {
+        if force_all_real {
+            for win in &visible {
+                if win.hwnd > 0
+                    && !self.uipi_fallback_hwnds.contains(&win.hwnd)
+                    && !self.auto_live_suppressed.contains(&win.hwnd)
+                    && !resize_blacklist_matches(
+                        win,
+                        &cfg.stage_wall.experimental_live_resize_blacklist,
+                    )
+                {
+                    desired_real_ids.insert(win.hwnd);
+                }
+            }
+        } else {
+            match self.layout_mode {
             CockpitLayoutMode::Spatial => {
                 if self.all_real_spatial {
                     for win in &visible {
@@ -3632,6 +3696,7 @@ impl StageWallView {
                     }
                 }
             }
+            }
         }
         self.native_paths = visible.iter().filter(|window| {
             macdesk_core::compatibility::native_compatibility_app(&cfg.compatibility, &window.exe_path)
@@ -3639,17 +3704,20 @@ impl StageWallView {
         // Even in Focus mode, wait for the client to show its own input-ready window.
         desired_real_ids.retain(|hwnd| {
             !self.native_paths.contains_key(hwnd)
-                && (self.pending_activate_hwnd == Some(*hwnd)
+                && (force_all_real
+                    || self.pending_activate_hwnd == Some(*hwnd)
                     || self.original_snapshots.contains_key(hwnd)
                     || (!visible.iter().any(|w| w.hwnd == *hwnd && w.minimized)
                         && !self.live_preview.as_ref().is_some_and(|live| live.hwnd == *hwnd)))
         });
         let all_real_active = !desired_real_ids.is_empty()
-            && (self.all_real_spatial
+            && (force_all_real
+                || self.all_real_spatial
                 || self.layout_mode == CockpitLayoutMode::Strip
                 || (self.layout_mode == CockpitLayoutMode::Focus && !visible.is_empty()));
 
         let layout_mode = self.layout_mode;
+        let experiment_force_all_real = self.experiment_force_all_real;
         let theme_mode = self.theme_mode;
         let agent_only = self.agent_only;
         let search_query = self.search_query.clone();
@@ -3693,6 +3761,11 @@ impl StageWallView {
             self.auto_live_previews.clear();
             self.auto_live_failed.clear();
         }
+        if force_all_real && !self.auto_live_previews.is_empty() {
+            // Switching into the auto-all-real path: finish any Focus-mode leases first so the
+            // real-window mount snapshots the true original placement, not a leased restore.
+            self.release_auto_live_leases();
+        }
         if experimental_live {
             for (idx, win) in visible.iter().enumerate() {
                 let hwnd = win.hwnd;
@@ -3706,6 +3779,7 @@ impl StageWallView {
                     && !self.live_preview.as_ref().is_some_and(|live| live.hwnd == hwnd)
                     && !self.native_paths.contains_key(&hwnd)
                     && !self.uipi_fallback_hwnds.contains(&hwnd)
+                    && !desired_real_ids.contains(&hwnd)
                 {
                     let resize_aspect = if cfg.stage_wall.experimental_live_resize
                         && !resize_blacklist_matches(
@@ -4234,7 +4308,9 @@ impl StageWallView {
                 if all_real_active { pal.gold } else { pal.pill_rim },
                 1.0,
             );
-            let real_lbl = if real_cnt > 0 {
+            let real_lbl = if experiment_force_all_real {
+                format!("● 自动全真窗 ({real_cnt})")
+            } else if real_cnt > 0 {
                 format!("● 真窗互动中 ({real_cnt})")
             } else {
                 "开启全真窗互动".into()
@@ -4247,7 +4323,9 @@ impl StageWallView {
                 if real_cnt > 0 { pal.gold } else { pal.text },
                 TextAlign::Center,
             );
-            hits.push((all_real_r, CockpitHit::ToggleAllRealMode));
+            if !experiment_force_all_real {
+                hits.push((all_real_r, CockpitHit::ToggleAllRealMode));
+            }
 
             let search_r = RectF::new(all_real_r.right() + 10.0, sub_y, 200.0, sub_h);
             c.fill_rounded_rect(search_r, 14.0, pal.pill_bg);
@@ -6547,7 +6625,7 @@ mod tests {
 
         let gpu = GpuDevice::new_with_mode(macdesk_gfx::device::RendererMode::Warp)?;
         let mut cfg = MacDeskConfig::default();
-        cfg.stage_wall.default_mode = "spatial".into();
+        cfg.stage_wall.default_mode = "focus".into();
         cfg.dock.minimized_preview = true;
         let mut wall = StageWallView::new(1280, 720)?;
         let mut actions = Vec::new();
@@ -6696,6 +6774,36 @@ mod tests {
         );
         wall.close();
         pump(450);
+
+        // With both experimental switches on, Space and Strip automatically use the existing
+        // all-real-window mount path (including minimized windows), so a card click can never
+        // change geometry. Closing restores the original minimized placements.
+        cfg.stage_wall.experimental_live_resize_blacklist.clear();
+        for mode in ["spatial", "strip"] {
+            cfg.stage_wall.default_mode = mode.into();
+            wall.open_with_config(&cfg);
+            for _ in 0..10 {
+                wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
+                pump(90);
+            }
+            assert!(wall.experiment_force_all_real);
+            assert!(
+                wall.mounted_rects.len() == 2,
+                "{mode}: all visible cards must auto-mount as real windows in the experiment"
+            );
+            assert!(
+                wall.auto_live_previews.is_empty(),
+                "{mode}: the all-real path must not race background preview leases"
+            );
+            wall.close();
+            pump(450);
+            assert!(
+                is_window_minimized(id_a) && is_window_minimized(id_b),
+                "{mode}: closing must restore both windows to minimized"
+            );
+            assert_eq!(window_restore_rect(id_a), Some(original_a));
+            assert_eq!(window_restore_rect(id_b), Some(original_b));
+        }
         unsafe {
             let _ = DestroyWindow(a);
             let _ = DestroyWindow(b);

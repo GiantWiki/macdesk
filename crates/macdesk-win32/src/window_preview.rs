@@ -456,6 +456,14 @@ impl StageLivePreview {
         let _ = self.control.send(());
     }
 
+    /// Drops the lease and waits for the worker thread to finish its restore/minimize path.
+    /// Used only on an explicit layout switch so a subsequent real-window mount cannot race
+    /// the background restore.
+    pub fn release_and_wait(self) {
+        drop(self.control);
+        let _ = self.thread.join();
+    }
+
     pub fn start(cover: isize, hwnd: isize, pid: u32) -> Option<Self> {
         Self::start_with_aspect(cover, hwnd, pid, None)
     }
