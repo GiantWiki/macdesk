@@ -75,31 +75,30 @@ fn fit_stage_preview_rect(vp: RectF, source_w: f32, source_h: f32) -> Option<Rec
     ))
 }
 
-/// Case-insensitive process-name or executable-path match against the experimental reflow
-/// blacklist. Entries may be bare executable names (`discord.exe`) or full/relative paths with
-/// separators; blank entries are ignored.
-fn resize_blacklist_matches(win: &WindowInfo, blacklist: &[String]) -> bool {
-    if blacklist.is_empty() || win.exe_path.trim().is_empty() {
+/// Case-insensitive single-entry match against an executable path. Entries may be bare
+/// process names (`discord.exe`) or full/relative paths with separators; blanks never match.
+pub(crate) fn resize_blacklist_entry_matches_exe(exe_path: &str, entry: &str) -> bool {
+    let raw = exe_path.trim();
+    let rule = entry.trim().replace('/', "\\").to_ascii_lowercase();
+    if raw.is_empty() || rule.is_empty() {
         return false;
     }
-    let exe = win
-        .exe_path
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let full = win.exe_path.replace('/', "\\").to_ascii_lowercase();
-    blacklist.iter().any(|entry| {
-        let rule = entry.trim().replace('/', "\\").to_ascii_lowercase();
-        if rule.is_empty() {
-            false
-        } else if rule.contains('\\') {
-            full == rule || full.ends_with(&format!("\\{rule}"))
-        } else {
-            exe == rule
-        }
-    })
+    let full = raw.replace('/', "\\").to_ascii_lowercase();
+    let exe = full.rsplit('\\').next().unwrap_or("");
+    if rule.contains('\\') {
+        full == rule || full.ends_with(&format!("\\{rule}"))
+    } else {
+        exe == rule
+    }
+}
+
+/// Case-insensitive process-name or executable-path match against the experimental reflow
+/// blacklist.
+fn resize_blacklist_matches(win: &WindowInfo, blacklist: &[String]) -> bool {
+    !win.exe_path.trim().is_empty()
+        && blacklist
+            .iter()
+            .any(|entry| resize_blacklist_entry_matches_exe(&win.exe_path, entry))
 }
 
 #[derive(Clone)]
@@ -6572,6 +6571,14 @@ mod tests {
         let b = make_fixture(w!("Stage live B"), 520)?;
         let (id_a, id_b) = (a.0 as isize, b.0 as isize);
         let pid = std::process::id();
+        // Exercise the common "maximized, then minimized" case too: Windows restores it
+        // zoomed, so the experimental lease must normalize it non-activating before reflow.
+        let normal_b_before = window_restore_rect(id_b).expect("fixture B normal rect");
+        unsafe {
+            let _ = ShowWindow(b, SW_SHOWMAXIMIZED);
+        }
+        pump(80);
+        assert!(unsafe { IsZoomed(b).as_bool() });
         for h in [a, b] {
             unsafe {
                 let _ = ShowWindow(h, SW_SHOWMINNOACTIVE);
@@ -6581,6 +6588,7 @@ mod tests {
         assert!(is_window_minimized(id_a) && is_window_minimized(id_b));
         let original_a = window_restore_rect(id_a).expect("restore rect A");
         let original_b = window_restore_rect(id_b).expect("restore rect B");
+        assert_eq!(original_b, normal_b_before);
 
         let mut snap = AppSnapshot::default();
         for (hwnd, title) in [(id_a, "Stage live A"), (id_b, "Stage live B")] {
@@ -6641,6 +6649,14 @@ mod tests {
             rect_a.right - rect_a.left != original_a.width(),
             "experimental resize should temporarily change the restored browser width"
         );
+        let mut rect_max_fixture = RECT::default();
+        unsafe {
+            GetWindowRect(b, &mut rect_max_fixture)?;
+        }
+        assert!(
+            rect_max_fixture.right - rect_max_fixture.left != original_b.width(),
+            "maximized-then-minimized fixture must normalize and reflow instead of staying zoomed"
+        );
         wall.close();
         pump(450);
         assert!(is_window_minimized(id_a) && is_window_minimized(id_b));
@@ -6662,6 +6678,15 @@ mod tests {
             rect_b.right - rect_b.left,
             original_a.width(),
             "blacklisted executable must keep its original width"
+        );
+        let mut rect_max_blacklisted = RECT::default();
+        unsafe {
+            GetWindowRect(b, &mut rect_max_blacklisted)?;
+        }
+        assert_eq!(
+            rect_max_blacklisted.right - rect_max_blacklisted.left,
+            original_b.width(),
+            "blacklisted maximized-then-minimized fixture may normalize but must not reflow"
         );
         wall.close();
         pump(450);

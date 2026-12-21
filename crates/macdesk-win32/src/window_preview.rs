@@ -522,11 +522,32 @@ impl StageLivePreview {
                     GetWindowPlacement(target, &mut original_placement).is_ok();
                 // Cross-process ShowWindow may block. Never wait on the UI thread.
                 let _ = ShowWindow(target, SW_SHOWNOACTIVATE);
+                // A window minimized while maximized comes back zoomed after
+                // SW_SHOWNOACTIVATE. Normalize it through its saved placement without
+                // activation so the thumbnail shows the restore-size content the card was
+                // designed around (and so experimental reflow can size it at all).
+                let mut restore_original_on_release = false;
+                if has_original_placement && IsZoomed(target).as_bool() {
+                    let mut normal_show = original_placement;
+                    normal_show.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+                    normal_show.flags.0 = 0;
+                    if SetWindowPlacement(target, &normal_show).is_ok() {
+                        restore_original_on_release = true;
+                        for _ in 0..12 {
+                            if !IsZoomed(target).as_bool() && !IsIconic(target).as_bool() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                }
                 let mut rect = RECT::default();
                 if GetWindowRect(target, &mut rect).is_err() {
+                    if restore_original_on_release && has_original_placement {
+                        let _ = SetWindowPlacement(target, &original_placement);
+                    }
                     return;
                 }
-                let mut resized = false;
                 if let Some(aspect) = resize_aspect {
                     if aspect.is_finite()
                         && (0.35..=5.0).contains(&aspect)
@@ -580,7 +601,7 @@ impl StageLivePreview {
                                 height,
                                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
                             );
-                            resized = true;
+                            restore_original_on_release = true;
                             if GetWindowRect(target, &mut rect).is_err() {
                                 let _ = SetWindowPlacement(target, &original_placement);
                                 return;
@@ -589,7 +610,7 @@ impl StageLivePreview {
                     }
                 }
                 let Some(expected_restore) = crate::windows::window_restore_rect(hwnd) else {
-                    if resized && has_original_placement {
+                    if restore_original_on_release && has_original_placement {
                         let _ = SetWindowPlacement(target, &original_placement);
                     }
                     return;
@@ -623,7 +644,7 @@ impl StageLivePreview {
                     && crate::windows::window_restore_rect(hwnd) == Some(expected_restore)
                     && !crate::windows::is_window_foreground(hwnd)
                 {
-                    if resized && has_original_placement {
+                    if restore_original_on_release && has_original_placement {
                         let _ = SetWindowPlacement(target, &original_placement);
                     } else {
                         let _ = ShowWindow(target, SW_SHOWMINNOACTIVE);
@@ -639,7 +660,6 @@ fn covered_source(
 ) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TOPMOST, WS_EX_TOOLWINDOW,
-        WPF_RESTORETOMAXIMIZED,
     };
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -665,7 +685,6 @@ fn covered_source(
             && GetWindowLongPtrW(target, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize == 0
             && DwmGetWindowAttribute(target, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut c_void, 4).is_ok()
             && cloaked == 0 && GetWindowPlacement(target, &mut placement).is_ok()
-            && placement.flags.0 & WPF_RESTORETOMAXIMIZED.0 == 0
             && GetWindowRect(wall, &mut bounds).is_ok()
             && original.left.saturating_add(dx) >= bounds.left && original.top.saturating_add(dy) >= bounds.top
             && original.right.saturating_add(dx) <= bounds.right && original.bottom.saturating_add(dy) <= bounds.bottom

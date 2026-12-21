@@ -19,7 +19,6 @@ use std::path::Path;
 enum SettingHit {
     Tab(usize),
     FocusSearch,
-    FocusResizeBlacklist,
     ClearSearch,
     DisplayBarTab(bool),
     DockMetersTab(bool),
@@ -27,26 +26,13 @@ enum SettingHit {
     Minimize,
     ToggleMaximize,
     Toggle(&'static str),
+    ToggleResizeBlacklist(String),
+    ClearResizeBlacklist,
     Choice(&'static str, String),
     RecordHotkey(HotkeySlot),
     EditHotkey(HotkeyEdit),
     ResetHotkeys,
     Action(AppAction),
-}
-
-fn parse_resize_blacklist(input: &str) -> Vec<String> {
-    let mut parsed: Vec<String> = Vec::new();
-    for part in input.split(|ch: char| matches!(ch, ',' | ';' | '\n')) {
-        let entry = part.trim();
-        if !entry.is_empty()
-            && !parsed
-                .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(entry))
-        {
-            parsed.push(entry.to_string());
-        }
-    }
-    parsed
 }
 
 struct SliderHit {
@@ -119,9 +105,6 @@ pub struct SettingsView {
     search_preedit: String,
     search_selected: usize,
     search_focused: bool,
-    resize_blacklist_input: String,
-    resize_blacklist_preedit: String,
-    resize_blacklist_focused: bool,
     hover_pos: Option<(f32, f32)>,
     last_hover_sig: Option<(usize, bool)>,
     pub dirty: bool,
@@ -230,9 +213,6 @@ impl SettingsView {
             search_preedit: String::new(),
             search_selected: 0,
             search_focused: false,
-            resize_blacklist_input: String::new(),
-            resize_blacklist_preedit: String::new(),
-            resize_blacklist_focused: false,
             hover_pos: None,
             last_hover_sig: None,
             dirty: false,
@@ -250,8 +230,6 @@ impl SettingsView {
         self.search_preedit.clear();
         self.search_selected = 0;
         self.search_focused = false;
-        self.resize_blacklist_preedit.clear();
-        self.resize_blacklist_focused = false;
         self.open = true;
         self.minimized = false;
         self.needs_front = true;
@@ -264,26 +242,6 @@ impl SettingsView {
     pub fn open_dock_meters(&mut self) {
         self.open_tab(2);
         self.dock_meters_tab = true;
-    }
-
-    /// Parses and applies the inline reflow-blacklist editor. Called by Enter or when focus
-    /// leaves the field, so typing partial process names never churns live preview leases.
-    fn commit_resize_blacklist(
-        &mut self,
-        cfg: &mut MacDeskConfig,
-        actions: &mut Vec<AppAction>,
-    ) {
-        if !self.resize_blacklist_focused {
-            return;
-        }
-        self.resize_blacklist_focused = false;
-        self.resize_blacklist_preedit.clear();
-        let parsed = parse_resize_blacklist(&self.resize_blacklist_input);
-        if cfg.stage_wall.experimental_live_resize_blacklist != parsed {
-            cfg.stage_wall.experimental_live_resize_blacklist = parsed;
-            actions.push(AppAction::SaveConfig);
-        }
-        self.dirty = true;
     }
 
     fn stop_recording(&mut self) {
@@ -438,12 +396,10 @@ impl SettingsView {
         for ev in self.win.drain_events() {
             match ev {
                 WindowEvent::CloseRequested => {
-                    self.commit_resize_blacklist(cfg, actions);
                     self.close();
                 }
                 WindowEvent::Deactivated => {
                     self.stop_recording();
-                    self.commit_resize_blacklist(cfg, actions);
                 }
                 WindowEvent::DisplayChanged => self.fit_monitor(false),
                 WindowEvent::KeyDown { vk } => {
@@ -514,20 +470,6 @@ impl SettingsView {
                             }
                             _ => {}
                         }
-                    } else if self.resize_blacklist_focused {
-                        match vk {
-                            0x08 => {
-                                self.resize_blacklist_input.pop();
-                                self.dirty = true;
-                            }
-                            0x0D => self.commit_resize_blacklist(cfg, actions),
-                            0x1B => {
-                                self.resize_blacklist_focused = false;
-                                self.resize_blacklist_preedit.clear();
-                                self.dirty = true;
-                            }
-                            _ => {}
-                        }
                     } else if vk == 0x1B {
                         self.close();
                     } else if vk == 0x4B {
@@ -547,14 +489,6 @@ impl SettingsView {
                     self.search_selected = 0;
                     self.dirty = true;
                 }
-                WindowEvent::Char { ch }
-                    if self.resize_blacklist_focused && !ch.is_control() =>
-                {
-                    if self.resize_blacklist_input.chars().count() < 512 {
-                        self.resize_blacklist_input.push(ch);
-                    }
-                    self.dirty = true;
-                }
                 WindowEvent::ImePreedit(pre) if self.search_focused => {
                     if self.search_preedit != pre {
                         self.search_preedit = pre;
@@ -570,22 +504,6 @@ impl SettingsView {
                             break;
                         }
                         self.search_query.push(ch);
-                    }
-                    self.dirty = true;
-                }
-                WindowEvent::ImePreedit(pre) if self.resize_blacklist_focused => {
-                    if self.resize_blacklist_preedit != pre {
-                        self.resize_blacklist_preedit = pre;
-                        self.dirty = true;
-                    }
-                }
-                WindowEvent::ImeCommit(committed) if self.resize_blacklist_focused => {
-                    self.resize_blacklist_preedit.clear();
-                    for ch in committed.chars().filter(|ch| !ch.is_control()) {
-                        if self.resize_blacklist_input.chars().count() >= 512 {
-                            break;
-                        }
-                        self.resize_blacklist_input.push(ch);
                     }
                     self.dirty = true;
                 }
@@ -850,11 +768,6 @@ impl SettingsView {
                                 })
                         })
                         .map(|(_, (_, hit))| hit.clone());
-                    let focus_blacklist_hit =
-                        matches!(&hit, Some(SettingHit::FocusResizeBlacklist));
-                    if self.resize_blacklist_focused && !focus_blacklist_hit {
-                        self.commit_resize_blacklist(cfg, actions);
-                    }
                     if let Some(hit) = hit {
                         match hit {
                             SettingHit::Tab(idx) => {
@@ -877,20 +790,37 @@ impl SettingsView {
                                 self.win.focus_for_typing();
                                 self.dirty = true;
                             }
-                            SettingHit::FocusResizeBlacklist => {
-                                self.search_query.clear();
-                                self.search_preedit.clear();
-                                self.search_selected = 0;
-                                self.search_focused = false;
-                                if !self.resize_blacklist_focused {
-                                    self.resize_blacklist_input = cfg
-                                        .stage_wall
-                                        .experimental_live_resize_blacklist
-                                        .join(", ");
-                                    self.resize_blacklist_preedit.clear();
+                            SettingHit::ToggleResizeBlacklist(exe_path) => {
+                                self.stop_recording();
+                                let list = &mut cfg
+                                    .stage_wall
+                                    .experimental_live_resize_blacklist;
+                                let already = list.iter().any(|entry| {
+                                    super::stage_wall::resize_blacklist_entry_matches_exe(
+                                        &exe_path, entry,
+                                    )
+                                });
+                                if already {
+                                    list.retain(|entry| {
+                                        !super::stage_wall::resize_blacklist_entry_matches_exe(
+                                            &exe_path, entry,
+                                        )
+                                    });
+                                } else if let Some(name) = std::path::Path::new(&exe_path)
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                {
+                                    list.push(name.to_string());
                                 }
-                                self.resize_blacklist_focused = true;
-                                self.win.focus_for_typing();
+                                actions.push(AppAction::SaveConfig);
+                                self.dirty = true;
+                            }
+                            SettingHit::ClearResizeBlacklist => {
+                                self.stop_recording();
+                                cfg.stage_wall
+                                    .experimental_live_resize_blacklist
+                                    .clear();
+                                actions.push(AppAction::SaveConfig);
                                 self.dirty = true;
                             }
                             SettingHit::ClearSearch => {
@@ -1279,13 +1209,6 @@ impl SettingsView {
         let search_preedit = self.search_preedit.clone();
         let search_selected = self.search_selected;
         let search_focused = self.search_focused;
-        let resize_blacklist_focused = self.resize_blacklist_focused;
-        let resize_blacklist_text = if resize_blacklist_focused {
-            self.resize_blacklist_input.clone()
-        } else {
-            cfg.stage_wall.experimental_live_resize_blacklist.join(", ")
-        };
-        let resize_blacklist_preedit = self.resize_blacklist_preedit.clone();
         let mut wall_max_scroll = 0.0f32;
         let mut log_max_scroll = 0.0f32;
         let mut hits = Vec::new();
@@ -2892,69 +2815,157 @@ impl SettingsView {
                         cfg.stage_wall.experimental_live_resize,
                         "stageWall.experimentalLiveResize",
                     );
-                    let blacklist_card =
-                        RectF::new(fb.content.x, fb.row_y, fb.content.w, 66.0);
+                    let mut live_apps: Vec<(String, String)> = Vec::new();
+                    for win in &snap.windows {
+                        let path = win.exe_path.trim();
+                        if path.is_empty()
+                            || live_apps
+                                .iter()
+                                .any(|(existing, _)| existing.eq_ignore_ascii_case(path))
+                        {
+                            continue;
+                        }
+                        let label = if win.app_name.trim().is_empty() {
+                            std::path::Path::new(path)
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or(path)
+                                .to_string()
+                        } else {
+                            win.app_name.trim().to_string()
+                        };
+                        live_apps.push((path.to_string(), label));
+                    }
+                    live_apps.sort_by(|a, b| {
+                        a.1.to_ascii_lowercase()
+                            .cmp(&b.1.to_ascii_lowercase())
+                            .then_with(|| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()))
+                    });
+                    let blacklist_rows = live_apps.len().max(1) as f32;
+                    let blacklist_card = RectF::new(
+                        fb.content.x,
+                        fb.row_y,
+                        fb.content.w,
+                        50.0 + blacklist_rows * 38.0 + 8.0,
+                    );
                     draw_settings_card(c, blacklist_card, 14.0, theme, 1.0);
                     c.draw_text(
-                        "重排黑名单（逗号分隔 exe 名或完整路径）",
+                        "重排黑名单（点击当前打开的应用切换）",
                         RectF::new(
                             blacklist_card.x + 16.0,
-                            blacklist_card.y + 7.0,
-                            blacklist_card.w - 32.0,
-                            18.0,
+                            blacklist_card.y + 9.0,
+                            blacklist_card.w - 110.0,
+                            20.0,
                         ),
-                        12.2,
+                        12.5,
                         TextWeight::SemiBold,
                         theme.text,
                         TextAlign::Left,
                     );
-                    let blacklist_rect = RectF::new(
-                        blacklist_card.x + 16.0,
-                        blacklist_card.y + 30.0,
-                        blacklist_card.w - 32.0,
-                        27.0,
-                    );
-                    c.fill_rounded_rect(
-                        blacklist_rect,
-                        10.0,
-                        if resize_blacklist_focused {
-                            theme.accent.with_alpha(0.18)
-                        } else {
-                            theme.text.with_alpha(0.06)
-                        },
-                    );
-                    c.stroke_rounded_rect(
-                        blacklist_rect.inset(0.5, 0.5),
-                        10.0,
-                        if resize_blacklist_focused {
-                            theme.accent.with_alpha(0.75)
-                        } else {
-                            theme.text.with_alpha(0.15)
-                        },
-                        0.8,
-                    );
-                    ime_anchor = c.draw_editable_text(
-                        &resize_blacklist_text,
-                        &resize_blacklist_preedit,
-                        "例如 discord.exe, chrome.exe（留空=全部允许重排）",
-                        RectF::new(
-                            blacklist_rect.x + 10.0,
-                            blacklist_rect.y,
-                            blacklist_rect.w - 20.0,
-                            blacklist_rect.h,
-                        ),
-                        11.0,
-                        TextWeight::Medium,
-                        theme.text,
-                        theme.text_muted,
-                        theme.accent,
-                        resize_blacklist_focused,
-                        false,
-                        true,
-                        false,
-                    );
-                    fb.hits.push((blacklist_rect, SettingHit::FocusResizeBlacklist));
-                    fb.row_y += 72.0;
+                    if !cfg.stage_wall.experimental_live_resize_blacklist.is_empty() {
+                        let clear_btn = RectF::new(
+                            blacklist_card.right() - 76.0,
+                            blacklist_card.y + 7.0,
+                            58.0,
+                            24.0,
+                        );
+                        draw_pill_button(
+                            c,
+                            clear_btn,
+                            "清空",
+                            false,
+                            hover_pos.is_some_and(|(x, y)| clear_btn.contains(x, y)),
+                            theme,
+                        );
+                        fb.hits.push((clear_btn, SettingHit::ClearResizeBlacklist));
+                    }
+                    let mut blacklist_y = blacklist_card.y + 42.0;
+                    if live_apps.is_empty() {
+                        c.draw_text(
+                            "当前没有可选的打开应用",
+                            RectF::new(
+                                blacklist_card.x + 16.0,
+                                blacklist_y,
+                                blacklist_card.w - 32.0,
+                                30.0,
+                            ),
+                            11.0,
+                            TextWeight::Normal,
+                            theme.text_muted,
+                            TextAlign::Left,
+                        );
+                    }
+                    for (exe_path, label) in &live_apps {
+                        let blocked = cfg
+                            .stage_wall
+                            .experimental_live_resize_blacklist
+                            .iter()
+                            .any(|entry| {
+                                super::stage_wall::resize_blacklist_entry_matches_exe(
+                                    exe_path, entry,
+                                )
+                            });
+                        let row = RectF::new(
+                            blacklist_card.x + 12.0,
+                            blacklist_y,
+                            blacklist_card.w - 24.0,
+                            34.0,
+                        );
+                        let row_hover = hover_pos.is_some_and(|(x, y)| row.contains(x, y));
+                        c.fill_rounded_rect(
+                            row,
+                            10.0,
+                            if blocked {
+                                theme.danger.with_alpha(0.14)
+                            } else if row_hover {
+                                theme.accent.with_alpha(0.14)
+                            } else {
+                                theme.text.with_alpha(0.045)
+                            },
+                        );
+                        c.stroke_rounded_rect(
+                            row.inset(0.5, 0.5),
+                            10.0,
+                            if blocked {
+                                theme.danger.with_alpha(0.42)
+                            } else {
+                                theme.text.with_alpha(0.09)
+                            },
+                            0.8,
+                        );
+                        let exe_name = std::path::Path::new(exe_path)
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or(exe_path);
+                        c.draw_text_ex(
+                            &format!("{label}  ·  {exe_name}"),
+                            RectF::new(row.x + 12.0, row.y, row.w - 212.0, row.h),
+                            11.6,
+                            TextWeight::Medium,
+                            theme.text,
+                            TextAlign::Left,
+                            false,
+                            true,
+                        );
+                        c.draw_text(
+                            if blocked {
+                                "已屏蔽 · 点击允许重排"
+                            } else {
+                                "允许重排 · 点击屏蔽"
+                            },
+                            RectF::new(row.right() - 204.0, row.y, 192.0, row.h),
+                            10.4,
+                            TextWeight::SemiBold,
+                            if blocked { theme.danger } else { theme.text_muted },
+                            TextAlign::Right,
+                        );
+                        fb.hits.push((
+                            row,
+                            SettingHit::ToggleResizeBlacklist(exe_path.clone()),
+                        ));
+                        blacklist_y += 38.0;
+                    }
+                    fb.row_y = blacklist_card.bottom() + 10.0;
                     for slot in &stage_screens {
                         let monitor = slot.rect;
                         fb.add_action(
@@ -4001,15 +4012,6 @@ mod tests {
         // Dragging past either end clamps instead of overshooting or springing back.
         assert_eq!(SettingsView::quick_scroll_from_drag(track, grab, 0.0, max_scroll), 0.0);
         assert_eq!(SettingsView::quick_scroll_from_drag(track, grab, 2000.0, max_scroll), max_scroll);
-    }
-
-    #[test]
-    fn resize_blacklist_editor_accepts_commas_semicolons_newlines_and_dedupes() {
-        assert_eq!(
-            parse_resize_blacklist(" discord.exe , CHROME.EXE ;\nDISCORD.EXE\n C:\\Apps\\Code.exe "),
-            vec!["discord.exe", "CHROME.EXE", "C:\\Apps\\Code.exe"]
-        );
-        assert!(parse_resize_blacklist(" , ; \n ").is_empty());
     }
 
 }
