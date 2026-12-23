@@ -1,6 +1,7 @@
 use crate::util::hwnd_from_isize;
 use macdesk_core::dock_metrics::ScreenRect;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, RECT, SIZE};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail,
@@ -10,7 +11,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThumbSlot {
     pub src_hwnd: isize,
     pub dst_rect: ScreenRect,
@@ -18,17 +19,61 @@ pub struct ThumbSlot {
     pub src_crop: Option<(f32, f32, f32, f32)>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
+struct SourceGeometry {
+    source_size: Option<SIZE>,
+    /// Outer `None` = not queried yet for this cache entry; inner `None` = window had no
+    /// usable extended frame (minimized or DWM query failed), so use the full source.
+    visible_frame: Option<Option<RECT>>,
+    at: Instant,
+}
+
+#[derive(Debug, Clone)]
 struct CachedThumb {
     handle: isize,
     last_dst: Option<(i32, i32, i32, i32)>,
     last_src: Option<(i32, i32, i32, i32)>,
+    /// `DwmQueryThumbnailSourceSize` + `visible_frame_source_rect` cross-process geometry.
+    /// Cached per live thumbnail so moving/resizing slots does not repeat those queries.
+    geometry: Option<SourceGeometry>,
 }
 
 /// Hardware-composited DWM live window thumbnail manager for Dock hover previews & Stage Wall Cockpit.
 #[derive(Default)]
 pub struct DwmThumbManager {
     thumbs: HashMap<isize, CachedThumb>, // src_hwnd -> CachedThumb
+    /// Last fully-applied slot batch. Hover-only stage repaints re-enter with identical
+    /// geometry; skip the cross-process DWM queries for a short window instead of
+    /// re-querying every thumbnail at pointer-move cadence (measured ~0.7 ms per 8 slots).
+    last_sync: Option<(isize, Vec<ThumbSlot>, Instant)>,
+}
+
+/// While a stage repaint stream is running (hover/drag), identical slots are re-synced
+/// at most twice per second so source-size changes still self-heal quickly.
+const SYNC_DEDUP_WINDOW: Duration = Duration::from_millis(500);
+/// Source-size/border geometry is independent of the destination rectangle and crop. Keep it
+/// briefly while slots move every frame; it expires quickly so window resizes still self-heal.
+const SOURCE_GEOMETRY_TTL: Duration = Duration::from_millis(500);
+
+fn sync_is_fresh(
+    last: Option<&(isize, Vec<ThumbSlot>, Instant)>,
+    dest_hwnd: isize,
+    slots: &[ThumbSlot],
+    now: Instant,
+) -> bool {
+    last.is_some_and(|(dest, previous, at)| {
+        *dest == dest_hwnd
+            && previous.as_slice() == slots
+            && now.saturating_duration_since(*at) < SYNC_DEDUP_WINDOW
+    })
+}
+
+fn source_geometry_fresh(
+    geometry: Option<&SourceGeometry>,
+    now: Instant,
+    ttl: Duration,
+) -> bool {
+    geometry.is_some_and(|g| now.saturating_duration_since(g.at) < ttl)
 }
 
 impl DwmThumbManager {
@@ -37,6 +82,7 @@ impl DwmThumbManager {
     }
 
     pub fn clear(&mut self) {
+        self.last_sync = None;
         unsafe {
             for (_, entry) in self.thumbs.drain() {
                 let _ = DwmUnregisterThumbnail(entry.handle);
@@ -57,8 +103,13 @@ impl DwmThumbManager {
     }
 
     pub fn sync_slots_ex(&mut self, dest_hwnd: isize, slots: &[ThumbSlot]) {
+        let now = Instant::now();
+        if sync_is_fresh(self.last_sync.as_ref(), dest_hwnd, slots, now) {
+            return;
+        }
         let dest = hwnd_from_isize(dest_hwnd);
         let live: std::collections::HashSet<isize> = slots.iter().map(|s| s.src_hwnd).collect();
+        let mut all_ok = true;
 
         self.thumbs.retain(|src, entry| {
             if !live.contains(src) {
@@ -80,14 +131,25 @@ impl DwmThumbManager {
                             handle: h,
                             last_dst: None,
                             last_src: None,
+                            geometry: None,
                         }),
-                        Err(_) => continue,
+                        Err(_) => {
+                            all_ok = false;
+                            continue;
+                        }
                     }
                 },
             };
             let th = entry.handle;
 
-            let src_size = unsafe { DwmQueryThumbnailSourceSize(th).ok() };
+            if !source_geometry_fresh(entry.geometry.as_ref(), now, SOURCE_GEOMETRY_TTL) {
+                entry.geometry = Some(SourceGeometry {
+                    source_size: unsafe { DwmQueryThumbnailSourceSize(th).ok() },
+                    visible_frame: None,
+                    at: now,
+                });
+            }
+            let src_size = entry.geometry.as_ref().and_then(|g| g.source_size);
             let (rc_src, use_src, fitted) = if let (Some(crop), Some(sz)) = (slot.src_crop, src_size)
             {
                 if sz.cx > 20 && sz.cy > 20 {
@@ -105,7 +167,17 @@ impl DwmThumbManager {
                 }
             } else if let Some(sz) = src_size {
                 if sz.cx > 0 && sz.cy > 0 {
-                    if let Some(vis_rc) = visible_frame_source_rect(hwnd_from_isize(slot.src_hwnd), sz) {
+                    let visible = {
+                        let geometry = entry.geometry.as_mut().expect("source geometry cached");
+                        if geometry.visible_frame.is_none() {
+                            geometry.visible_frame = Some(visible_frame_source_rect(
+                                hwnd_from_isize(slot.src_hwnd),
+                                sz,
+                            ));
+                        }
+                        geometry.visible_frame.flatten()
+                    };
+                    if let Some(vis_rc) = visible {
                         let sw = (vis_rc.right - vis_rc.left).max(1) as f32;
                         let sh = (vis_rc.bottom - vis_rc.top).max(1) as f32;
                         (vis_rc, true, fit_dims(sw, sh, slot.dst_rect))
@@ -161,6 +233,7 @@ impl DwmThumbManager {
                 entry.last_src = src_key;
             } else {
                 // Evict stale thumbnail handle if source window died!
+                all_ok = false;
                 if let Some(dead) = self.thumbs.remove(&slot.src_hwnd) {
                     unsafe {
                         let _ = DwmUnregisterThumbnail(dead.handle);
@@ -168,12 +241,68 @@ impl DwmThumbManager {
                 }
             }
         }
+        if all_ok {
+            self.last_sync = Some((dest_hwnd, slots.to_vec(), Instant::now()));
+        } else {
+            self.last_sync = None;
+        }
     }
 }
 
 impl Drop for DwmThumbManager {
     fn drop(&mut self) {
         self.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slot(src: isize) -> ThumbSlot {
+        ThumbSlot {
+            src_hwnd: src,
+            dst_rect: ScreenRect { left: 0, top: 0, right: 100, bottom: 80 },
+            src_crop: None,
+        }
+    }
+
+    #[test]
+    fn identical_slot_batches_are_deduplicated_only_within_the_window() {
+        let base = Instant::now();
+        let slots = [slot(1), slot(2)];
+        let last = Some((77isize, slots.to_vec(), base));
+        assert!(sync_is_fresh(last.as_ref(), 77, &slots, base + Duration::from_millis(100)));
+        assert!(sync_is_fresh(last.as_ref(), 77, &slots, base + SYNC_DEDUP_WINDOW - Duration::from_millis(1)));
+        assert!(!sync_is_fresh(last.as_ref(), 77, &slots, base + SYNC_DEDUP_WINDOW));
+        // A new destination, changed geometry or a crop flip must bypass the cache.
+        assert!(!sync_is_fresh(last.as_ref(), 78, &slots, base));
+        let mut moved = slots.clone();
+        moved[0].dst_rect.left = 1;
+        assert!(!sync_is_fresh(last.as_ref(), 77, &moved, base));
+        let mut cropped = slots.clone();
+        cropped[1].src_crop = Some((0.1, 0.1, 0.9, 0.9));
+        assert!(!sync_is_fresh(last.as_ref(), 77, &cropped, base));
+        assert!(!sync_is_fresh(None, 77, &slots, base));
+        // A temporal hole larger than the window forces a refresh (self-heal source geometry).
+        assert!(!sync_is_fresh(last.as_ref(), 77, &slots, base + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn source_geometry_cache_expires_and_requires_an_entry() {
+        let now = Instant::now();
+        let fresh = SourceGeometry {
+            source_size: None,
+            visible_frame: None,
+            at: now,
+        };
+        assert!(source_geometry_fresh(Some(&fresh), now, SOURCE_GEOMETRY_TTL));
+        let stale = SourceGeometry {
+            at: now - SOURCE_GEOMETRY_TTL,
+            ..fresh
+        };
+        assert!(!source_geometry_fresh(Some(&stale), now, SOURCE_GEOMETRY_TTL));
+        assert!(!source_geometry_fresh(None, now, SOURCE_GEOMETRY_TTL));
     }
 }
 

@@ -130,7 +130,10 @@ pub struct PackedIcons {
 }
 
 impl PackedIcons {
-    const LIMIT: usize = 512 * 1024;
+    /// Hold every Launchpad page's compressed icons (about 190 catalog entries on a
+    /// typical machine) instead of evicting after the first two pages.
+    const MAX_ENTRIES: usize = 512;
+    const LIMIT: usize = 8 * 1024 * 1024;
 
     pub fn insert(&mut self, key: &str, px: i32, bitmap: &IconBitmap) {
         if !matches!(px, 96 | 112 | 144) || bitmap.width != px as u32
@@ -141,7 +144,7 @@ impl PackedIcons {
         let Some(data) = codec::transform(&bitmap.pixels, bitmap.pixels.len(), false) else {
             return;
         };
-        while self.bytes + data.len() > Self::LIMIT || self.entries.len() >= 64 {
+        while self.bytes + data.len() > Self::LIMIT || self.entries.len() >= Self::MAX_ENTRIES {
             let Some((_, _, old)) = self.entries.pop_front() else { return };
             self.bytes -= old.len();
         }
@@ -160,6 +163,10 @@ impl PackedIcons {
             height: px as u32,
             pixels: pixels.filter(|p| p.len() == size)?,
         })
+    }
+
+    pub fn stats(&self) -> (usize, usize) {
+        (self.entries.len(), self.bytes)
     }
 }
 
@@ -213,9 +220,14 @@ mod tests {
         for i in 0..80 {
             cache.insert(&i.to_string(), 112, &bitmap);
         }
-        assert!(cache.get("0", 112).is_none());
+        assert!(cache.get("0", 112).is_some());
         assert!(cache.get("79", 144).is_none());
         assert_eq!(cache.get("79", 112).unwrap().pixels, bitmap.pixels);
+        for i in 80..PackedIcons::MAX_ENTRIES + 4 {
+            cache.insert(&i.to_string(), 112, &bitmap);
+        }
+        assert!(cache.get("1", 112).is_none());
+        assert!(cache.get(&(PackedIcons::MAX_ENTRIES + 3).to_string(), 112).is_some());
         assert!(cache.bytes <= PackedIcons::LIMIT);
         assert_eq!(cache.bytes, cache.entries.iter().map(|e| e.2.len()).sum::<usize>());
     }

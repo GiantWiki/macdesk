@@ -440,6 +440,16 @@ fn extract_direct_shell_image(path: &str, out_dim: u32) -> Option<IconBitmap> {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let wide = to_wide(path);
 
+        // `.ico` files are icon containers: PrivateExtractIconsW reads the real image.
+        // IShellItemImageFactory treats them as image documents and returns the generic
+        // blank-page icon on some Windows 10 builds (issue #33); since the result has
+        // visible alpha it used to short-circuit the fallbacks below.
+        if path.to_ascii_lowercase().ends_with(".ico") {
+            if let Some(bmp) = extract_indexed_icon_bgra(path, 0, out_dim) {
+                return Some(bmp);
+            }
+        }
+
         // Preferred: IShellItemImageFactory at 256px (SIIGBF_ICONONLY first, then default)
         // Note: IShellItemImageFactory HBITMAP is ALREADY premultiplied PArgb!
         if let Ok(factory) =
@@ -1012,6 +1022,86 @@ fn premultiply_resize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Writes a single-image 64x64 opaque 32-bit ICO with one solid colour.
+    fn write_test_ico(path: &Path, bgr: [u8; 3]) {
+        let size = 64u32;
+        let mask_stride = size.div_ceil(32) * 4;
+        let xor_len = size * size * 4;
+        let mask_len = mask_stride * size;
+        let mut out = Vec::new();
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&[size as u8, size as u8, 0, 0]);
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&(40 + xor_len + mask_len).to_le_bytes());
+        out.extend_from_slice(&22u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&(size as i32).to_le_bytes());
+        out.extend_from_slice(&((size * 2) as i32).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&xor_len.to_le_bytes());
+        for _ in 0..4 {
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
+        for _ in 0..(size * size) {
+            out.extend_from_slice(&[bgr[0], bgr[1], bgr[2], 255]);
+        }
+        out.resize(out.len() + mask_len as usize, 0);
+        std::fs::write(path, out).unwrap();
+    }
+
+    /// Issue #33: on Windows 10, IShellItemImageFactory returns the generic blank-page
+    /// icon for `.ico` files. A shortcut whose IconLocation is `foo.ico,0` must still
+    /// extract the real icon instead of accepting that generic image.
+    #[test]
+    fn ico_icon_locations_extract_the_real_icon() {
+        let stem = format!("macdesk-ico-test-{}", std::process::id());
+        let dir = std::env::temp_dir();
+        let ico = dir.join(format!("{stem}.ico"));
+        let lnk = dir.join(format!("{stem}.lnk"));
+        let expected = [0x10u8, 0x40u8, 0xE0u8];
+        write_test_ico(&ico, expected);
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let link: IShellLinkW =
+                CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+            let target = to_wide("C:\\Windows\\System32\\notepad.exe");
+            link.SetPath(PCWSTR(target.as_ptr())).unwrap();
+            let icon = to_wide(ico.to_str().unwrap());
+            link.SetIconLocation(PCWSTR(icon.as_ptr()), 0).unwrap();
+            let persist: IPersistFile = link.cast().unwrap();
+            let lnk_wide = to_wide(lnk.to_str().unwrap());
+            persist.Save(PCWSTR(lnk_wide.as_ptr()), true).unwrap();
+            let _ = CoUninitialize();
+        }
+
+        for path in [&ico, &lnk] {
+            let bmp = extract_icon_bgra(path.to_str().unwrap(), 112).expect("icon bitmap");
+            assert_eq!((bmp.width, bmp.height), (112, 112), "{path:?}");
+            let at = |x: usize, y: usize| {
+                let i = (y * bmp.width as usize + x) * 4;
+                [bmp.pixels[i], bmp.pixels[i + 1], bmp.pixels[i + 2], bmp.pixels[i + 3]]
+            };
+            let centre = at(56, 56);
+            for (channel, wanted) in expected.iter().enumerate() {
+                assert!(
+                    (centre[channel] as i32 - *wanted as i32).abs() <= 4,
+                    "{path:?} centre={centre:?} expected BGR={expected:?}"
+                );
+            }
+            assert!(centre[3] >= 250, "{path:?} centre={centre:?}");
+            assert_eq!(at(0, 0)[3], 0, "{path:?} squircle corner should be transparent");
+        }
+
+        let _ = std::fs::remove_file(&ico);
+        let _ = std::fs::remove_file(&lnk);
+    }
 
     #[test]
     fn extracts_native_win11_system_icons() {

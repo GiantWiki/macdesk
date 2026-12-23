@@ -3677,10 +3677,15 @@ impl PopoverHost {
                         });
                         if native_only || source.is_some_and(|window| window.minimized) {
                             if !native_only && cfg.dock.minimized_preview {
+                                let live_restore = cfg.dock.experimental_live_minimized
+                                    && macdesk_win32::window_preview::StageLivePreview::busy(*hwnd);
                                 // Prefer the last visible frame captured by the worker. If it
                                 // was never captured (e.g. Chrome windows already minimized at
                                 // startup), Chromium can still supply DWM's last composited
                                 // surface; the placeholder stays underneath as a fallback.
+                                if live_restore {
+                                    thumb_slots.push((*hwnd, thumb_rect));
+                                }
                                 if let Some(bmp) = gpu.get_window_preview(*hwnd) {
                                     let sz = unsafe { bmp.GetSize() };
                                     if sz.width > 0.0 && sz.height > 0.0 {
@@ -3700,7 +3705,7 @@ impl PopoverHost {
                                         c.draw_bitmap_rounded(&bmp, dst, 6.0, 1.0);
                                         c.stroke_rounded_rect(dst, 6.0, theme.glass_border.with_alpha(0.55), 1.0);
                                     }
-                                } else {
+                                } else if !live_restore {
                                     c.draw_text("窗口已最小化，点击恢复",
                                         thumb_inner, 14.0, TextWeight::Medium, theme.text, TextAlign::Center);
                                     if source.is_some_and(supports_minimized_dwm_thumbnail) {

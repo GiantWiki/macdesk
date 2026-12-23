@@ -135,6 +135,23 @@ pub(crate) fn warm_catalog_keys(catalog: &[AppCatalogItem], config: &LaunchpadCo
         .collect()
 }
 
+/// Every non-hidden catalog icon across all pages and category tabs, for boot-time prewarm.
+pub(crate) fn all_catalog_keys(catalog: &[AppCatalogItem], config: &LaunchpadConfig) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    catalog
+        .iter()
+        .filter(|app| {
+            !config
+                .hidden_apps
+                .iter()
+                .any(|hidden| hidden.eq_ignore_ascii_case(&app.path))
+        })
+        .map(|app| app.icon_key.as_str())
+        .filter(|key| !key.is_empty() && seen.insert(*key))
+        .map(str::to_owned)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,6 +182,31 @@ mod tests {
         assert_eq!(keys[0], "app1.exe");
         assert_eq!(keys.last().unwrap(), "app48.exe");
         assert_eq!(search(&apps, &config, None, "app79")[0].path, "app79.exe");
+    }
+
+    #[test]
+    fn full_catalog_warmup_covers_later_pages_categories_and_skips_hidden_apps() {
+        let mut apps: Vec<_> = (0..80).map(|n| {
+            let path = format!("app{n}.exe");
+            let mut item = app(&path, &path);
+            item.icon_key = path;
+            item
+        }).collect();
+        let mut config = LaunchpadConfig::default();
+        config.hidden_apps.push("APP0.exe".into());
+        config.categories.push(macdesk_core::config::LaunchpadCategory {
+            id: "dev".into(),
+            name: "Dev".into(),
+            app_paths: vec!["app79.exe".into()],
+        });
+        apps[4].icon_key.clear();
+        let keys = all_catalog_keys(&apps, &config);
+        assert_eq!(keys.len(), 78);
+        assert!(!keys.iter().any(|key| key.eq_ignore_ascii_case("app0.exe")));
+        assert!(!keys.iter().any(|key| key.eq_ignore_ascii_case("app4.exe")));
+        assert!(keys.iter().any(|key| key == "app79.exe"));
+        // Prewarm is no longer truncated at the two-page warmup window.
+        assert!(warm_catalog_keys(&apps, &config).len() < keys.len());
     }
 
     #[test]

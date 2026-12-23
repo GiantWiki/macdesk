@@ -9,6 +9,9 @@ use crate::icons::IconBitmap;
 use crate::util::hwnd_from_isize;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
@@ -424,8 +427,8 @@ pub fn capture_window_print_fit(hwnd_id: isize, bounds: (u32, u32)) -> Option<Ic
 pub struct StageLivePreview {
     pub hwnd: isize,
     pub pid: u32,
-    control: std::sync::mpsc::Sender<()>,
-    thread: std::thread::JoinHandle<()>,
+    control: Arc<LeaseControl>,
+    shared: Arc<SupervisorShared>,
 }
 
 /// Converts a desired visible-frame width and aspect into an outer window size. `insets` are
@@ -467,15 +470,463 @@ fn reflow_outer_size(
 static ACTIVE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<isize>>> =
     std::sync::LazyLock::new(Default::default);
 
+const LEASE_ACTIVE: u8 = 0;
+const LEASE_CANCEL_RESTORE: u8 = 1;
+const LEASE_TAKEOVER: u8 = 2;
+const LEASE_MONITOR_INTERVAL: Duration = Duration::from_millis(100);
+
+struct LeaseControl {
+    hwnd: isize,
+    finished: AtomicBool,
+    /// 0 running, 1 dropped (restore when still unchanged), 2 taken over (never restore).
+    stop: AtomicU8,
+}
+
+impl LeaseControl {
+    fn stop_reason(&self) -> u8 {
+        self.stop.load(Ordering::Acquire)
+    }
+}
+
+struct MonitoringState {
+    original_placement: WINDOWPLACEMENT,
+    rect: RECT,
+    expected_restore: macdesk_core::dock_metrics::ScreenRect,
+}
+
+enum LeasePhase {
+    Starting,
+    Monitoring(MonitoringState),
+}
+
+struct LeaseTask {
+    hwnd: isize,
+    pid: u32,
+    cover: isize,
+    auto: bool,
+    resize_aspect: Option<f32>,
+    control: Arc<LeaseControl>,
+    phase: LeasePhase,
+    next_check: std::time::Instant,
+}
+
+struct SupervisorState {
+    /// Bumped under the mutex by every enqueue/cancel so the worker cannot miss a
+    /// notification that arrives between draining its task list and waiting.
+    wake_epoch: u64,
+    tasks: Vec<LeaseTask>,
+}
+
+struct SupervisorShared {
+    state: Mutex<SupervisorState>,
+    wake: Condvar,
+}
+
+struct SupervisorHandle {
+    shared: Arc<SupervisorShared>,
+}
+
+/// One process-wide worker owns every temporary-restore lease. Per-lease state is
+/// driven from this loop; handles only signal cancel/takeover through atomics.
+static SUPERVISOR: std::sync::LazyLock<Option<SupervisorHandle>> =
+    std::sync::LazyLock::new(SupervisorHandle::start);
+
+impl SupervisorHandle {
+    fn start() -> Option<Self> {
+        let shared = Arc::new(SupervisorShared {
+            state: Mutex::new(SupervisorState { wake_epoch: 0, tasks: Vec::new() }),
+            wake: Condvar::new(),
+        });
+        let worker = shared.clone();
+        std::thread::Builder::new()
+            .name("macdesk-stage-live".into())
+            .spawn(move || run_supervisor(worker))
+            .ok()?;
+        Some(Self { shared })
+    }
+
+    fn enqueue(&self, task: LeaseTask) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.tasks.push(task);
+        state.wake_epoch = state.wake_epoch.wrapping_add(1);
+        drop(state);
+        self.shared.wake.notify_all();
+    }
+}
+
+fn signal_lease(shared: &SupervisorShared, control: &LeaseControl, stop: u8) {
+    let _ = control.stop.compare_exchange(
+        LEASE_ACTIVE,
+        stop,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.wake_epoch = state.wake_epoch.wrapping_add(1);
+    drop(state);
+    shared.wake.notify_all();
+}
+
+fn finish_lease(control: &LeaseControl) {
+    if let Ok(mut active) = ACTIVE.lock() {
+        active.remove(&control.hwnd);
+    }
+    control.finished.store(true, Ordering::Release);
+}
+
+fn run_supervisor(shared: Arc<SupervisorShared>) {
+    let mut local: Vec<LeaseTask> = Vec::new();
+    loop {
+        let epoch = {
+            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            let epoch = state.wake_epoch;
+            local.append(&mut state.tasks);
+            epoch
+        };
+
+        if !local.is_empty() {
+            let mut remaining = Vec::with_capacity(local.len());
+            let mut parallel_releases: Vec<LeaseTask> = Vec::new();
+            let now = std::time::Instant::now();
+            for mut task in local.drain(..) {
+                if task.control.finished.load(Ordering::Acquire) {
+                    continue;
+                }
+                let stop = task.control.stop_reason();
+                match task.phase {
+                    LeasePhase::Starting => {
+                        if stop != LEASE_ACTIVE {
+                            finish_lease(&task.control);
+                            continue;
+                        }
+                        match begin_lease(&task) {
+                            Some(monitor) => {
+                                task.phase = LeasePhase::Monitoring(monitor);
+                                task.next_check = std::time::Instant::now() + LEASE_MONITOR_INTERVAL;
+                                remaining.push(task);
+                            }
+                            None => finish_lease(&task.control),
+                        }
+                    }
+                    LeasePhase::Monitoring(_)
+                        if stop != LEASE_ACTIVE || now >= task.next_check =>
+                    {
+                        let LeasePhase::Monitoring(monitor) =
+                            std::mem::replace(&mut task.phase, LeasePhase::Starting)
+                        else {
+                            continue;
+                        };
+                        if stop == LEASE_TAKEOVER {
+                            finish_lease(&task.control);
+                        } else if stop == LEASE_CANCEL_RESTORE {
+                            task.phase = LeasePhase::Monitoring(monitor);
+                            parallel_releases.push(task);
+                        } else if monitoring_still_valid(&task, &monitor) {
+                            let cover_visible = task.cover == 0
+                                || unsafe {
+                                    IsWindowVisible(hwnd_from_isize(task.cover)).as_bool()
+                                };
+                            if cover_visible {
+                                task.phase = LeasePhase::Monitoring(monitor);
+                                task.next_check =
+                                    std::time::Instant::now() + LEASE_MONITOR_INTERVAL;
+                                remaining.push(task);
+                            } else {
+                                restore_if_unchanged(&task, &monitor);
+                                finish_lease(&task.control);
+                            }
+                        } else {
+                            finish_lease(&task.control);
+                        }
+                    }
+                    LeasePhase::Monitoring(_) => remaining.push(task),
+                }
+            }
+            if !parallel_releases.is_empty() {
+                // Closing the cockpit drops all auto-live handles at once. Restore their
+                // placements concurrently (only for this short teardown) so one slow app
+                // does not serialize the exit behind every other restored window.
+                std::thread::scope(|scope| {
+                    for task in &parallel_releases {
+                        scope.spawn(move || {
+                            if let LeasePhase::Monitoring(monitor) = &task.phase {
+                                restore_if_unchanged(task, monitor);
+                                finish_lease(&task.control);
+                            }
+                        });
+                    }
+                });
+            }
+            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.tasks.extend(remaining);
+        }
+
+        let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.wake_epoch != epoch {
+            continue;
+        }
+        if state.tasks.is_empty() {
+            drop(shared.wake.wait(state).unwrap_or_else(|e| e.into_inner()));
+            continue;
+        }
+        let now = std::time::Instant::now();
+        let next_due = state
+            .tasks
+            .iter()
+            .map(|task| match task.phase {
+                LeasePhase::Starting => now,
+                LeasePhase::Monitoring(_) => task.next_check,
+            })
+            .min();
+        if let Some(due) = next_due {
+            if due > now {
+                drop(
+                    shared
+                        .wake
+                        .wait_timeout(state, due - now)
+                        .unwrap_or_else(|e| e.into_inner()),
+                );
+            }
+        }
+    }
+}
+
+/// Performs the non-blocking initial restore/reflow. Returns monitoring state only
+/// after the window is visible and in its expected geometry.
+fn begin_lease(task: &LeaseTask) -> Option<MonitoringState> {
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_BOTTOM, IsZoomed, SetWindowPlacement, SetWindowPos, ShowWindow, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE, WPF_RESTORETOMAXIMIZED,
+    };
+    let (hwnd, pid, cover, auto, resize_aspect) = (
+        task.hwnd,
+        task.pid,
+        task.cover,
+        task.auto,
+        task.resize_aspect,
+    );
+    let target = hwnd_from_isize(hwnd);
+    unsafe {
+        let original = crate::windows::window_restore_rect(hwnd)?;
+        let source_eligible = if cover == 0 {
+            dock_source_eligible(hwnd, pid)
+        } else {
+            covered_source(cover, hwnd, pid, original, auto)
+        };
+        if !source_eligible
+            || !IsIconic(target).as_bool()
+            || task.control.stop_reason() != LEASE_ACTIVE
+        {
+            return None;
+        }
+        let mut original_placement = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if GetWindowPlacement(target, &mut original_placement).is_err() {
+            return None;
+        }
+        let restore = |placement: &WINDOWPLACEMENT| {
+            restore_original(hwnd, pid, resize_aspect, placement);
+        };
+        // Normalize maximized sources without SW_RESTORE activating the application.
+        if resize_aspect.is_some()
+            && original_placement.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0
+        {
+            let mut normal = original_placement;
+            normal.flags.0 &= !WPF_RESTORETOMAXIMIZED.0;
+            normal.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+            if SetWindowPlacement(target, &normal).is_err() {
+                return None;
+            }
+        } else {
+            let _ = ShowWindow(target, SW_SHOWNOACTIVATE);
+        }
+        if !crate::windows::window_belongs_to_process(hwnd, pid)
+            || crate::windows::is_window_foreground(hwnd)
+            || IsIconic(target).as_bool()
+            || task.control.stop_reason() == LEASE_TAKEOVER
+        {
+            return None;
+        }
+        if auto {
+            let _ = SetWindowPos(
+                target,
+                Some(HWND_BOTTOM),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(target, &mut rect).is_err() {
+            restore(&original_placement);
+            return None;
+        }
+        if let Some(aspect) = resize_aspect {
+            if aspect.is_finite()
+                && (0.35..=5.0).contains(&aspect)
+                && !crate::windows::is_window_foreground(hwnd)
+                && crate::windows::window_belongs_to_process(hwnd, pid)
+                && crate::windows::window_restore_rect(hwnd) == Some(original)
+                && !IsZoomed(target).as_bool()
+            {
+                let normal_w = original.width();
+                let dpi = GetDpiForWindow(target);
+                let dpi_scale: f32 = if dpi >= 96 { dpi as f32 / 96.0 } else { 1.0 };
+                let desired_w = ((1200.0 * dpi_scale).round() as i32).max(normal_w);
+                // DWM thumbnails display the visible frame, excluding invisible resize
+                // borders. If we sized the outer window to `aspect`, the visible frame
+                // would be slightly wider than the card and DWM would letterbox it with
+                // black bars. Measure those insets and make the VISIBLE frame match the
+                // card aspect exactly (falling back to zero insets when DWM can't tell).
+                let mut window_rect = RECT::default();
+                let mut frame_rect = RECT::default();
+                let (inset_l, inset_t, inset_r, inset_b) = if GetWindowRect(
+                    target,
+                    &mut window_rect,
+                )
+                .is_ok()
+                    && DwmGetWindowAttribute(
+                        target,
+                        DWMWA_EXTENDED_FRAME_BOUNDS,
+                        &mut frame_rect as *mut RECT as *mut c_void,
+                        size_of::<RECT>() as u32,
+                    )
+                    .is_ok()
+                {
+                    (
+                        (frame_rect.left - window_rect.left).clamp(0, 32),
+                        (frame_rect.top - window_rect.top).clamp(0, 32),
+                        (window_rect.right - frame_rect.right).clamp(0, 32),
+                        (window_rect.bottom - frame_rect.bottom).clamp(0, 32),
+                    )
+                } else {
+                    (0, 0, 0, 0)
+                };
+                let mut bounds = RECT::default();
+                let available = if GetWindowRect(hwnd_from_isize(cover), &mut bounds).is_ok()
+                    && rect.left >= bounds.left
+                    && rect.top >= bounds.top
+                {
+                    (
+                        bounds.right.saturating_sub(rect.left),
+                        bounds.bottom.saturating_sub(rect.top),
+                    )
+                } else {
+                    (0, 0)
+                };
+                if let Some((resized_width, height)) = reflow_outer_size(
+                    desired_w,
+                    aspect,
+                    (inset_l, inset_t, inset_r, inset_b),
+                    available,
+                ) {
+                    if task.control.stop_reason() == LEASE_TAKEOVER
+                        || crate::windows::is_window_foreground(hwnd)
+                        || !crate::windows::window_belongs_to_process(hwnd, pid)
+                        || crate::windows::window_restore_rect(hwnd) != Some(original)
+                    {
+                        return None;
+                    }
+                    let _ = SetWindowPos(
+                        target,
+                        Some(HWND_BOTTOM),
+                        0,
+                        0,
+                        resized_width,
+                        height,
+                        SWP_NOMOVE | SWP_NOACTIVATE,
+                    );
+
+                    if GetWindowRect(target, &mut rect).is_err() {
+                        restore(&original_placement);
+                        return None;
+                    }
+                }
+            }
+        }
+        let Some(expected_restore) = crate::windows::window_restore_rect(hwnd) else {
+            restore(&original_placement);
+            return None;
+        };
+        if resize_aspect.is_none() && expected_restore != original {
+            return None;
+        }
+        Some(MonitoringState {
+            original_placement,
+            rect,
+            expected_restore,
+        })
+    }
+}
+
+unsafe fn restore_original(
+    hwnd: isize,
+    pid: u32,
+    resize_aspect: Option<f32>,
+    original_placement: &WINDOWPLACEMENT,
+) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPlacement, ShowWindow, SW_SHOWMINNOACTIVE,
+    };
+    let target = hwnd_from_isize(hwnd);
+    if crate::windows::window_belongs_to_process(hwnd, pid)
+        && !crate::windows::is_window_foreground(hwnd)
+    {
+        unsafe {
+            if resize_aspect.is_some() {
+                let _ = SetWindowPlacement(target, original_placement);
+            } else {
+                let _ = ShowWindow(target, SW_SHOWMINNOACTIVE);
+            }
+        }
+    }
+}
+
+fn monitoring_still_valid(task: &LeaseTask, monitor: &MonitoringState) -> bool {
+    let target = hwnd_from_isize(task.hwnd);
+    let mut now = RECT::default();
+    unsafe {
+        crate::windows::window_belongs_to_process(task.hwnd, task.pid)
+            && IsWindowVisible(target).as_bool()
+            && !IsIconic(target).as_bool()
+            && !crate::windows::is_window_foreground(task.hwnd)
+            && GetWindowRect(target, &mut now).is_ok()
+            && now == monitor.rect
+            && crate::windows::window_restore_rect(task.hwnd) == Some(monitor.expected_restore)
+    }
+}
+
+fn restore_if_unchanged(task: &LeaseTask, monitor: &MonitoringState) {
+    if task.control.stop_reason() == LEASE_TAKEOVER || !monitoring_still_valid(task, monitor) {
+        return;
+    }
+    unsafe {
+        restore_original(
+            task.hwnd,
+            task.pid,
+            task.resize_aspect,
+            &monitor.original_placement,
+        );
+    }
+}
+
 impl StageLivePreview {
     pub fn finished(&self) -> bool {
-        self.thread.is_finished()
+        self.control.finished.load(Ordering::Acquire)
     }
 
     /// A real user action transfers ownership. Dropping without this signal
     /// requests re-minimization instead.
     pub fn take_over(self) {
-        let _ = self.control.send(());
+        if self.control.finished.load(Ordering::Acquire) {
+            return;
+        }
+        signal_lease(&self.shared, &self.control, LEASE_TAKEOVER);
     }
 
     pub fn start(cover: isize, hwnd: isize, pid: u32) -> Option<Self> {
@@ -491,190 +942,51 @@ impl StageLivePreview {
         Self::begin(cover, hwnd, pid, true, aspect)
     }
 
+    /// Experimental Dock hover preview: restore a minimized window temporarily for a live
+    /// DWM thumbnail without resizing or moving it. The caller owns the lease for as long
+    /// as the hover preview is open; dropping it re-minimizes unless the user took over.
+    pub fn start_dock_preview(hwnd: isize, pid: u32) -> Option<Self> {
+        Self::begin(0, hwnd, pid, true, None)
+    }
+
     fn begin(cover: isize, hwnd: isize, pid: u32, auto: bool, resize_aspect: Option<f32>) -> Option<Self> {
-        use std::sync::mpsc::{channel, RecvTimeoutError};
-        use std::time::Duration;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            ShowWindow, SW_SHOWNOACTIVATE, SW_SHOWMINNOACTIVE, HWND_BOTTOM, IsZoomed,
-            SetWindowPlacement, SetWindowPos, SWP_NOMOVE, SWP_NOACTIVATE, SWP_NOSIZE,
-            WPF_RESTORETOMAXIMIZED,
-        };
-        // A stalled application must not block the UI or let two monitors own the same HWND.
-        use windows::Win32::UI::HiDpi::GetDpiForWindow;
-        struct Permit(isize);
-        impl Drop for Permit {
-            fn drop(&mut self) {
-                if let Ok(mut active) = ACTIVE.lock() { active.remove(&self.0); }
-            }
-        }
-        let permit = {
+        let supervisor = SUPERVISOR.as_ref()?;
+        {
             let mut active = ACTIVE.lock().ok()?;
             if active.len() >= 32 || (!auto && !active.is_empty()) || !active.insert(hwnd) {
                 return None;
             }
-            Permit(hwnd)
-        };
-        let (control, rx) = channel();
-        let thread = std::thread::Builder::new()
-            .name("macdesk-stage-live".into())
-            .spawn(move || unsafe {
-                let _permit = permit;
-                let target = hwnd_from_isize(hwnd);
-                let Some(original) = crate::windows::window_restore_rect(hwnd) else { return };
-                if !covered_source(cover, hwnd, pid, original, auto) || !IsIconic(target).as_bool()
-                    || rx.try_recv() != Err(std::sync::mpsc::TryRecvError::Empty)
-                {
-                    return;
-                }
-                let mut original_placement = WINDOWPLACEMENT {
-                    length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default()
-                };
-                if GetWindowPlacement(target, &mut original_placement).is_err() { return; }
-                let restore = || {
-                    if crate::windows::window_belongs_to_process(hwnd, pid)
-                        && !crate::windows::is_window_foreground(hwnd)
-                    {
-                        if resize_aspect.is_some() {
-                            let _ = SetWindowPlacement(target, &original_placement);
-                        } else {
-                            let _ = ShowWindow(target, SW_SHOWMINNOACTIVE);
-                        }
-                    }
-                };
-                // Normalize maximized sources without SW_RESTORE activating the application.
-                if resize_aspect.is_some() && original_placement.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0 {
-                    let mut normal = original_placement;
-                    normal.flags.0 &= !WPF_RESTORETOMAXIMIZED.0;
-                    normal.showCmd = SW_SHOWNOACTIVATE.0 as u32;
-                    if SetWindowPlacement(target, &normal).is_err() { return; }
-                } else {
-                    let _ = ShowWindow(target, SW_SHOWNOACTIVATE);
-                }
-                if !crate::windows::window_belongs_to_process(hwnd, pid)
-                    || crate::windows::is_window_foreground(hwnd) || IsIconic(target).as_bool()
-                    || rx.try_recv().is_ok()
-                { return; }
-                if auto {
-                    let _ = SetWindowPos(target, Some(HWND_BOTTOM), 0, 0, 0, 0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                }
-                let mut rect = RECT::default();
-                if GetWindowRect(target, &mut rect).is_err() {
-                    restore();
-                    return;
-                }
-                if let Some(aspect) = resize_aspect {
-                    if aspect.is_finite()
-                        && (0.35..=5.0).contains(&aspect)
-                        && !crate::windows::is_window_foreground(hwnd)
-                        && crate::windows::window_belongs_to_process(hwnd, pid)
-                        && crate::windows::window_restore_rect(hwnd) == Some(original)
-                        && !IsZoomed(target).as_bool()
-                    {
-                        let normal_w = original.width();
-                        let dpi = GetDpiForWindow(target);
-                        let dpi_scale: f32 = if dpi >= 96 { dpi as f32 / 96.0 } else { 1.0 };
-                        let desired_w = ((1200.0 * dpi_scale).round() as i32).max(normal_w);
-                        // DWM thumbnails display the visible frame, excluding invisible resize
-                        // borders. If we sized the outer window to `aspect`, the visible frame
-                        // would be slightly wider than the card and DWM would letterbox it with
-                        // black bars. Measure those insets and make the VISIBLE frame match the
-                        // card aspect exactly (falling back to zero insets when DWM can't tell).
-                        let mut window_rect = RECT::default();
-                        let mut frame_rect = RECT::default();
-                        let (inset_l, inset_t, inset_r, inset_b) = if GetWindowRect(
-                            target,
-                            &mut window_rect,
-                        )
-                        .is_ok()
-                            && DwmGetWindowAttribute(
-                                target,
-                                DWMWA_EXTENDED_FRAME_BOUNDS,
-                                &mut frame_rect as *mut RECT as *mut c_void,
-                                size_of::<RECT>() as u32,
-                            )
-                            .is_ok()
-                        {
-                            (
-                                (frame_rect.left - window_rect.left).clamp(0, 32),
-                                (frame_rect.top - window_rect.top).clamp(0, 32),
-                                (window_rect.right - frame_rect.right).clamp(0, 32),
-                                (window_rect.bottom - frame_rect.bottom).clamp(0, 32),
-                            )
-                        } else {
-                            (0, 0, 0, 0)
-                        };
-                        let mut bounds = RECT::default();
-                        let available = if GetWindowRect(hwnd_from_isize(cover), &mut bounds).is_ok()
-                            && rect.left >= bounds.left && rect.top >= bounds.top
-                        {
-                            (bounds.right.saturating_sub(rect.left), bounds.bottom.saturating_sub(rect.top))
-                        } else { (0, 0) };
-                        if let Some((resized_width, height)) = reflow_outer_size(
-                            desired_w,
-                            aspect,
-                            (inset_l, inset_t, inset_r, inset_b),
-                            available,
-                        ) {
-                            if rx.try_recv().is_ok() || crate::windows::is_window_foreground(hwnd)
-                                || !crate::windows::window_belongs_to_process(hwnd, pid)
-                                || crate::windows::window_restore_rect(hwnd) != Some(original)
-                            { return; }
-                            let _ = SetWindowPos(
-                                target,
-                                Some(HWND_BOTTOM),
-                                0,
-                                0,
-                                resized_width,
-                                height,
-                                SWP_NOMOVE | SWP_NOACTIVATE,
-                            );
+        }
+        let control = Arc::new(LeaseControl {
+            hwnd,
+            finished: AtomicBool::new(false),
+            stop: AtomicU8::new(LEASE_ACTIVE),
+        });
+        supervisor.enqueue(LeaseTask {
+            hwnd,
+            pid,
+            cover,
+            auto,
+            resize_aspect,
+            control: control.clone(),
+            phase: LeasePhase::Starting,
+            next_check: std::time::Instant::now(),
+        });
+        Some(Self {
+            hwnd,
+            pid,
+            control,
+            shared: supervisor.shared.clone(),
+        })
+    }
+}
 
-                            if GetWindowRect(target, &mut rect).is_err() {
-                                restore();
-                                return;
-                            }
-                        }
-                    }
-                }
-                let Some(expected_restore) = crate::windows::window_restore_rect(hwnd) else {
-                    restore();
-                    return;
-                };
-                if resize_aspect.is_none() && expected_restore != original { return; }
-                loop {
-                    let mut now = RECT::default();
-                    if !crate::windows::window_belongs_to_process(hwnd, pid)
-                        || !IsWindowVisible(target).as_bool() || IsIconic(target).as_bool()
-                        || crate::windows::is_window_foreground(hwnd)
-                        || GetWindowRect(target, &mut now).is_err() || now != rect
-                        || crate::windows::window_restore_rect(hwnd) != Some(expected_restore)
-                    {
-                        return;
-                    }
-                    if !IsWindowVisible(hwnd_from_isize(cover)).as_bool() {
-                        break;
-                    }
-                    match rx.recv_timeout(Duration::from_millis(100)) {
-                        Ok(()) => return,
-                        Err(RecvTimeoutError::Disconnected) => break,
-                        Err(RecvTimeoutError::Timeout) => {}
-                    }
-                }
-                // Check again after the wait. Never put an old placement back
-                // onto a window the user moved, activated or replaced.
-                let mut now = RECT::default();
-                if rx.try_recv().is_ok() { return; }
-                if crate::windows::window_belongs_to_process(hwnd, pid)
-                    && IsWindowVisible(target).as_bool() && !IsIconic(target).as_bool()
-                    && GetWindowRect(target, &mut now).is_ok() && now == rect
-                    && crate::windows::window_restore_rect(hwnd) == Some(expected_restore)
-                    && !crate::windows::is_window_foreground(hwnd)
-                {
-                    restore();
-                }
-            }).ok()?;
-        Some(Self { hwnd, pid, control, thread })
+impl Drop for StageLivePreview {
+    fn drop(&mut self) {
+        if self.control.finished.load(Ordering::Acquire) {
+            return;
+        }
+        signal_lease(&self.shared, &self.control, LEASE_CANCEL_RESTORE);
     }
 }
 
@@ -715,6 +1027,30 @@ fn covered_source(
                     && bounds.right >= info.rcWork.right && bounds.bottom >= info.rcWork.bottom))
             && original.left.saturating_add(dx) >= bounds.left && original.top.saturating_add(dy) >= bounds.top
             && original.right.saturating_add(dx) <= bounds.right && original.bottom.saturating_add(dy) <= bounds.bottom
+    }
+}
+
+/// Dock hover restoration does not need a covering cockpit rectangle and must never resize
+/// the source, so it only requires a healthy, normal, non-topmost application window.
+fn dock_source_eligible(hwnd: isize, pid: u32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TOPMOST,
+    };
+    let target = hwnd_from_isize(hwnd);
+    let mut cloaked = 0u32;
+    unsafe {
+        crate::windows::window_belongs_to_process(hwnd, pid)
+            && IsWindowVisible(target).as_bool()
+            && !IsHungAppWindow(target).as_bool()
+            && GetWindowLongPtrW(target, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize == 0
+            && DwmGetWindowAttribute(
+                target,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut c_void,
+                size_of::<u32>() as u32,
+            )
+            .is_ok()
+            && cloaked == 0
     }
 }
 
