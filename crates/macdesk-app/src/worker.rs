@@ -112,6 +112,119 @@ struct PreviewSlot {
     stage: Option<Arc<StageCapture>>,
 }
 
+struct DockLiveHandle {
+    stop: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+fn dock_live_frame_interval(fps: u32) -> Duration {
+    Duration::from_secs_f64(1.0 / fps.clamp(2, 30) as f64)
+}
+
+/// Steady interval for the Stage Wall's hidden live capture of minimized Chromium/Electron
+/// cards that its own topmost cockpit cannot safely cover (e.g. a Chrome window on another
+/// monitor while only the primary cockpit is open).
+const STAGE_HIDDEN_LIVE_FPS: u32 = 10;
+
+/// Spawn the hidden-in-place live capture thread shared by Dock hover previews and the Stage
+/// Wall's cross-monitor fallback. `stage_owned` selects which config/event family drives it;
+/// both use the same layered alpha-0 restore + WGC capture so the source never becomes visible.
+#[allow(clippy::too_many_arguments)]
+fn spawn_hidden_live(
+    stage_owned: bool,
+    hwnd: isize,
+    pid: u32,
+    ev: Sender<WorkerEvent>,
+    config: Arc<Mutex<Arc<MacDeskConfig>>>,
+    locked: Arc<AtomicBool>,
+    fullscreen: Arc<AtomicBool>,
+    stopping: Arc<AtomicBool>,
+    cache: Option<Arc<Mutex<WindowPreviewCache>>>,
+) -> Option<DockLiveHandle> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = stop.clone();
+    let join = std::thread::Builder::new()
+        .name(
+            if stage_owned {
+                "macdesk-stage-hidden-live"
+            } else {
+                "macdesk-dock-live"
+            }
+            .into(),
+        )
+        .spawn(move || {
+            let notify_ended = || {
+                let _ = if stage_owned {
+                    ev.send(WorkerEvent::StageHiddenLiveEnded { hwnd, pid })
+                } else {
+                    ev.send(WorkerEvent::DockLivePreviewEnded { hwnd })
+                };
+            };
+            if !macdesk_win32::window_preview::begin_offscreen_preview(hwnd, pid) {
+                notify_ended();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(260));
+            let mut wgc = macdesk_win32::window_preview::WgcWindowCapture::new(hwnd);
+            while !stop_thread.load(Ordering::Relaxed)
+                && !stopping.load(Ordering::Relaxed)
+                && !locked.load(Ordering::Relaxed)
+                && !fullscreen.load(Ordering::Relaxed)
+            {
+                let (enabled, fps) = {
+                    let cfg = config.lock();
+                    if stage_owned {
+                        (cfg.stage_wall.experimental_live_previews, STAGE_HIDDEN_LIVE_FPS)
+                    } else {
+                        (
+                            cfg.dock.experimental_live_minimized,
+                            cfg.dock.experimental_live_fps.clamp(2, 30),
+                        )
+                    }
+                };
+                if !enabled
+                    || !macdesk_win32::window_preview::offscreen_preview_still_valid(hwnd, pid)
+                {
+                    break;
+                }
+                let interval = dock_live_frame_interval(fps);
+                let start = Instant::now();
+                let frame = wgc
+                    .as_mut()
+                    .and_then(|capture| capture.capture((480, 320)))
+                    .or_else(|| {
+                        macdesk_win32::window_preview::capture_window_print_fit(hwnd, (480, 320))
+                    });
+                if let Some(bmp) = frame {
+                    let bmp = Arc::new(bmp);
+                    if let Some(cache) = &cache {
+                        cache.lock().insert(hwnd, bmp.clone());
+                    }
+                    let _ = if stage_owned {
+                        ev.send(WorkerEvent::StageHiddenLiveFrame { hwnd, pid, bmp })
+                    } else {
+                        ev.send(WorkerEvent::DockLivePreviewFrame { hwnd, bmp })
+                    };
+                }
+                let elapsed = start.elapsed();
+                if elapsed < interval {
+                    std::thread::sleep(interval - elapsed);
+                }
+            }
+            if macdesk_win32::window_preview::offscreen_preview_still_valid(hwnd, pid) {
+                macdesk_win32::window_preview::restore_offscreen_preview(hwnd);
+            } else {
+                macdesk_win32::window_preview::forget_offscreen_preview(hwnd);
+            }
+            notify_ended();
+        })
+        .ok()?;
+    Some(DockLiveHandle {
+        stop,
+        join: Some(join),
+    })
+}
+
 impl PreviewSlot {
     #[cfg(test)]
     fn reserve(jobs: &Arc<Mutex<PreviewJobs>>, hwnd: isize) -> Option<Self> {
@@ -569,8 +682,15 @@ pub enum WorkerCommand {
     HoverTrayItem { item: TrayAppItem, entered: bool },
     /// Keep a legacy tray callback in the hover state while the pointer stays on the icon.
     PulseTrayHover { item: TrayAppItem },
-    /// Provide a cached last frame (or an on-demand offscreen capture) for a minimized window.
+    /// Provide a cached last frame (or an on-demand cold capture) for a minimized window.
     RequestWindowPreview(isize),
+    StartDockLivePreview { hwnd: isize, pid: u32 },
+    StopDockLivePreview(isize),
+    /// Hidden-in-place live capture for a Stage Wall card whose own cockpit cannot cover the
+    /// minimized source window's monitor (e.g. Chrome on a secondary display while only the
+    /// primary cockpit is open).
+    StartStageHiddenLive { hwnd: isize, pid: u32 },
+    StopStageHiddenLive(isize),
     RequestStagePreview(isize, Arc<StageCapture>),
     CheckUpdate { current_version: String },
     DownloadUpdate { asset: AssetIdentity, mirror: String },
@@ -685,6 +805,10 @@ pub enum WorkerEvent {
     RecycleCountUpdated(u64),
     StageFrame { hwnd: isize, request: Arc<StageCapture>, bmp: Arc<IconBitmap> },
     WindowPreviewReady { hwnd: isize, bmp: Arc<IconBitmap> },
+    DockLivePreviewFrame { hwnd: isize, bmp: Arc<IconBitmap> },
+    DockLivePreviewEnded { hwnd: isize },
+    StageHiddenLiveFrame { hwnd: isize, pid: u32, bmp: Arc<IconBitmap> },
+    StageHiddenLiveEnded { hwnd: isize, pid: u32 },
     WindowPreviewsCleared,
     BackdropReady { blur: u8, bmp: Arc<IconBitmap> },
     PruneTrayIcons(HashSet<String>),
@@ -867,6 +991,8 @@ impl BackgroundRuntime {
                     let mut wallpapers_loaded = false;
                     let mut cached_wallpapers: Vec<WallpaperItem> = Vec::new();
                     let cached_remote_wallpapers = Arc::new(Mutex::new(Vec::<WallpaperItem>::new()));
+                    let mut dock_live: HashMap<isize, DockLiveHandle> = HashMap::new();
+                    let mut stage_hidden_live: HashMap<isize, DockLiveHandle> = HashMap::new();
 
                     // Pure blocking recv() — literally 0.000% idle CPU and 0 wakeups/sec!
                     while let Ok(first_cmd) = cmd_rx.recv() {
@@ -874,6 +1000,18 @@ impl BackgroundRuntime {
                         for cmd in command_batch(commands) {
                             match cmd {
                                 WorkerCommand::Shutdown => {
+                                    for (_, mut handle) in dock_live.drain() {
+                                        handle.stop.store(true, Ordering::Relaxed);
+                                        if let Some(join) = handle.join.take() {
+                                            let _ = join.join();
+                                        }
+                                    }
+                                    for (_, mut handle) in stage_hidden_live.drain() {
+                                        handle.stop.store(true, Ordering::Relaxed);
+                                        if let Some(join) = handle.join.take() {
+                                            let _ = join.join();
+                                        }
+                                    }
                                     // A file swap must finish or roll back before this process exits.
                                     if let Some(task) = installer.take() {
                                         let _ = task.join();
@@ -1843,6 +1981,70 @@ impl BackgroundRuntime {
                                         log_c.warn("config", format!("保存配置失败: {err:#}"));
                                     }
                                 }
+                                WorkerCommand::StartDockLivePreview { hwnd, pid } => {
+                                    log_c.debug("preview", format!("启动 Dock 动态预览 hwnd={hwnd} pid={pid}"));
+                                    if let Some(mut old) = dock_live.remove(&hwnd) {
+                                        old.stop.store(true, Ordering::Relaxed);
+                                        if let Some(join) = old.join.take() {
+                                            let _ = join.join();
+                                        }
+                                    }
+                                    if let Some(handle) = spawn_hidden_live(
+                                        false,
+                                        hwnd,
+                                        pid,
+                                        ev_tx.clone(),
+                                        cfg_c.clone(),
+                                        locked_c.clone(),
+                                        fs_c.clone(),
+                                        preview_stop.clone(),
+                                        Some(preview_cache_c.clone()),
+                                    ) {
+                                        dock_live.insert(hwnd, handle);
+                                    }
+                                }
+                                WorkerCommand::StopDockLivePreview(hwnd) => {
+                                    if let Some(mut handle) = dock_live.remove(&hwnd) {
+                                        handle.stop.store(true, Ordering::Relaxed);
+                                        if let Some(join) = handle.join.take() {
+                                            let _ = join.join();
+                                        }
+                                    }
+                                    macdesk_win32::window_preview::restore_offscreen_preview(hwnd);
+                                }
+                                WorkerCommand::StartStageHiddenLive { hwnd, pid } => {
+                                    log_c.debug("preview", format!("启动台前隐藏动态抓帧 hwnd={hwnd} pid={pid}"));
+                                    if let Some(mut old) = stage_hidden_live.remove(&hwnd) {
+                                        old.stop.store(true, Ordering::Relaxed);
+                                        if let Some(join) = old.join.take() {
+                                            let _ = join.join();
+                                        }
+                                    }
+                                    if let Some(handle) = spawn_hidden_live(
+                                        true,
+                                        hwnd,
+                                        pid,
+                                        ev_tx.clone(),
+                                        cfg_c.clone(),
+                                        locked_c.clone(),
+                                        fs_c.clone(),
+                                        preview_stop.clone(),
+                                        None,
+                                    ) {
+                                        stage_hidden_live.insert(hwnd, handle);
+                                    } else {
+                                        let _ = ev_tx.send(WorkerEvent::StageHiddenLiveEnded { hwnd, pid });
+                                    }
+                                }
+                                WorkerCommand::StopStageHiddenLive(hwnd) => {
+                                    if let Some(mut handle) = stage_hidden_live.remove(&hwnd) {
+                                        handle.stop.store(true, Ordering::Relaxed);
+                                        if let Some(join) = handle.join.take() {
+                                            let _ = join.join();
+                                        }
+                                    }
+                                    macdesk_win32::window_preview::restore_offscreen_preview(hwnd);
+                                }
                                 WorkerCommand::RequestWindowPreview(hwnd) | WorkerCommand::RequestStagePreview(hwnd, _) => {
                                     let stage = match cmd {
                                         WorkerCommand::RequestStagePreview(_, request) => Some(request),
@@ -1894,7 +2096,21 @@ impl BackgroundRuntime {
                                                     if let Some(request) = slot.stage.as_ref() {
                                                         if minimized && request.pid == owner && Arc::strong_count(request) > 1 {
                                                             let start = Instant::now();
-                                                            let frame = macdesk_win32::window_preview::capture_window_print_fit(hwnd, request.bounds);
+                                                            // Fork v1.8.3 / PR28: minimized cards are cold-captured
+                                                            // once at the card aspect, then the window is restored
+                                                            // to its minimized placement. No persistent restore.
+                                                            let aspect = request.bounds.0 as f32
+                                                                / request.bounds.1.max(1) as f32;
+                                                            let frame = macdesk_win32::window_preview::capture_minimized_window_preview(
+                                                                hwnd,
+                                                                aspect,
+                                                            )
+                                                            .or_else(|| {
+                                                                macdesk_win32::window_preview::capture_window_print_fit(
+                                                                    hwnd,
+                                                                    request.bounds,
+                                                                )
+                                                            });
                                                             FALLBACK_US.fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
                                                             FALLBACK_COUNT.fetch_add(1, Ordering::Relaxed);
                                                             if let Some(frame) = frame.filter(|_| {
@@ -1956,8 +2172,28 @@ impl BackgroundRuntime {
                                 }
                                 WorkerCommand::UpdateConfig(c) => {
                                     let was_enabled = cfg_c.lock().dock.minimized_preview;
+                                    let was_live = cfg_c.lock().dock.experimental_live_minimized;
+                                    let was_stage_live = cfg_c.lock().stage_wall.experimental_live_previews;
                                     *cfg_c.lock() = Arc::new(*c);
                                     let now_enabled = cfg_c.lock().dock.minimized_preview;
+                                    let now_live = cfg_c.lock().dock.experimental_live_minimized;
+                                    let now_stage_live = cfg_c.lock().stage_wall.experimental_live_previews;
+                                    if was_live && !now_live {
+                                        for (_, mut handle) in dock_live.drain() {
+                                            handle.stop.store(true, Ordering::Relaxed);
+                                            if let Some(join) = handle.join.take() {
+                                                let _ = join.join();
+                                            }
+                                        }
+                                    }
+                                    if was_stage_live && !now_stage_live {
+                                        for (_, mut handle) in stage_hidden_live.drain() {
+                                            handle.stop.store(true, Ordering::Relaxed);
+                                            if let Some(join) = handle.join.take() {
+                                                let _ = join.join();
+                                            }
+                                        }
+                                    }
                                     if was_enabled && !now_enabled {
                                         preview_capture_inflight.lock().pending.clear();
                                         preview_capture_inflight.lock().stage_pending.clear();
@@ -2053,6 +2289,7 @@ impl BackgroundRuntime {
             let seen_h = seen_icons.clone();
             let cfg_h = cfg_shared.clone();
             let preview_cache_h = window_previews.clone();
+            let preview_jobs_h = preview_jobs.clone();
             let dpi_h = shared_dpi.clone();
             let bsig_h = backdrop_sig.clone();
             let locked_h = session_locked.clone();
@@ -2327,7 +2564,10 @@ impl BackgroundRuntime {
                                     unchanged_frames = 0;
                                 }
                                 let mut unchanged = false;
-                                if fg != 0 && !hwnds_h.lock().contains(&fg) {
+                                if fg != 0
+                                    && !hwnds_h.lock().contains(&fg)
+                                    && !preview_jobs_h.lock().active.contains(&fg)
+                                {
                                     unchanged = update_visible_preview(&preview_cache_h, fg) == Some(false);
                                 }
                                 unchanged_frames = if unchanged { unchanged_frames.saturating_add(1) } else { 0 };
@@ -2349,7 +2589,9 @@ impl BackgroundRuntime {
                                         // Grab the freshly focused window right away (non-blocking
                                         // BitBlt), in case it is minimized again before the 350ms
                                         // rolling tick or the 180ms debounce fires.
-                                        if !hwnds_h.lock().contains(&hwnd) {
+                                        if !hwnds_h.lock().contains(&hwnd)
+                                            && !preview_jobs_h.lock().active.contains(&hwnd)
+                                        {
                                             let _ = update_visible_preview(&preview_cache_h, hwnd);
                                         }
                                         pending_previews
@@ -2381,6 +2623,12 @@ impl BackgroundRuntime {
                                 .collect();
                             for hwnd in due {
                                 pending_previews.remove(&hwnd);
+                                // A PR28 cold capture briefly restores the minimized window
+                                // beneath the topmost cockpit; BitBlt here would cache the
+                                // cockpit instead of the app.
+                                if preview_jobs_h.lock().active.contains(&hwnd) {
+                                    continue;
+                                }
                                 if !Arc::clone(&cfg_h.lock()).dock.minimized_preview {
                                     break;
                                 }
@@ -3571,5 +3819,14 @@ mod foreground_probe_tests {
         assert_eq!(foreground_probe_interval_ms(&cfg, false, true), Some(500));
         assert_eq!(foreground_probe_interval_ms(&cfg, true, true), None);
         assert_eq!(foreground_probe_interval_ms(&cfg, false, false), None);
+    }
+
+    #[test]
+    fn dock_live_frame_interval_follows_config_and_clamps() {
+        assert_eq!(dock_live_frame_interval(10).as_millis(), 100);
+        assert_eq!(dock_live_frame_interval(20).as_millis(), 50);
+        assert_eq!(dock_live_frame_interval(5).as_millis(), 200);
+        assert_eq!(dock_live_frame_interval(0).as_millis(), 500);
+        assert_eq!(dock_live_frame_interval(99).as_millis(), 33);
     }
 }

@@ -184,6 +184,14 @@ pub enum AppAction {
     SeekMedia(f64),
     MediaControl(&'static str),
     PickMediaLyrics,
+    /// User explicitly allowed one SMTC source app to send track metadata for lyric lookup.
+    LyricsAllowApp(String),
+    /// User explicitly denied one SMTC source app; remembered so it is not asked again.
+    LyricsDenyApp(String),
+    /// Forget an allow/deny decision for one source app (it becomes unknown again).
+    LyricsForgetApp(String),
+    /// Copy the live local subtitle API endpoint and token as JSON for another app.
+    CopySubtitleApiInfo,
     SetMasterVolume(u8),
     StepMasterVolume(i32),
     ToggleMasterMute,

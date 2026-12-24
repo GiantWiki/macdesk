@@ -43,6 +43,13 @@ pub fn centered_island_lane(screen_width: f32) -> f32 {
     (screen_width - 460.0).clamp(144.0, ISLAND_MAX_WIDTH + ISLAND_EDGE_GAP * 2.0)
 }
 
+/// Compact pill width estimate for one external-subtitle line. The island view
+/// uses the same formula when deciding whether the text fits without expanding.
+pub fn subtitle_compact_width(text: &str) -> f32 {
+    let chars = text.chars().count() as f32;
+    (chars * 14.5 + 52.0).clamp(176.0, 320.0)
+}
+
 pub fn is_island_visible(cfg: &IslandConfig) -> bool {
     if !cfg.enabled {
         return false;
@@ -118,6 +125,18 @@ pub fn get_visible_tabs(cfg: &IslandConfig) -> Vec<IslandTab> {
 }
 
 pub fn resolve_compact_slot(cfg: &IslandConfig, st: &IslandRuntimeState) -> CompactSlot {
+    // External subtitle pushes (local HTTP API) own the compact pill unless a
+    // privacy indicator is active; they do not depend on any media session.
+    let privacy_visible = cfg.modules.notif.enabled && (st.cam_in_use || st.mic_in_use);
+    if st.subtitle_active && !st.subtitle_text.trim().is_empty() && !privacy_visible {
+        return CompactSlot {
+            slot: "subtitle".into(),
+            width: subtitle_compact_width(&st.subtitle_text),
+            tab: "media".into(),
+            badge_text: st.subtitle_text.clone(),
+            is_alert: false,
+        };
+    }
     for id in &cfg.order {
         let mod_cfg = match id.as_str() {
             "media" => &cfg.modules.media,
@@ -272,5 +291,26 @@ mod tests {
         let slot = resolve_compact_slot(&cfg, &st);
         assert_eq!(slot.slot, "privacy");
         assert!(slot.is_alert);
+    }
+
+    #[test]
+    fn external_subtitle_takes_compact_slot_but_yields_to_privacy() {
+        let cfg = IslandConfig::default();
+        let mut st = IslandRuntimeState::default();
+        st.subtitle_active = true;
+        st.subtitle_text = "这是一句外部字幕".into();
+        let slot = resolve_compact_slot(&cfg, &st);
+        assert_eq!(slot.slot, "subtitle");
+        assert_eq!(slot.badge_text, "这是一句外部字幕");
+        assert!(slot.width >= 176.0 && slot.width <= 320.0);
+
+        st.mic_in_use = true;
+        let slot = resolve_compact_slot(&cfg, &st);
+        assert_eq!(slot.slot, "privacy");
+
+        st.mic_in_use = false;
+        st.subtitle_active = false;
+        let slot = resolve_compact_slot(&cfg, &st);
+        assert_eq!(slot.slot, "idle");
     }
 }

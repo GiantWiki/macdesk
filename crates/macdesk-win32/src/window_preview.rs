@@ -24,6 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, PW_RENDERFULLCONTENT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WINDOWPLACEMENT,
 };
+use windows_core::Interface;
 
 /// Longest edge keeps thumbnails crisp at high DPI without wasting VRAM.
 pub const PREVIEW_MAX_WIDTH: u32 = 480;
@@ -422,6 +423,887 @@ pub fn capture_window_print_fit(hwnd_id: isize, bounds: (u32, u32)) -> Option<Ic
     }
 }
 
+#[derive(Clone, Copy)]
+struct WgcColorMode {
+    hdr: bool,
+    sdr_white_scale: f32,
+}
+
+/// Detects whether the window sits on an HDR-composited output (scRGB/HDR10), and if so
+/// reads the user's SDR-white multiplier so scRGB frames can be normalized before tone mapping.
+fn wgc_color_mode(
+    device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    hwnd: HWND,
+) -> WgcColorMode {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+    };
+    use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIOutput6, IDXGIDevice};
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let hdr = (|| -> Option<bool> {
+        let dxgi: IDXGIDevice = device.cast().ok()?;
+        unsafe {
+            let adapter: IDXGIAdapter = dxgi.GetAdapter().ok()?;
+            for index in 0..32u32 {
+                let output = adapter.EnumOutputs(index).ok()?;
+                let Ok(output6) = output.cast::<IDXGIOutput6>() else {
+                    continue;
+                };
+                let Ok(desc) = output6.GetDesc1() else {
+                    continue;
+                };
+                if desc.Monitor == monitor {
+                    return Some(matches!(
+                        desc.ColorSpace,
+                        DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+                            | DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                    ));
+                }
+            }
+        }
+        None
+    })()
+    .unwrap_or(false);
+    WgcColorMode {
+        hdr,
+        sdr_white_scale: if hdr {
+            monitor_sdr_white_scale(monitor).unwrap_or(2.5)
+        } else {
+            1.0
+        },
+    }
+}
+
+fn monitor_sdr_white_scale(
+    monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+) -> Option<f32> {
+    use windows::Win32::Devices::Display::{
+        DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+        DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+    };
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFOEXW};
+
+    unsafe {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(monitor, &mut info.monitorInfo).as_bool() {
+            return None;
+        }
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        if GetDisplayConfigBufferSizes(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut path_count,
+            &mut mode_count,
+        )
+        .0
+            != 0
+            || path_count == 0
+            || path_count > 64
+        {
+            return None;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        if QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        )
+        .0
+            != 0
+        {
+            return None;
+        }
+        for path in paths.iter().take(path_count as usize) {
+            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+            source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            source.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+            source.header.adapterId = path.sourceInfo.adapterId;
+            source.header.id = path.sourceInfo.id;
+            if DisplayConfigGetDeviceInfo(&mut source.header) != 0
+                || source.viewGdiDeviceName != info.szDevice
+            {
+                continue;
+            }
+            let mut level = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
+            level.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+            level.header.size = size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32;
+            level.header.adapterId = path.targetInfo.adapterId;
+            level.header.id = path.targetInfo.id;
+            if DisplayConfigGetDeviceInfo(&mut level.header) == 0 && level.SDRWhiteLevel > 0 {
+                // SDRWhiteLevel is (SDR white nits / 80) * 1000, which is also the scRGB
+                // multiplier of SDR white in a linear frame (e.g. 200 nits -> 2.5).
+                return Some((level.SDRWhiteLevel as f32 / 1000.0).clamp(0.5, 8.0));
+            }
+        }
+        None
+    }
+}
+
+fn f16_to_f32(half: u16) -> f32 {
+    let sign = ((half as u32) & 0x8000) << 16;
+    let exp = ((half >> 10) & 0x1f) as i32;
+    let mant = (half & 0x03ff) as u32;
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut e = -14i32;
+            let mut m = mant;
+            while m & 0x400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (((e + 127) as u32) << 23) | ((m & 0x3ff) << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (mant << 13)
+    } else {
+        sign | (((exp - 15 + 127) as u32) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
+}
+
+fn linear_to_srgb_u8(linear: f32) -> u8 {
+    let x = if linear.is_finite() {
+        linear.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let s = if x <= 0.003_130_8 {
+        12.92 * x
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// scRGB uses 1.0 = 80 nits; SDR white is `sdr_white_scale` (typically 2.5 for 200 nits).
+/// Normalize so SDR white = 1.0, then roll off HDR highlights only (values > 0.95) instead
+/// of clipping them channel-by-channel at 1.0.
+fn tone_map_scrgb_channel(nits80: f32, sdr_white_scale: f32) -> u8 {
+    if !nits80.is_finite() {
+        return 0;
+    }
+    let x = (nits80 / sdr_white_scale.max(0.05)).max(0.0);
+    let mapped = if x <= 0.95 {
+        x
+    } else {
+        0.95 + 0.05 * (1.0 - (-(x - 0.95) / 0.05).exp())
+    };
+    linear_to_srgb_u8(mapped)
+}
+
+/// Down-samples an FP16 linear (scRGB) capture to the preview bounds and converts it to
+/// opaque BGRA8 sRGB. Sampling happens before tone mapping so 4K windows stay cheap.
+fn convert_hdr_frame(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    bounds: (u32, u32),
+    sdr_white_scale: f32,
+) -> Option<IconBitmap> {
+    if width < 2 || height < 2 || stride < width as usize * 8 {
+        return None;
+    }
+    let required = (height as usize - 1)
+        .checked_mul(stride)?
+        .checked_add(width as usize * 8)?;
+    if src.len() < required {
+        return None;
+    }
+    let (dw, dh) = fit_pixels(width, height, bounds)?;
+    let axis = |i: u32, from: u32, to: u32| {
+        let pos = ((i as f64 + 0.5) * from as f64 / to as f64 - 0.5)
+            .clamp(0.0, (from - 1) as f64);
+        let lo = pos as usize;
+        (
+            lo,
+            (lo + 1).min(from as usize - 1),
+            (pos - lo as f64) as f32,
+        )
+    };
+    let channel = |x: usize, y: usize, c: usize| -> f32 {
+        let off = y * stride + x * 8 + c * 2;
+        f16_to_f32(u16::from_le_bytes([src[off], src[off + 1]]))
+    };
+    let mut out = vec![255u8; dw as usize * dh as usize * 4];
+    for (y, row) in out.chunks_exact_mut(dw as usize * 4).enumerate() {
+        let (y0, y1, ty) = axis(y as u32, height, dh);
+        let w00 = 1.0 - ty;
+        for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+            let (x0, x1, tx) = axis(x as u32, width, dw);
+            let top_l = w00 * (1.0 - tx);
+            let top_r = w00 * tx;
+            let bot_l = ty * (1.0 - tx);
+            let bot_r = ty * tx;
+            let mut rgb = [0f32; 3];
+            for (c, channel_out) in rgb.iter_mut().enumerate() {
+                *channel_out = channel(x0, y0, c) * top_l
+                    + channel(x1, y0, c) * top_r
+                    + channel(x0, y1, c) * bot_l
+                    + channel(x1, y1, c) * bot_r;
+            }
+            let r = tone_map_scrgb_channel(rgb[0], sdr_white_scale);
+            let g = tone_map_scrgb_channel(rgb[1], sdr_white_scale);
+            let b = tone_map_scrgb_channel(rgb[2], sdr_white_scale);
+            pixel[0] = b;
+            pixel[1] = g;
+            pixel[2] = r;
+            pixel[3] = 255;
+        }
+    }
+    if out.chunks_exact(4).all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0)
+        || looks_like_unpainted_body(&out, dw, dh)
+    {
+        return None;
+    }
+    Some(IconBitmap {
+        width: dw,
+        height: dh,
+        pixels: out,
+    })
+}
+
+/// Windows Graphics Capture window session. Captures the DWM-composited window (including
+/// Chromium hardware-video layers that PrintWindow leaves black). HDR capture is deliberately
+/// left disabled so WGC returns the compositor's tone-mapped SDR BGRA frame instead of raw
+/// scRGB values that would appear overexposed.
+pub struct WgcWindowCapture {
+    device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    pool: windows::Graphics::Capture::Direct3D11CaptureFramePool,
+    session: windows::Graphics::Capture::GraphicsCaptureSession,
+    sdr_white_scale: f32,
+    #[allow(clippy::type_complexity)]
+    staging: Option<(
+        u32,
+        u32,
+        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+        windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    )>,
+}
+
+impl Drop for WgcWindowCapture {
+    fn drop(&mut self) {
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+}
+
+impl WgcWindowCapture {
+    pub fn new(hwnd_id: isize) -> Option<Self> {
+        use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
+        use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+        use windows::Graphics::DirectX::DirectXPixelFormat;
+        use windows::Win32::Foundation::HMODULE;
+        use windows::Win32::Graphics::Direct3D::{
+            D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_11_1,
+        };
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+            ID3D11Device, ID3D11DeviceContext,
+        };
+        use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+        use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice;
+        use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+        use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+
+        let hwnd = hwnd_from_isize(hwnd_id);
+        if hwnd.0.is_null() {
+            return None;
+        }
+        unsafe {
+            // WGC/WinRT activation needs a Windows Runtime apartment on this worker thread.
+            let _ = RoInitialize(RO_INIT_MULTITHREADED);
+            let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+            let mut device: Option<ID3D11Device> = None;
+            let mut context: Option<ID3D11DeviceContext> = None;
+            let mut result = D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            );
+            if result.is_err() || device.is_none() || context.is_none() {
+                device = None;
+                context = None;
+                result = D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_WARP,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                );
+            }
+            result.ok()?;
+            let device = device?;
+            let context = context?;
+            let dxgi: IDXGIDevice = device.cast().ok()?;
+            let inspectable = CreateDirect3D11DeviceFromDXGIDevice(&dxgi).ok()?;
+            let winrt_device: IDirect3DDevice = inspectable.cast().ok()?;
+            let interop: IGraphicsCaptureItemInterop =
+                windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().ok()?;
+            let item: GraphicsCaptureItem = interop.CreateForWindow(hwnd).ok()?;
+            let size = item.Size().ok()?;
+            if size.Width < 16 || size.Height < 16 {
+                return None;
+            }
+            let mode = wgc_color_mode(&device, hwnd);
+            // On HDR outputs WGC must be asked for the FP16 scRGB pool; the 8-bit pool has
+            // already clipped/washed out HDR highlights before we can tone map it.
+            let mut formats = Vec::with_capacity(2);
+            if mode.hdr {
+                formats.push(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT);
+            }
+            formats.push(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM);
+            let mut chosen = None;
+            for format in formats {
+                let pixel_format = if format
+                    == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT
+                {
+                    DirectXPixelFormat::R16G16B16A16Float
+                } else {
+                    DirectXPixelFormat::B8G8R8A8UIntNormalized
+                };
+                let Ok(pool) =
+                    Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt_device, pixel_format, 2, size)
+                else {
+                    continue;
+                };
+                let Ok(session) = pool.CreateCaptureSession(&item) else {
+                    let _ = pool.Close();
+                    continue;
+                };
+                let _ = session.SetIsCursorCaptureEnabled(false);
+                let _ = session.SetIsBorderRequired(false);
+                if session.StartCapture().is_ok() {
+                    chosen = Some((format, pool, session));
+                    break;
+                }
+                let _ = session.Close();
+                let _ = pool.Close();
+            }
+            let (format, pool, session) = chosen?;
+            let sdr_white_scale = if format
+                == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT
+            {
+                mode.sdr_white_scale
+            } else {
+                1.0
+            };
+            Some(Self {
+                device,
+                context,
+                pool,
+                session,
+                sdr_white_scale,
+                staging: None,
+            })
+        }
+    }
+
+    pub fn capture(&mut self, bounds: (u32, u32)) -> Option<IconBitmap> {
+        let deadline = std::time::Instant::now() + Duration::from_millis(550);
+        loop {
+            if let Ok(frame) = self.pool.TryGetNextFrame() {
+                if let Some(bitmap) = self.decode_frame(&frame, bounds) {
+                    return Some(bitmap);
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    }
+
+    fn decode_frame(
+        &mut self,
+        frame: &windows::Graphics::Capture::Direct3D11CaptureFrame,
+        bounds: (u32, u32),
+    ) -> Option<IconBitmap> {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+            D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Texture2D,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+        };
+        use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
+
+        let surface = frame.Surface().ok()?;
+        let access: IDirect3DDxgiInterfaceAccess = surface.cast().ok()?;
+        let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.ok()?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        if !matches!(
+            desc.Format,
+            DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R16G16B16A16_FLOAT
+        ) || desc.Width < 2
+            || desc.Height < 2
+        {
+            return None;
+        }
+        let staging_matches = self.staging.as_ref().is_some_and(|(w, h, format, _)| {
+            *w == desc.Width && *h == desc.Height && *format == desc.Format
+        });
+        if !staging_matches {
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Width: desc.Width,
+                Height: desc.Height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: desc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut staging: Option<ID3D11Texture2D> = None;
+            unsafe {
+                self.device
+                    .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+                    .ok()?;
+            }
+            let staging = staging?;
+            self.staging = Some((desc.Width, desc.Height, desc.Format, staging));
+        }
+        let staging = self.staging.as_ref()?.3.clone();
+        unsafe {
+            self.context.CopyResource(&staging, &texture);
+        }
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            self.context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .ok()?;
+        }
+        let result = if mapped.pData.is_null() || mapped.RowPitch == 0 {
+            None
+        } else {
+            (|| {
+                let stride = mapped.RowPitch as usize;
+                let fp16 = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+                let row_bytes = desc.Width as usize * if fp16 { 8 } else { 4 };
+                let needed = (desc.Height as usize - 1)
+                    .checked_mul(stride)?
+                    .checked_add(row_bytes)?;
+                let src =
+                    unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, needed) };
+                if fp16 {
+                    convert_hdr_frame(
+                        src,
+                        desc.Width,
+                        desc.Height,
+                        stride,
+                        bounds,
+                        self.sdr_white_scale,
+                    )
+                } else {
+                    let (dw, dh) = fit_pixels(desc.Width, desc.Height, bounds)?;
+                    convert_frame(src, desc.Width, desc.Height, stride, (dw, dh))
+                }
+            })()
+        };
+        unsafe {
+            self.context.Unmap(&staging, 0);
+        }
+        result
+    }
+}
+
+/// Preferred modern capture for a restored Chromium/Electron window.
+/// WGC reads the composited window (capturing hardware video), with the PrintWindow path kept
+/// as portable fallback for systems where WGC is unavailable.
+pub fn capture_window_modern_fit(hwnd_id: isize, bounds: (u32, u32)) -> Option<IconBitmap> {
+    if let Some(mut capture) = WgcWindowCapture::new(hwnd_id) {
+        if let Some(bitmap) = capture.capture(bounds) {
+            return Some(bitmap);
+        }
+    }
+    capture_window_print_fit(hwnd_id, bounds)
+}
+
+struct MinimizedPlacementGuard {
+    hwnd: HWND,
+    placement: WINDOWPLACEMENT,
+    restore: bool,
+}
+
+impl Drop for MinimizedPlacementGuard {
+    fn drop(&mut self) {
+        if self.restore {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPlacement(
+                    self.hwnd,
+                    &self.placement,
+                );
+            }
+        }
+    }
+}
+
+/// PR28 / fork v1.8.3 cold capture for an already-minimized Stage Wall card.
+/// Briefly restores the window without activation beneath the topmost cockpit, lays it out at
+/// the card aspect, asks it to paint via `PrintWindow`, then restores its exact minimized
+/// placement. Not a live preview and never called by Dock hover.
+pub fn capture_minimized_window_preview(hwnd_id: isize, target_aspect: f32) -> Option<IconBitmap> {
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, GWL_EXSTYLE, SetWindowPos, ShowWindow,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE,
+        SW_SHOWNOACTIVATE, WS_EX_TOPMOST,
+    };
+    if hwnd_id == 0 {
+        return None;
+    }
+    unsafe {
+        let hwnd = hwnd_from_isize(hwnd_id);
+        if hwnd.0.is_null()
+            || !IsWindow(Some(hwnd)).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || !IsIconic(hwnd).as_bool()
+            || IsHungAppWindow(hwnd).as_bool()
+        {
+            return None;
+        }
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return None;
+        }
+        // A topmost target could rise above the Stage Wall during its brief restore.
+        if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) != 0 {
+            return None;
+        }
+        let mut placement = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if GetWindowPlacement(hwnd, &mut placement).is_err()
+            || (placement.showCmd != SW_SHOWMINIMIZED.0 as u32
+                && placement.showCmd != SW_SHOWMINNOACTIVE.0 as u32)
+        {
+            return None;
+        }
+        let mut guard = MinimizedPlacementGuard {
+            hwnd,
+            placement,
+            restore: true,
+        };
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        let normal_w = placement.rcNormalPosition.right - placement.rcNormalPosition.left;
+        if target_aspect.is_finite() && (0.35..=5.0).contains(&target_aspect) && normal_w >= 160 {
+            let dpi = GetDpiForWindow(hwnd);
+            let dpi_scale: f32 = if dpi >= 96 { dpi as f32 / 96.0 } else { 1.0 };
+            let desired_w = ((1200.0 * dpi_scale).round() as i32).max(normal_w);
+            let width = desired_w.clamp(640, 2600);
+            let mut height = ((width as f32) / target_aspect).round() as i32;
+            let mut resized_width = width;
+            if height > 2400 {
+                height = 2400;
+                resized_width = ((height as f32) * target_aspect).round() as i32;
+            } else if height < 320 {
+                height = 320;
+                resized_width = ((height as f32) * target_aspect).round() as i32;
+            }
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                resized_width,
+                height,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            // Let Electron/Chromium reflow to the card-like size before the first paint.
+            std::thread::sleep(Duration::from_millis(240));
+        }
+        let mut wgc = WgcWindowCapture::new(hwnd_id);
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(100));
+            if GetForegroundWindow() == hwnd {
+                // The user took over while it was briefly visible; never yank it back.
+                guard.restore = false;
+                return None;
+            }
+            // WGC reads the composited window (hardware video works; HDR is tone-mapped to
+            // SDR). PrintWindow is kept only as a fallback for older/unavailable WGC.
+            if let Some(bmp) = wgc
+                .as_mut()
+                .and_then(|capture| capture.capture((PREVIEW_MAX_WIDTH, PREVIEW_MAX_HEIGHT)))
+            {
+                return Some(bmp);
+            }
+            if let Some(bmp) = capture_window_print(hwnd_id) {
+                return Some(bmp);
+            }
+            if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+                guard.restore = false;
+                return None;
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone)]
+struct OffscreenPreview {
+    original: WINDOWPLACEMENT,
+    original_exstyle: isize,
+}
+
+/// Minimized Chromium/Electron windows currently restored **in place but invisible**
+/// (`WS_EX_LAYERED` + alpha 0) for the opt-in Dock live preview. WGC can capture hardware video
+/// only while the window is on-screen; leaving it visible would flash the real app on the
+/// desktop, so it stays on its original screen position at zero opacity and is restored to
+/// minimized placement on release. Kept outside the worker so the UI thread can clear the
+/// layered style synchronously before focusing/minimizing/closing the window.
+static OFFSCREEN_PREVIEWS: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<isize, OffscreenPreview>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Chromium/Electron apps that keep rendering a composited surface while restored hidden.
+pub fn supports_live_minimized_preview(exe_path: &str) -> bool {
+    let exe = exe_path.trim().to_ascii_lowercase();
+    [
+        "chrome.exe",
+        "msedge.exe",
+        "brave.exe",
+        "opera.exe",
+        "vivaldi.exe",
+        "chromium.exe",
+        "discord.exe",
+        "discorddevelopment.exe",
+        "discordptb.exe",
+        "discordcanary.exe",
+    ]
+    .iter()
+    .any(|name| exe.ends_with(name))
+}
+
+/// Restores one minimized Chromium/Electron window in place with zero layered opacity so WGC
+/// can capture live video for the opt-in Dock preview without showing the window on the
+/// user's desktop. Never touches windows that already use a layered style.
+/// Only ever called when `dock.experimental_live_minimized` is enabled and that app's Dock
+/// preview is actually open.
+pub fn begin_offscreen_preview(hwnd_id: isize, pid: u32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPlacement,
+        GWL_EXSTYLE, LWA_ALPHA, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+        WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    };
+    use windows::Win32::Foundation::COLORREF;
+    unsafe {
+        let hwnd = hwnd_from_isize(hwnd_id);
+        if !crate::windows::window_belongs_to_process(hwnd_id, pid)
+            || !IsWindowVisible(hwnd).as_bool()
+            || !IsIconic(hwnd).as_bool()
+            || IsHungAppWindow(hwnd).as_bool()
+            || GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0
+        {
+            return false;
+        }
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return false;
+        }
+        let original_exstyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        // Do not overwrite another application's own layered opacity.
+        if original_exstyle & WS_EX_LAYERED.0 as isize != 0 {
+            return false;
+        }
+        let mut original = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if GetWindowPlacement(hwnd, &mut original).is_err()
+            || (original.showCmd != SW_SHOWMINIMIZED.0 as u32
+                && original.showCmd != SW_SHOWMINNOACTIVE.0 as u32)
+        {
+            return false;
+        }
+        let restore_style = |hwnd: HWND| {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, original_exstyle);
+        };
+        // Make the window fully transparent while it is still minimized, before restoring it.
+        let _ = SetWindowLongPtrW(
+            hwnd,
+            GWL_EXSTYLE,
+            original_exstyle | WS_EX_LAYERED.0 as isize | WS_EX_TRANSPARENT.0 as isize,
+        );
+        let hidden_style = WS_EX_LAYERED.0 as isize | WS_EX_TRANSPARENT.0 as isize;
+        if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & hidden_style != hidden_style {
+            restore_style(hwnd);
+            return false;
+        }
+        if SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA).is_err() {
+            restore_style(hwnd);
+            return false;
+        }
+        let mut placement = original;
+        placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+        placement.flags.0 = 0;
+        if SetWindowPlacement(hwnd, &placement).is_err() || IsIconic(hwnd).as_bool() {
+            let _ = SetWindowPlacement(hwnd, &original);
+            restore_style(hwnd);
+            return false;
+        }
+        // WGC cannot capture hardware video from an off-screen window. The restored window
+        // must overlap the desktop, but alpha 0 keeps it invisible to the user.
+        let mut actual = RECT::default();
+        if GetWindowRect(hwnd, &mut actual).is_err()
+            || actual.right <= GetSystemMetrics(SM_XVIRTUALSCREEN)
+            || actual.left >= GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN)
+            || actual.bottom <= GetSystemMetrics(SM_YVIRTUALSCREEN)
+            || actual.top >= GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN)
+            || crate::windows::is_window_foreground(hwnd_id)
+        {
+            let _ = SetWindowPlacement(hwnd, &original);
+            restore_style(hwnd);
+            return false;
+        }
+        let mut active = OFFSCREEN_PREVIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        if active.contains_key(&hwnd_id) {
+            let _ = SetWindowPlacement(hwnd, &original);
+            restore_style(hwnd);
+            return false;
+        }
+        active.insert(
+            hwnd_id,
+            OffscreenPreview {
+                original,
+                original_exstyle,
+            },
+        );
+        true
+    }
+}
+
+pub fn offscreen_preview_active(hwnd_id: isize) -> bool {
+    OFFSCREEN_PREVIEWS
+        .lock()
+        .map_or(false, |active| active.contains_key(&hwnd_id))
+}
+
+pub fn offscreen_preview_still_valid(hwnd_id: isize, pid: u32) -> bool {
+    let Some(entry) = OFFSCREEN_PREVIEWS
+        .lock()
+        .ok()
+        .and_then(|active| active.get(&hwnd_id).cloned())
+    else {
+        return false;
+    };
+    if !crate::windows::window_belongs_to_process(hwnd_id, pid)
+        || crate::windows::is_window_foreground(hwnd_id)
+    {
+        return false;
+    }
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let hwnd = hwnd_from_isize(hwnd_id);
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+        };
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let hidden_style = WS_EX_LAYERED.0 as isize | WS_EX_TRANSPARENT.0 as isize;
+        GetWindowPlacement(hwnd, &mut placement).is_ok()
+            && !IsIconic(hwnd).as_bool()
+            && style & hidden_style == hidden_style
+            && placement.rcNormalPosition.left == entry.original.rcNormalPosition.left
+            && placement.rcNormalPosition.top == entry.original.rcNormalPosition.top
+            && placement.rcNormalPosition.right == entry.original.rcNormalPosition.right
+            && placement.rcNormalPosition.bottom == entry.original.rcNormalPosition.bottom
+    }
+}
+
+/// Restores the saved minimized placement and forgets the hidden-preview lease.
+pub fn restore_offscreen_preview(hwnd_id: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowLongPtrW, SetWindowPlacement, GWL_EXSTYLE,
+    };
+    let entry = OFFSCREEN_PREVIEWS
+        .lock()
+        .ok()
+        .and_then(|mut active| active.remove(&hwnd_id));
+    let Some(entry) = entry else {
+        return false;
+    };
+    unsafe {
+        let hwnd = hwnd_from_isize(hwnd_id);
+        if IsWindow(Some(hwnd)).as_bool() {
+            let _ = SetWindowPlacement(hwnd, &entry.original);
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, entry.original_exstyle);
+            return true;
+        }
+    }
+    false
+}
+
+/// Drops the lease without restoring placement (the user took over the window).
+pub fn forget_offscreen_preview(hwnd_id: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowLongPtrW, GWL_EXSTYLE,
+    };
+    let entry = OFFSCREEN_PREVIEWS
+        .lock()
+        .ok()
+        .and_then(|mut active| active.remove(&hwnd_id));
+    if let Some(entry) = entry {
+        unsafe {
+            let hwnd = hwnd_from_isize(hwnd_id);
+            if IsWindow(Some(hwnd)).as_bool() {
+                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, entry.original_exstyle);
+            }
+        }
+    }
+}
+
 /// Explicit Stage Wall live preview. The target keeps its own size, and DWM
 /// supplies live frames. Only the cockpit can request a temporary restore.
 pub struct StageLivePreview {
@@ -622,10 +1504,9 @@ fn run_supervisor(shared: Arc<SupervisorShared>) {
                             task.phase = LeasePhase::Monitoring(monitor);
                             parallel_releases.push(task);
                         } else if monitoring_still_valid(&task, &monitor) {
-                            let cover_visible = task.cover == 0
-                                || unsafe {
-                                    IsWindowVisible(hwnd_from_isize(task.cover)).as_bool()
-                                };
+                            let cover_visible = unsafe {
+                                IsWindowVisible(hwnd_from_isize(task.cover)).as_bool()
+                            };
                             if cover_visible {
                                 task.phase = LeasePhase::Monitoring(monitor);
                                 task.next_check =
@@ -709,11 +1590,7 @@ fn begin_lease(task: &LeaseTask) -> Option<MonitoringState> {
     let target = hwnd_from_isize(hwnd);
     unsafe {
         let original = crate::windows::window_restore_rect(hwnd)?;
-        let source_eligible = if cover == 0 {
-            dock_source_eligible(hwnd, pid)
-        } else {
-            covered_source(cover, hwnd, pid, original, auto)
-        };
+        let source_eligible = covered_source(cover, hwnd, pid, original, auto);
         if !source_eligible
             || !IsIconic(target).as_bool()
             || task.control.stop_reason() != LEASE_ACTIVE
@@ -942,13 +1819,6 @@ impl StageLivePreview {
         Self::begin(cover, hwnd, pid, true, aspect)
     }
 
-    /// Experimental Dock hover preview: restore a minimized window temporarily for a live
-    /// DWM thumbnail without resizing or moving it. The caller owns the lease for as long
-    /// as the hover preview is open; dropping it re-minimizes unless the user took over.
-    pub fn start_dock_preview(hwnd: isize, pid: u32) -> Option<Self> {
-        Self::begin(0, hwnd, pid, true, None)
-    }
-
     fn begin(cover: isize, hwnd: isize, pid: u32, auto: bool, resize_aspect: Option<f32>) -> Option<Self> {
         let supervisor = SUPERVISOR.as_ref()?;
         {
@@ -1030,30 +1900,6 @@ fn covered_source(
     }
 }
 
-/// Dock hover restoration does not need a covering cockpit rectangle and must never resize
-/// the source, so it only requires a healthy, normal, non-topmost application window.
-fn dock_source_eligible(hwnd: isize, pid: u32) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TOPMOST,
-    };
-    let target = hwnd_from_isize(hwnd);
-    let mut cloaked = 0u32;
-    unsafe {
-        crate::windows::window_belongs_to_process(hwnd, pid)
-            && IsWindowVisible(target).as_bool()
-            && !IsHungAppWindow(target).as_bool()
-            && GetWindowLongPtrW(target, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize == 0
-            && DwmGetWindowAttribute(
-                target,
-                DWMWA_CLOAKED,
-                &mut cloaked as *mut u32 as *mut c_void,
-                size_of::<u32>() as u32,
-            )
-            .is_ok()
-            && cloaked == 0
-    }
-}
-
 /// Returns the raw window rect; kept private helper for callers that need it.
 #[allow(dead_code)]
 pub fn window_hwnd(hwnd_id: isize) -> HWND {
@@ -1063,6 +1909,56 @@ pub fn window_hwnd(hwnd_id: isize) -> HWND {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f16_decoder_matches_ieee_half_examples() {
+        assert_eq!(f16_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_to_f32(0x4300), 3.5);
+        assert!((f16_to_f32(0x3770) - 0.46484375).abs() < 1e-6);
+        assert_eq!(f16_to_f32(0x0000), 0.0);
+    }
+
+    #[test]
+    fn discord_channels_share_live_minimized_preview_support() {
+        for exe in [
+            r"C:\Apps\Discord.exe",
+            r"C:\Apps\DiscordDevelopment.exe",
+            r"C:\Apps\DiscordPTB.exe",
+            r"C:\Apps\DiscordCanary.exe",
+        ] {
+            assert!(
+                supports_live_minimized_preview(exe),
+                "all Discord channels must share the opt-in live preview path: {exe}"
+            );
+        }
+        assert!(!supports_live_minimized_preview(r"C:\Apps\DiscordHelper.exe"));
+    }
+
+    #[test]
+    fn scrgb_tone_map_restores_sdr_colors_and_rolls_off_hdr_highlights() {
+        // Known SDR window colors captured as scRGB FP16 on a 280-nit SDR-white
+        // (3.5x) HDR output: the tone mapper must return the original sRGB values.
+        let white = tone_map_scrgb_channel(3.5, 3.5);
+        assert!((252..=254).contains(&white), "SDR white -> {white}");
+        let blue_sdr = [
+            linear_to_srgb_u8(0.009_721),
+            linear_to_srgb_u8(0.102_242),
+            linear_to_srgb_u8(0.401_978),
+        ];
+        let blue_mapped = [
+            tone_map_scrgb_channel(0.033_996_58, 3.5),
+            tone_map_scrgb_channel(0.357_666_02, 3.5),
+            tone_map_scrgb_channel(1.406_25, 3.5),
+        ];
+        for (actual, expected) in blue_mapped.into_iter().zip(blue_sdr) {
+            assert!((actual as i32 - expected as i32).abs() <= 1, "{actual} vs {expected}");
+        }
+        // HDR headroom above SDR white compresses towards white instead of clipping
+        // at the 8-bit pool boundary.
+        let highlight = tone_map_scrgb_channel(3.5 * 4.0, 3.5);
+        assert!(highlight >= 254);
+        assert_eq!(tone_map_scrgb_channel(f32::NAN, 3.5), 0);
+    }
 
     #[test]
     fn rejected_preview_releases_dc_and_bitmap() {

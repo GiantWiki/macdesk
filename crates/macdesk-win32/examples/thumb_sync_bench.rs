@@ -80,6 +80,7 @@ fn main() -> anyhow::Result<()> {
                     bottom: 130 + (i as i32 / 4) * 150,
                 },
                 src_crop: None,
+                cover: false,
             })
             .collect();
         manager.sync_slots_ex(dest.0 as isize, &slots);

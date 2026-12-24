@@ -268,6 +268,8 @@ pub struct StageWindowCard {
 #[derive(Debug, Clone, Default)]
 pub struct IslandRuntimeState {
     pub media: MediaState,
+    pub subtitle_active: bool,
+    pub subtitle_text: String,
     pub timer_running: bool,
     pub timer_remaining_sec: u32,
     pub timer_total_sec: u32,

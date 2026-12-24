@@ -3,11 +3,13 @@ mod visual;
 pub(super) use visual::capture as capture_test_frame;
 use crate::actions::AppAction;
 use super::media_controls::draw_transport;
-use macdesk_core::config::{should_reserve_menubar_work_area, MacDeskConfig};
+use macdesk_core::config::{
+    should_reserve_menubar_work_area, LyricsOnlineDecision, MacDeskConfig,
+};
 use macdesk_core::dock_metrics::Spring;
 use macdesk_core::island_model::{
     centered_island_lane, get_visible_tabs, is_island_visible, resolve_compact_slot,
-    ISLAND_EDGE_GAP, ISLAND_MAX_WIDTH,
+    subtitle_compact_width, ISLAND_EDGE_GAP, ISLAND_MAX_WIDTH,
 };
 use macdesk_core::state::{AppSnapshot, IslandRuntimeState, MediaState};
 use macdesk_gfx::canvas::{GlassCanvas, RectF};
@@ -37,6 +39,121 @@ fn animate_axis(axis: &mut Spring, target: f32, dt: f32) -> bool {
 struct Hit {
     rect: RectF,
     action: AppAction,
+}
+
+#[derive(Clone)]
+struct ExternalSubtitle {
+    text: String,
+    translation: Option<String>,
+    source: String,
+    expires_at: Instant,
+    shown_at: Instant,
+    layout: Option<SubtitleLayout>,
+    compact_layout: Option<SubtitleLayout>,
+}
+
+#[derive(Clone, Copy)]
+struct SubtitleLayout {
+    main_h: f32,
+    translation_h: f32,
+    content_h: f32,
+    band_h: f32,
+    /// True when the wrapped content is taller than the band and must scroll.
+    overflows: bool,
+}
+
+const SUBTITLE_TEXT_WIDTH: f32 = 380.0; // 436px pill - 32 body inset - 24 band padding
+const SUBTITLE_MAIN_SIZE: f32 = 15.0;
+const SUBTITLE_TRANSLATION_SIZE: f32 = 13.0;
+const SUBTITLE_LINE_GAP: f32 = 3.0;
+const SUBTITLE_PAD_Y: f32 = 8.0;
+const SUBTITLE_BAND_MIN_H: f32 = 46.0;
+const SUBTITLE_BAND_MAX_H: f32 = 360.0;
+const ISLAND_MEDIA_BASE_H: f32 = 252.0;
+const ISLAND_MEDIA_BAND_BASE_H: f32 = 46.0;
+const ISLAND_WINDOW_HEIGHT_SLACK: f32 = 18.0;
+const SUBTITLE_SCROLL_SPEED: f32 = 28.0;
+const SUBTITLE_SCROLL_TOP_HOLD: f32 = 1.4;
+const SUBTITLE_SCROLL_BOTTOM_HOLD: f32 = 1.4;
+const SUBTITLE_SCROLL_FRAME_MS: u32 = 33;
+const SUBTITLE_COMPACT_MAIN_SIZE: f32 = 14.0;
+const SUBTITLE_COMPACT_TRANSLATION_SIZE: f32 = 12.0;
+const SUBTITLE_COMPACT_LINE_GAP: f32 = 2.0;
+const SUBTITLE_COMPACT_PAD_Y: f32 = 5.0;
+const SUBTITLE_COMPACT_MIN_H: f32 = 30.0;
+const SUBTITLE_COMPACT_MAX_H: f32 = 260.0;
+
+fn subtitle_layout_with(
+    main_h: f32,
+    translation_h: Option<f32>,
+    gap: f32,
+    pad_y: f32,
+    min_h: f32,
+    max_h: f32,
+) -> SubtitleLayout {
+    let gap = if translation_h.is_some() { gap } else { 0.0 };
+    let translation_h = translation_h.unwrap_or(0.0);
+    let content_h = main_h + gap + translation_h;
+    let needed_h = content_h + pad_y * 2.0;
+    let overflows = needed_h > max_h + 0.01;
+    let band_h = needed_h.max(min_h).min(max_h);
+    SubtitleLayout {
+        main_h,
+        translation_h,
+        content_h,
+        band_h,
+        overflows,
+    }
+}
+
+fn subtitle_layout(main_h: f32, translation_h: Option<f32>) -> SubtitleLayout {
+    subtitle_layout_with(
+        main_h,
+        translation_h,
+        SUBTITLE_LINE_GAP,
+        SUBTITLE_PAD_Y,
+        SUBTITLE_BAND_MIN_H,
+        SUBTITLE_BAND_MAX_H,
+    )
+}
+
+fn compact_subtitle_layout(main_h: f32, translation_h: Option<f32>) -> SubtitleLayout {
+    subtitle_layout_with(
+        main_h,
+        translation_h,
+        SUBTITLE_COMPACT_LINE_GAP,
+        SUBTITLE_COMPACT_PAD_Y,
+        SUBTITLE_COMPACT_MIN_H,
+        SUBTITLE_COMPACT_MAX_H,
+    )
+}
+
+/// Smooth vertical caption scroll for text taller than the expanded subtitle
+/// band: hold at top, scroll down, hold at bottom, then scroll back up.
+fn subtitle_scroll_offset(elapsed: Duration, max_scroll: f32) -> f32 {
+    if max_scroll <= 0.5 {
+        return 0.0;
+    }
+    let travel = max_scroll / SUBTITLE_SCROLL_SPEED;
+    let cycle = SUBTITLE_SCROLL_TOP_HOLD
+        + travel
+        + SUBTITLE_SCROLL_BOTTOM_HOLD
+        + travel;
+    if cycle <= f32::EPSILON {
+        return 0.0;
+    }
+    let t = elapsed.as_secs_f32().rem_euclid(cycle);
+    let offset = if t < SUBTITLE_SCROLL_TOP_HOLD {
+        0.0
+    } else if t < SUBTITLE_SCROLL_TOP_HOLD + travel {
+        (t - SUBTITLE_SCROLL_TOP_HOLD) * SUBTITLE_SCROLL_SPEED
+    } else if t < SUBTITLE_SCROLL_TOP_HOLD + travel + SUBTITLE_SCROLL_BOTTOM_HOLD {
+        max_scroll
+    } else {
+        max_scroll - (t - SUBTITLE_SCROLL_TOP_HOLD - travel - SUBTITLE_SCROLL_BOTTOM_HOLD)
+            * SUBTITLE_SCROLL_SPEED
+    };
+    offset.clamp(0.0, max_scroll)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -102,7 +219,9 @@ pub struct DynamicIslandView {
     lyrics: Option<macdesk_core::lyrics::Lyrics>,
     lyrics_lookup: LyricsLookup,
     lyric_refresh_at: Option<Instant>,
+    external_subtitle: Option<ExternalSubtitle>,
     compact_media_slot: bool,
+    compact_subtitle_slot: bool,
     current_lyric: Option<String>,
     pill_rect: RectF,
     hits: Vec<Hit>,
@@ -181,7 +300,9 @@ impl DynamicIslandView {
             lyrics: None,
             lyrics_lookup: LyricsLookup::Idle,
             lyric_refresh_at: None,
+            external_subtitle: None,
             compact_media_slot: false,
+            compact_subtitle_slot: false,
             current_lyric: None,
             pill_rect: RectF::new(156.0, 2.0, 148.0, 28.0),
             hits: Vec::new(),
@@ -251,6 +372,21 @@ impl DynamicIslandView {
             let ms = due.saturating_duration_since(Instant::now()).as_millis().max(1) as u32;
             best = Some(best.map_or(ms, |previous| previous.min(ms)));
         }
+        if let Some(subtitle) = &self.external_subtitle {
+            let ms = subtitle
+                .expires_at
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(1, u32::MAX as u128) as u32;
+            best = Some(best.map_or(ms, |previous| previous.min(ms)));
+        }
+        if self.external_subtitle_should_scroll(Instant::now()) {
+            best = Some(
+                best.map_or(SUBTITLE_SCROLL_FRAME_MS, |previous| {
+                    previous.min(SUBTITLE_SCROLL_FRAME_MS)
+                }),
+            );
+        }
         best
     }
 
@@ -283,6 +419,166 @@ impl DynamicIslandView {
         self.lyrics = Some(lyrics);
         self.lyric_refresh_at = None;
         self.dirty = true;
+    }
+
+    pub fn has_loaded_lyrics(&self) -> bool {
+        self.lyrics.is_some()
+    }
+
+    /// Show a subtitle pushed by another local program through the subtitle API.
+    /// It never touches SMTC playback state and automatically expires after `ttl_ms`.
+    pub fn show_external_subtitle(
+        &mut self,
+        text: String,
+        translation: Option<String>,
+        source: String,
+        ttl_ms: u64,
+    ) {
+        if self.locked || text.trim().is_empty() {
+            return;
+        }
+        let ttl = ttl_ms.clamp(1, 600_000);
+        let now = Instant::now();
+        self.external_subtitle = Some(ExternalSubtitle {
+            text,
+            translation: translation.filter(|value| !value.is_empty()),
+            source,
+            expires_at: now + Duration::from_millis(ttl),
+            shown_at: now,
+            layout: None,
+            compact_layout: None,
+        });
+        if !self.expanded {
+            // Make a click on the compact subtitle pill open the subtitle panel.
+            self.active_tab = "media".into();
+        }
+        self.mark_state_dirty();
+    }
+
+    /// Measure the active external subtitle with the real DirectWrite font for
+    /// both the expanded media panel and the collapsed compact pill. Long text
+    /// wraps inside the collapsed pill; this never changes `expanded` itself.
+    pub fn measure_external_subtitle(&mut self, gpu: &GpuDevice) {
+        {
+            let Some(subtitle) = self.external_subtitle.as_mut() else {
+                return;
+            };
+            let (_, main_h) = gpu.measure_text_extent(
+                &subtitle.text,
+                SUBTITLE_TEXT_WIDTH,
+                SUBTITLE_MAIN_SIZE,
+                TextWeight::SemiBold,
+                true,
+            );
+            let translation_h = subtitle
+                .translation
+                .as_deref()
+                .filter(|text| !text.is_empty())
+                .map(|text| {
+                    gpu.measure_text_extent(
+                        text,
+                        SUBTITLE_TEXT_WIDTH,
+                        SUBTITLE_TRANSLATION_SIZE,
+                        TextWeight::Normal,
+                        true,
+                    )
+                    .1
+                });
+            subtitle.layout = Some(subtitle_layout(main_h, translation_h));
+            let compact_text_width = (subtitle_compact_width(&subtitle.text) - 40.0).max(1.0);
+            let (_, compact_main_h) = gpu.measure_text_extent(
+                &subtitle.text,
+                compact_text_width,
+                SUBTITLE_COMPACT_MAIN_SIZE,
+                TextWeight::SemiBold,
+                true,
+            );
+            let compact_translation_h = subtitle
+                .translation
+                .as_deref()
+                .filter(|text| !text.is_empty())
+                .map(|text| {
+                    gpu.measure_text_extent(
+                        text,
+                        compact_text_width,
+                        SUBTITLE_COMPACT_TRANSLATION_SIZE,
+                        TextWeight::Normal,
+                        true,
+                    )
+                    .1
+                });
+            subtitle.compact_layout = Some(compact_subtitle_layout(
+                compact_main_h,
+                compact_translation_h,
+            ));
+        }
+        self.mark_state_dirty();
+    }
+
+    fn take_external_subtitle(&mut self) -> bool {
+        let had = self.external_subtitle.take().is_some();
+        if had {
+            self.mark_state_dirty();
+        }
+        had
+    }
+
+    pub fn clear_external_subtitle(&mut self) {
+        let _ = self.take_external_subtitle();
+    }
+
+    pub fn external_subtitle_active(&self) -> bool {
+        self.external_subtitle
+            .as_ref()
+            .is_some_and(|subtitle| Instant::now() < subtitle.expires_at)
+    }
+
+    fn external_subtitle_should_scroll(&self, now: Instant) -> bool {
+        let Some(subtitle) = self
+            .external_subtitle
+            .as_ref()
+            .filter(|subtitle| now < subtitle.expires_at)
+        else {
+            return false;
+        };
+        if self.expanded && self.active_tab == "media" {
+            subtitle.layout.is_some_and(|layout| layout.overflows)
+        } else if !self.expanded && self.osd_banner.is_none() && self.compact_subtitle_slot {
+            subtitle
+                .compact_layout
+                .is_some_and(|layout| layout.overflows)
+        } else {
+            false
+        }
+    }
+
+    /// Height of the collapsed subtitle capsule. It grows with wrapped lines up
+    /// to SUBTITLE_COMPACT_MAX_H; beyond that the compact text scrolls internally.
+    fn compact_subtitle_pill_height(&self, now: Instant) -> f32 {
+        if !self.expanded && self.osd_banner.is_none() && self.compact_subtitle_slot {
+            self.external_subtitle
+                .as_ref()
+                .filter(|subtitle| now < subtitle.expires_at)
+                .and_then(|subtitle| subtitle.compact_layout)
+                .map_or(30.0, |layout| layout.band_h)
+        } else {
+            30.0
+        }
+    }
+
+    /// Height of the expanded media panel. Normal blues = 252 DIP; external
+    /// subtitles that wrap beyond the 46 DIP lyric strip grow the panel by the
+    /// same amount, so progress and transport controls shift down instead of
+    /// being overpainted.
+    fn expanded_media_panel_height(&self, now: Instant) -> f32 {
+        let band_h = self
+            .external_subtitle
+            .as_ref()
+            .filter(|subtitle| now < subtitle.expires_at)
+            .and_then(|subtitle| subtitle.layout)
+            .map(|layout| layout.band_h)
+            .unwrap_or(ISLAND_MEDIA_BAND_BASE_H);
+        ISLAND_MEDIA_BASE_H + (band_h - ISLAND_MEDIA_BAND_BASE_H).max(0.0)
     }
 
     pub fn begin_lyrics_lookup(&mut self) -> bool {
@@ -381,6 +677,22 @@ impl DynamicIslandView {
         if self.lyrics_lookup != LyricsLookup::Idle {
             self.lyrics_lookup = LyricsLookup::Idle;
             self.dirty |= self.expanded && self.active_tab == "media";
+        }
+    }
+
+    /// Bring the media panel forward for an explicit online-lyrics consent prompt.
+    /// The caller offers this once per undecided source app / track generation so the
+    /// user can still switch tabs or collapse the island afterwards.
+    pub fn request_lyrics_consent(&mut self) {
+        if self.locked {
+            return;
+        }
+        let changed = !self.expanded || self.active_tab != "media";
+        self.expanded = true;
+        self.active_tab = "media".into();
+        self.hover_open = false;
+        if changed {
+            self.mark_state_dirty();
         }
     }
 
@@ -706,8 +1018,17 @@ impl DynamicIslandView {
     }
 
     pub fn runtime_state(&self, cfg: &MacDeskConfig, snap: &AppSnapshot) -> IslandRuntimeState {
+        let now = Instant::now();
+        let active_subtitle = self
+            .external_subtitle
+            .as_ref()
+            .filter(|subtitle| now < subtitle.expires_at);
         IslandRuntimeState {
             media: snap.media.clone(),
+            subtitle_active: active_subtitle.is_some(),
+            subtitle_text: active_subtitle
+                .map(|subtitle| subtitle.text.clone())
+                .unwrap_or_default(),
             timer_running: self.timer_running,
             timer_remaining_sec: self.timer_remaining_sec,
             timer_total_sec: self.timer_total_sec,
@@ -735,6 +1056,13 @@ impl DynamicIslandView {
     pub fn tick(&mut self, dt: f32, cfg: &MacDeskConfig, snap: &AppSnapshot, widget_shows_lyrics: bool) -> bool {
         let mut animating = false;
         let now = Instant::now();
+        if self
+            .external_subtitle
+            .as_ref()
+            .is_some_and(|subtitle| now >= subtitle.expires_at)
+        {
+            let _ = self.take_external_subtitle();
+        }
         if self.osd_banner.as_ref().is_some_and(|b| now >= b.expires_at)
             || (self.osd_banner.is_none() && !self.waiting.is_empty()) {
             self.waiting.retain(|b| b.expires_at > now);
@@ -755,6 +1083,9 @@ impl DynamicIslandView {
         }
 
         let visible = self.visible_for_media(cfg, snap);
+        if visible && self.external_subtitle_should_scroll(now) {
+            self.dirty = true;
+        }
         let style = cfg.island.appearance;
         if self.hover_pos.is_none() { self.hover_blocked = false; }
         if !self.expanded { self.hover_open = false; }
@@ -840,6 +1171,7 @@ impl DynamicIslandView {
             let slot = resolve_compact_slot(&cfg.island, &st);
             self.cached_compact_w = if slot.slot == "media" { style.width.clamp(252,320) as f32 } else { slot.width };
             self.compact_media_slot = slot.slot == "media";
+            self.compact_subtitle_slot = slot.slot == "subtitle";
         }
         self.tick_lyrics(cfg, snap, widget_shows_lyrics);
 
@@ -855,7 +1187,14 @@ impl DynamicIslandView {
             self.dirty = true;
         }
         let (target_w, target_h) = if self.expanded {
-            (436.0, 252.0)
+            (
+                436.0,
+                if self.active_tab == "media" {
+                    self.expanded_media_panel_height(now)
+                } else {
+                    ISLAND_MEDIA_BASE_H
+                },
+            )
         } else if let Some(ref osd) = self.osd_banner {
             if osd.kind <= BannerKind::Headphones {
                 (318.0, 38.0)
@@ -864,6 +1203,8 @@ impl DynamicIslandView {
             } else {
                 (256.0, 36.0)
             }
+        } else if self.compact_subtitle_slot {
+            (self.cached_compact_w, self.compact_subtitle_pill_height(now))
         } else {
             (self.cached_compact_w, 30.0)
         };
@@ -915,16 +1256,29 @@ impl DynamicIslandView {
             2.0
         };
         let target_y = (target_y_log * dpi).round() as i32;
-        // Keep the surface until the collapse animation settles to avoid resizing it twice.
-        let currently_tall = self.win.height >= Self::WIN_H_EXPANDED;
-        let need_tall = self.expanded
-            || self.h_spring.value > 38.0
-            || (currently_tall && (self.h_spring.value > 31.0 || self.h_spring.velocity.abs() > 0.4));
-        let target_win_h = if need_tall {
-            Self::WIN_H_EXPANDED
+        let now = Instant::now();
+        let target_pill_h = if self.expanded {
+            if self.active_tab == "media" {
+                self.expanded_media_panel_height(now)
+            } else {
+                ISLAND_MEDIA_BASE_H
+            }
+        } else if let Some(ref osd) = self.osd_banner {
+            if osd.kind <= BannerKind::Headphones || osd.is_warning {
+                38.0
+            } else {
+                36.0
+            }
         } else {
-            Self::WIN_H_COMPACT
+            self.compact_subtitle_pill_height(now)
         };
+        let max_pill_h = self.h_spring.value.max(target_pill_h);
+        let slack = if max_pill_h > 44.0 || self.expanded {
+            ISLAND_WINDOW_HEIGHT_SLACK
+        } else {
+            12.0
+        };
+        let target_win_h = ((max_pill_h + slack).ceil() as i32).max(Self::WIN_H_COMPACT);
         let phys_w = (Self::WIN_W as f32 * dpi).round() as i32;
         self.win.set_bounds(
             ((self.screen_w - phys_w) / 2).max(0),
@@ -936,7 +1290,14 @@ impl DynamicIslandView {
 
         let st = self.runtime_state(cfg, snap);
         let slot = resolve_compact_slot(&cfg.island, &st);
-        let tabs = get_visible_tabs(&cfg.island);
+        let mut tabs = get_visible_tabs(&cfg.island);
+        if self.external_subtitle_active() && !tabs.iter().any(|t| t.id == "media") {
+            // Keep external subtitles reachable even when the media module is off.
+            tabs.insert(0, macdesk_core::island_model::IslandTab {
+                id: "media".into(),
+                label: "字幕".into(),
+            });
+        }
         if !tabs.iter().any(|t| t.id == self.active_tab) {
             if let Some(first) = tabs.first() {
                 self.active_tab = first.id.clone();
@@ -949,14 +1310,25 @@ impl DynamicIslandView {
             ISLAND_MAX_WIDTH
         };
         let pw = self.w_spring.value.clamp(120.0, width_limit);
-        let max_height = if fit_top { 28.0 } else if self.active_tab == "media" { 250.0 } else { 212.0 };
+        let max_media_h = ISLAND_MEDIA_BASE_H
+            + (SUBTITLE_BAND_MAX_H - ISLAND_MEDIA_BAND_BASE_H);
+        let compact_subtitle_h = self.compact_subtitle_pill_height(now);
+        let max_height = if fit_top {
+            28.0
+        } else if self.active_tab == "media" {
+            max_media_h
+        } else {
+            212.0_f32.max(compact_subtitle_h)
+        };
         let ph = self.h_spring.value.clamp(28.0, max_height);
         let px = (Self::WIN_W as f32 - pw) * 0.5;
         let py = 2.0;
         let pill = RectF::new(px, py, pw, ph);
         self.pill_rect = pill;
 
-        let is_expanded = ph > 60.0 && pw >= 280.0;
+        let is_expanded = ph > 60.0
+            && pw >= 280.0
+            && (self.expanded || !self.compact_subtitle_slot);
         let previous = self.previous_cover.as_ref().and_then(|pixels|
             gpu.get_or_upload_bgra("island:previous", 96, 96, pixels));
         let fade = visual::phase(self.fade_at, 0.21);
@@ -969,6 +1341,24 @@ impl DynamicIslandView {
         let media_pos = self.seeking.unwrap_or_else(|| self.media_position(&st.media));
         let lyric_line = self.lyrics.as_ref().and_then(|lyrics| lyrics.line_at(media_pos));
         let has_lyrics = self.lyrics.is_some();
+        let external_subtitle = self
+            .external_subtitle
+            .as_ref()
+            .filter(|subtitle| now < subtitle.expires_at)
+            .map(|subtitle| {
+                (
+                    subtitle.text.clone(),
+                    subtitle.translation.clone(),
+                    subtitle.source.clone(),
+                    subtitle.layout,
+                    subtitle.shown_at,
+                    subtitle.compact_layout,
+                )
+            });
+        let lyrics_policy = cfg.island.lyrics_online_decision(&st.media.app_name);
+        let lyrics_ask = lyrics_policy == LyricsOnlineDecision::Ask && !has_lyrics
+            && external_subtitle.is_none()
+            && st.media.active && !st.media.title.is_empty();
         let translation = self.lyrics.as_ref().and_then(|l| l.translation_at(media_pos).or_else(|| l.following_line(media_pos)));
         let highlighted = self.lyrics.as_ref().and_then(|l| l.highlighted_units(media_pos));
         let current_lyric = self.current_lyric.as_deref();
@@ -1121,6 +1511,87 @@ impl DynamicIslandView {
                             c.draw_text_ex(&slot.badge_text,r,14.0,TextWeight::Medium,white,TextAlign::Center,false,true);
                         }
                         c.pop_clip();
+                    } else if slot.slot == "subtitle" {
+                        let dot = Color::rgb_u8(159, 147, 255, 1.0);
+                        c.fill_circle(pill.x + 17.0, pill.cy(), 6.5, dot.with_alpha(0.18));
+                        c.fill_circle(pill.x + 17.0, pill.cy(), 3.2, dot);
+                        if let Some((subtitle_text, subtitle_translation, _, _, shown_at, compact_layout)) =
+                            &external_subtitle
+                        {
+                            if let Some(layout) = compact_layout {
+                                let inner = RectF::new(
+                                    pill.x + 28.0,
+                                    pill.y + SUBTITLE_COMPACT_PAD_Y,
+                                    (pill.w - 40.0).max(1.0),
+                                    (pill.h - SUBTITLE_COMPACT_PAD_Y * 2.0).max(16.0),
+                                );
+                                let max_scroll = (layout.content_h - inner.h).max(0.0);
+                                let scroll = if layout.overflows && max_scroll > 0.3 {
+                                    subtitle_scroll_offset(shown_at.elapsed(), max_scroll)
+                                } else {
+                                    0.0
+                                };
+                                c.push_clip(inner);
+                                let mut y = inner.y - scroll
+                                    + (inner.h - layout.content_h).max(0.0) * 0.5;
+                                c.draw_text_ex(
+                                    subtitle_text,
+                                    RectF::new(inner.x, y, inner.w, layout.main_h),
+                                    SUBTITLE_COMPACT_MAIN_SIZE,
+                                    TextWeight::SemiBold,
+                                    white,
+                                    TextAlign::Left,
+                                    true,
+                                    false,
+                                );
+                                y += layout.main_h;
+                                if let Some(translation_text) = subtitle_translation
+                                    .as_deref()
+                                    .filter(|text| !text.is_empty())
+                                {
+                                    y += SUBTITLE_COMPACT_LINE_GAP;
+                                    c.draw_text_ex(
+                                        translation_text,
+                                        RectF::new(inner.x, y, inner.w, layout.translation_h),
+                                        SUBTITLE_COMPACT_TRANSLATION_SIZE,
+                                        TextWeight::Normal,
+                                        white.with_alpha(0.82),
+                                        TextAlign::Left,
+                                        true,
+                                        false,
+                                    );
+                                }
+                                c.pop_clip();
+                                if layout.overflows && max_scroll > 0.3 {
+                                    let track = RectF::new(pill.right() - 5.0, inner.y, 2.0, inner.h);
+                                    c.fill_rounded_rect(track, 1.0, white.with_alpha(0.14));
+                                    let thumb_h = (inner.h * inner.h / layout.content_h.max(1.0))
+                                        .clamp(14.0, inner.h);
+                                    let thumb_y = inner.y
+                                        + (inner.h - thumb_h) * (scroll / max_scroll).clamp(0.0, 1.0);
+                                    c.fill_rounded_rect(
+                                        RectF::new(track.x, thumb_y, track.w, thumb_h),
+                                        1.0,
+                                        dot.with_alpha(0.95),
+                                    );
+                                }
+                            } else {
+                                // Fallback before GPU measurement (unit tests): one line preview.
+                                let r = RectF::new(pill.x + 28.0, pill.y, pill.w - 40.0, pill.h);
+                                c.push_clip(r);
+                                c.draw_text_ex(
+                                    subtitle_text,
+                                    r,
+                                    14.0,
+                                    TextWeight::SemiBold,
+                                    white,
+                                    TextAlign::Left,
+                                    false,
+                                    true,
+                                );
+                                c.pop_clip();
+                            }
+                        }
                     } else if slot.slot == "idle" {
                         let x = pill.cx()-40.0;
                         for (i,h) in [7.0,14.0,10.0,16.0,8.0].into_iter().enumerate() {
@@ -1183,9 +1654,14 @@ impl DynamicIslandView {
                     visual::disc(c,cover.as_ref(),previous.as_ref(),fade,art,self.motion.angle,accent);
                     let x = body.x + 83.0;
                     let meta_w = body.right()-x-48.0;
-                    let title = if has_track { &st.media.title } else { "暂无播放" };
+                    let title = if has_track { &st.media.title }
+                        else if external_subtitle.is_some() { "外部字幕" }
+                        else { "暂无播放" };
                     let artist = if !st.media.artist.is_empty() { &st.media.artist }
-                        else if has_track { "正在播放的媒体" } else { "播放音乐后自动同步" };
+                        else if has_track { "正在播放的媒体" }
+                        else if let Some((_, _, source, _, _, _)) = &external_subtitle {
+                            if source.is_empty() { "通过本机字幕接口推送" } else { source.as_str() }
+                        } else { "播放音乐后自动同步" };
                     let metadata = RectF::new(x, body.y+10.0, meta_w, 56.0);
                     c.push_clip(metadata);
                     c.draw_text_ex(title,RectF::new(x,body.y+11.0,meta_w,28.0),
@@ -1195,48 +1671,202 @@ impl DynamicIslandView {
                     c.pop_clip();
                     visual::waveform(c,body.right()-21.0,art.cy(),&self.motion.bars,accent,1.25);
 
-                    if ph < 182.0 { return; }
-                    let band = RectF::new(body.x,body.y+82.0,body.w,46.0);
-                    let lyric_alpha = reveal(182.0,22.0);
+                    let subtitle_layout = external_subtitle
+                        .as_ref()
+                        .and_then(|(_, _, _, layout, _, _)| *layout);
+                    let external_band_h = subtitle_layout
+                        .map_or(ISLAND_MEDIA_BAND_BASE_H, |layout| layout.band_h);
+                    let extra = (external_band_h - ISLAND_MEDIA_BAND_BASE_H).max(0.0);
+                    let band_reveal_at = 182.0 + extra;
+                    if ph < band_reveal_at { return; }
+                    let band = RectF::new(body.x,body.y+82.0,body.w,external_band_h);
+                    let lyric_alpha = reveal(band_reveal_at,22.0);
                     c.fill_rounded_rect(band,12.0,white.with_alpha(0.075*lyric_alpha));
-                    let row_width = band.w-if has_track {106.0} else {20.0};
-                    let row = RectF::new(band.x+10.0,band.y+2.0,row_width,band.h-4.0);
-                    c.push_clip(row);
-                    let dy=(1.0-slide*lyric_alpha)*row.h;
-                    if slide < 1.0 {
-                        c.draw_text_ex(&self.motion.previous,RectF::new(row.x,row.y+dy-row.h,row.w,row.h),
-                            14.0,TextWeight::Medium,muted,TextAlign::Center,false,true);
-                    }
-                    if let Some(line)=lyric_line.filter(|t|!t.is_empty()) {
-                        let h=if translation.is_some(){row.h*0.5}else{row.h};
-                        lyric(c,line,RectF::new(row.x,row.y+dy,row.w,h));
-                        if let Some(t)=translation {
-                            c.draw_text_ex(t,RectF::new(row.x,row.y+dy+h,row.w,h),14.0,
-                                TextWeight::Normal,white.with_alpha(0.84),TextAlign::Center,false,true);
+                    if let Some((subtitle_text, subtitle_translation, _, layout_opt, shown_at, _)) = &external_subtitle {
+                        if let Some(layout) = layout_opt {
+                            let inner = RectF::new(
+                                band.x + 12.0,
+                                band.y + SUBTITLE_PAD_Y,
+                                band.w - 24.0,
+                                (band.h - SUBTITLE_PAD_Y * 2.0).max(20.0),
+                            );
+                            c.push_clip(inner);
+                            let max_scroll = (layout.content_h - inner.h).max(0.0);
+                            let scroll = if layout.overflows && max_scroll > 0.5 {
+                                subtitle_scroll_offset(shown_at.elapsed(), max_scroll)
+                            } else {
+                                0.0
+                            };
+                            let mut y = inner.y - scroll
+                                + (inner.h - layout.content_h).max(0.0) * 0.5;
+                            c.draw_text_ex(
+                                subtitle_text,
+                                RectF::new(inner.x, y, inner.w, layout.main_h),
+                                SUBTITLE_MAIN_SIZE,
+                                TextWeight::SemiBold,
+                                white,
+                                TextAlign::Center,
+                                true,
+                                false,
+                            );
+                            y += layout.main_h;
+                            if let Some(translation_text) = subtitle_translation
+                                .as_deref()
+                                .filter(|text| !text.is_empty())
+                            {
+                                y += SUBTITLE_LINE_GAP;
+                                c.draw_text_ex(
+                                    translation_text,
+                                    RectF::new(inner.x, y, inner.w, layout.translation_h),
+                                    SUBTITLE_TRANSLATION_SIZE,
+                                    TextWeight::Normal,
+                                    white.with_alpha(0.84),
+                                    TextAlign::Center,
+                                    true,
+                                    false,
+                                );
+                            }
+                            c.pop_clip();
+                            if layout.overflows && max_scroll > 0.5 {
+                                let track = RectF::new(band.right() - 6.0, inner.y, 2.5, inner.h);
+                                c.fill_rounded_rect(track, 1.25, white.with_alpha(0.14));
+                                let thumb_h = (inner.h * inner.h / layout.content_h.max(1.0))
+                                    .clamp(16.0, inner.h);
+                                let thumb_y = inner.y
+                                    + (inner.h - thumb_h) * (scroll / max_scroll).clamp(0.0, 1.0);
+                                c.fill_rounded_rect(
+                                    RectF::new(track.x, thumb_y, track.w, thumb_h),
+                                    1.25,
+                                    accent.with_alpha(0.85),
+                                );
+                            }
+                        } else {
+                            // Not measured yet (e.g. a unit test without a GPU) — keep the
+                            // original single-line preview until the real layout arrives.
+                            let row = RectF::new(band.x+12.0, band.y+2.0, band.w-24.0, band.h-4.0);
+                            c.push_clip(row);
+                            if let Some(translation_text) = subtitle_translation
+                                .as_deref()
+                                .filter(|text| !text.is_empty())
+                            {
+                                c.draw_text_ex(
+                                    subtitle_text,
+                                    RectF::new(row.x, row.y, row.w, row.h * 0.52),
+                                    15.0,
+                                    TextWeight::SemiBold,
+                                    white,
+                                    TextAlign::Center,
+                                    false,
+                                    true,
+                                );
+                                c.draw_text_ex(
+                                    translation_text,
+                                    RectF::new(row.x, row.y + row.h * 0.52, row.w, row.h * 0.48),
+                                    13.0,
+                                    TextWeight::Normal,
+                                    white.with_alpha(0.84),
+                                    TextAlign::Center,
+                                    false,
+                                    true,
+                                );
+                            } else {
+                                c.draw_text_ex(
+                                    subtitle_text,
+                                    row,
+                                    15.5,
+                                    TextWeight::SemiBold,
+                                    white,
+                                    TextAlign::Center,
+                                    false,
+                                    true,
+                                );
+                            }
+                            c.pop_clip();
+                        }
+                    } else if lyrics_ask {
+                        let app_name = st.media.app_name.trim();
+                        let deny = RectF::new(band.right()-56.0, band.cy()-13.0, 46.0, 26.0);
+                        let allow = RectF::new(deny.x-6.0-50.0, band.cy()-13.0, 50.0, 26.0);
+                        let text_r = RectF::new(band.x+10.0, band.y+4.0, (allow.x-band.x-16.0).max(40.0), 38.0);
+                        c.push_clip(text_r);
+                        c.draw_text_ex(
+                            &format!("允许「{app_name}」联网匹配歌词？"),
+                            RectF::new(text_r.x, text_r.y, text_r.w, 20.0),
+                            12.0, TextWeight::SemiBold, white, TextAlign::Left, false, true,
+                        );
+                        c.draw_text_ex(
+                            "将发送歌名和歌手给 LRCLIB / 网易云",
+                            RectF::new(text_r.x, text_r.y+20.0, text_r.w, 16.0),
+                            10.0, TextWeight::Normal, muted, TextAlign::Left, false, true,
+                        );
+                        c.pop_clip();
+                        let dark_t = Theme::DARK;
+                        draw_pill_button(
+                            c, allow, "允许", true,
+                            hover_pos.is_some_and(|(x, y)| allow.contains(x, y)), &dark_t,
+                        );
+                        draw_pill_button(
+                            c, deny, "拒绝", false,
+                            hover_pos.is_some_and(|(x, y)| deny.contains(x, y)), &dark_t,
+                        );
+                        if lyric_alpha >= 0.95 {
+                            hits.push(Hit { rect: allow, action: AppAction::LyricsAllowApp(app_name.to_string()) });
+                            hits.push(Hit { rect: deny, action: AppAction::LyricsDenyApp(app_name.to_string()) });
                         }
                     } else {
-                        let hint=if !has_track { "播放后可在这里查看歌词" }
-                            else if has_lyrics { "等待歌词开始" }
-                            else if !cfg.island.auto_lyrics { "支持导入 LRC 歌词" }
-                            else { match self.lyrics_lookup {
-                                LyricsLookup::Searching => "正在匹配歌词…",
-                                LyricsLookup::NoMatch => "未匹配到同步歌词",
-                                LyricsLookup::Idle => "可导入同步歌词",
-                            }};
-                        c.draw_text(hint,row,14.0,TextWeight::Medium,white,TextAlign::Center);
+                        let row_width = band.w-if has_track {106.0} else {20.0};
+                        let row = RectF::new(band.x+10.0,band.y+2.0,row_width,band.h-4.0);
+                        c.push_clip(row);
+                        let dy=(1.0-slide*lyric_alpha)*row.h;
+                        if slide < 1.0 {
+                            c.draw_text_ex(&self.motion.previous,RectF::new(row.x,row.y+dy-row.h,row.w,row.h),
+                                14.0,TextWeight::Medium,muted,TextAlign::Center,false,true);
+                        }
+                        if let Some(line)=lyric_line.filter(|t|!t.is_empty()) {
+                            let h=if translation.is_some(){row.h*0.5}else{row.h};
+                            lyric(c,line,RectF::new(row.x,row.y+dy,row.w,h));
+                            if let Some(t)=translation {
+                                c.draw_text_ex(t,RectF::new(row.x,row.y+dy+h,row.w,h),14.0,
+                                    TextWeight::Normal,white.with_alpha(0.84),TextAlign::Center,false,true);
+                            }
+                        } else {
+                            let hint=if !has_track { "播放后可在这里查看歌词" }
+                                else if has_lyrics { "等待歌词开始" }
+                                else if !cfg.island.auto_lyrics { "支持导入 LRC 歌词" }
+                                else { match lyrics_policy {
+                                    LyricsOnlineDecision::Blocked => "当前应用未允许联网匹配歌词",
+                                    _ => match self.lyrics_lookup {
+                                        LyricsLookup::Searching => "正在匹配歌词…",
+                                        LyricsLookup::NoMatch => "未匹配到同步歌词",
+                                        LyricsLookup::Idle => "可导入同步歌词",
+                                    },
+                                }};
+                            c.draw_text(hint,row,14.0,TextWeight::Medium,white,TextAlign::Center);
+                        }
+                        c.pop_clip();
+                        if has_track && lyric_alpha >= 0.95 {
+                            let import=RectF::new(band.right()-88.0,band.cy()-16.0,80.0,32.0);
+                            let hov=hover_pos.is_some_and(|(x,y)| import.contains(x,y));
+                            c.fill_rounded_rect(import,9.0,accent.with_alpha(if hov {0.23}else{0.11}));
+                            c.draw_text(if has_lyrics {"更换歌词"} else {"导入歌词"},import,
+                                14.0,TextWeight::SemiBold,accent,TextAlign::Center);
+                            hits.push(Hit{rect:import,action:AppAction::PickMediaLyrics});
+                        }
                     }
-                    c.pop_clip();
-                    if has_track && lyric_alpha >= 0.95 {
-                        let import=RectF::new(band.right()-88.0,band.cy()-16.0,80.0,32.0);
-                        let hov=hover_pos.is_some_and(|(x,y)| import.contains(x,y));
-                        c.fill_rounded_rect(import,9.0,accent.with_alpha(if hov {0.23}else{0.11}));
-                        c.draw_text(if has_lyrics {"更换歌词"} else {"导入歌词"},import,
-                            14.0,TextWeight::SemiBold,accent,TextAlign::Center);
-                        hits.push(Hit{rect:import,action:AppAction::PickMediaLyrics});
+                    if ph < 208.0 + extra { return; }
+                    if !has_track && external_subtitle.is_some() {
+                        c.draw_text(
+                            "由本机字幕接口推送 · 到期自动隐藏",
+                            RectF::new(body.x, band.bottom()+23.0, body.w, 24.0),
+                            12.0,
+                            TextWeight::Normal,
+                            muted,
+                            TextAlign::Center,
+                        );
+                        return;
                     }
-                    if ph < 208.0 { return; }
                     let ratio=if st.media.dur_sec>1.0{(media_pos/st.media.dur_sec).clamp(0.0,1.0) as f32}else{0.0};
-                    let bar=RectF::new(body.x+3.0,body.y+141.0,body.w-6.0,3.5);
+                    let bar=RectF::new(body.x+3.0,band.bottom()+13.0,body.w-6.0,3.5);
                     c.fill_rounded_rect(bar,1.75,white.with_alpha(0.2));
                     if ratio>0.0 {
                         c.fill_rounded_rect(RectF::new(bar.x,bar.y,bar.w*ratio,bar.h),1.75,accent);
@@ -1246,9 +1876,9 @@ impl DynamicIslandView {
                         seek_rect = Some(bar);
                         c.fill_circle(bar.x+bar.w*ratio,bar.cy(),if self.seeking.is_some(){6.0}else{4.5},white);
                     }
-                    if ph < 233.0 { return; }
-                    let control_alpha = reveal(233.0, 16.0);
-                    let y = body.y + 174.0 - (1.0-control_alpha)*11.0;
+                    if ph < 233.0 + extra { return; }
+                    let control_alpha = reveal(233.0 + extra, 16.0);
+                    let y = band.bottom() + 46.0 - (1.0-control_alpha)*11.0;
                     let white = white.with_alpha(0.96 * control_alpha);
                     if st.media.dur_sec>1.0 {
                         for (sec,x,align) in [(media_pos.min(st.media.dur_sec),body.x,TextAlign::Left),
@@ -2076,6 +2706,170 @@ mod tests {
         island.media_updated(true, true);
         assert!(island.slot_dirty);
         assert!(island.lyrics.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn lyrics_consent_request_expands_media_only_when_needed() -> anyhow::Result<()> {
+        let mut island = DynamicIslandView::new(1280)?;
+        island.dirty = false;
+        island.request_lyrics_consent();
+        assert!(island.expanded);
+        assert_eq!(island.active_tab, "media");
+        assert!(island.dirty);
+
+        island.dirty = false;
+        island.request_lyrics_consent();
+        assert!(!island.dirty, "already-visible prompt must not force repaint loops");
+
+        island.set_locked(true);
+        island.request_lyrics_consent();
+        assert!(!island.expanded, "locked island must not surface prompts");
+        Ok(())
+    }
+
+    #[test]
+    fn external_subtitle_shows_without_media_expires_and_clears() -> anyhow::Result<()> {
+        let mut island = DynamicIslandView::new(1280)?;
+        let cfg = MacDeskConfig::default();
+        let snap = AppSnapshot::default();
+        island.expanded = false;
+        island.active_tab = "focus".into();
+        island.show_external_subtitle(
+            "Hello subtitles".into(),
+            Some("你好，字幕".into()),
+            "demo-player".into(),
+            900,
+        );
+        assert!(island.external_subtitle.is_some());
+        assert_eq!(island.active_tab, "media");
+        assert!(island.dirty && island.slot_dirty);
+        let state = island.runtime_state(&cfg, &snap);
+        assert!(state.subtitle_active);
+        assert_eq!(state.subtitle_text, "Hello subtitles");
+        assert!(island.next_deadline_ms().is_some_and(|ms| ms <= 900));
+
+        // Expired subtitles are removed by tick even without any media events.
+        island.external_subtitle.as_mut().unwrap().expires_at =
+            Instant::now() - Duration::from_millis(1);
+        island.tick(0.016, &cfg, &snap, false);
+        assert!(island.external_subtitle.is_none());
+        assert!(!island.runtime_state(&cfg, &snap).subtitle_active);
+
+        island.show_external_subtitle("Second".into(), None, String::new(), 5_000);
+        island.clear_external_subtitle();
+        assert!(island.external_subtitle.is_none());
+        island.clear_external_subtitle();
+
+        island.set_locked(true);
+        island.show_external_subtitle("Hidden while locked".into(), None, String::new(), 5_000);
+        assert!(island.external_subtitle.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn subtitle_scroll_offset_holds_top_scrolls_down_and_returns() {
+        let max_scroll = 100.0;
+        let travel = max_scroll / SUBTITLE_SCROLL_SPEED;
+        let at = |t: f32| subtitle_scroll_offset(Duration::from_secs_f32(t), max_scroll);
+        assert_eq!(at(0.0), 0.0);
+        assert_eq!(at(SUBTITLE_SCROLL_TOP_HOLD * 0.5), 0.0);
+        assert!((at(SUBTITLE_SCROLL_TOP_HOLD + travel * 0.5) - max_scroll * 0.5).abs() < 0.1);
+        assert_eq!(at(SUBTITLE_SCROLL_TOP_HOLD + travel + 0.2), max_scroll);
+        let back = SUBTITLE_SCROLL_TOP_HOLD
+            + travel
+            + SUBTITLE_SCROLL_BOTTOM_HOLD
+            + travel * 0.5;
+        assert!((at(back) - max_scroll * 0.5).abs() < 0.2);
+        assert_eq!(subtitle_scroll_offset(Duration::from_secs(5), 0.0), 0.0);
+    }
+
+    #[test]
+    fn subtitle_layout_grows_band_and_marks_overflow_only_beyond_cap() {
+        let short = subtitle_layout(20.0, None);
+        assert_eq!(short.band_h, SUBTITLE_BAND_MIN_H);
+        assert!(!short.overflows);
+
+        let long = subtitle_layout(82.8, Some(54.0));
+        assert!((long.content_h - (82.8 + SUBTITLE_LINE_GAP + 54.0)).abs() < 0.01);
+        assert!(long.band_h > SUBTITLE_BAND_MIN_H && !long.overflows);
+
+        let huge = subtitle_layout(900.0, None);
+        assert_eq!(huge.band_h, SUBTITLE_BAND_MAX_H);
+        assert!(huge.overflows);
+
+        let compact = compact_subtitle_layout(38.6, Some(24.0));
+        assert!(compact.content_h > 38.6);
+        assert!(compact.band_h > SUBTITLE_COMPACT_MIN_H && !compact.overflows);
+        let compact_huge = compact_subtitle_layout(900.0, None);
+        assert_eq!(compact_huge.band_h, SUBTITLE_COMPACT_MAX_H);
+        assert!(compact_huge.overflows);
+    }
+
+    #[test]
+    fn long_external_subtitle_wraps_in_collapsed_pill_without_expanding() -> anyhow::Result<()> {
+        use macdesk_gfx::device::RendererMode;
+        let gpu = GpuDevice::new_with_mode(RendererMode::Warp)?;
+        let mut island = DynamicIslandView::new(1280)?;
+        let cfg = MacDeskConfig::default();
+        let snap = AppSnapshot::default();
+        assert!(!island.expanded);
+        let long_text = "这是一段注入到灵动岛的长字幕，用来验证它不会再被截断，而是会完整换行显示。".repeat(3);
+        island.show_external_subtitle(
+            long_text.clone(),
+            Some("This long injected subtitle must wrap completely instead of being clipped.".repeat(2)),
+            "demo-player".into(),
+            5_000,
+        );
+        island.measure_external_subtitle(&gpu);
+        assert!(!island.expanded, "long subtitles must never auto-open the island");
+        assert_eq!(island.active_tab, "media");
+        let layout = island.external_subtitle.as_ref().unwrap().layout.expect("measured layout");
+        assert!(layout.main_h > 40.0, "long CJK line must wrap to multiple lines");
+        assert!(layout.translation_h > 30.0);
+        assert!(layout.band_h > SUBTITLE_BAND_MIN_H && !layout.overflows);
+        assert!(island.expanded_media_panel_height(Instant::now()) > ISLAND_MEDIA_BASE_H);
+
+        let compact = island
+            .external_subtitle
+            .as_ref()
+            .unwrap()
+            .compact_layout
+            .expect("compact measured layout");
+        assert!(compact.main_h > 28.0, "collapsed pill must wrap long CJK text");
+        assert!(compact.translation_h > 20.0);
+        assert!(compact.band_h > SUBTITLE_COMPACT_MIN_H && compact.band_h <= SUBTITLE_COMPACT_MAX_H);
+        island.tick(0.016, &cfg, &snap, false);
+        assert!(island.compact_subtitle_slot);
+        assert!(!island.expanded);
+        assert!((island.compact_subtitle_pill_height(Instant::now()) - compact.band_h).abs() < 0.01);
+
+        // Clicking expands only when the user asks; measuring never flips `expanded`.
+        island.expanded = true;
+        island.show_external_subtitle("短字幕".into(), None, "demo-player".into(), 5_000);
+        island.measure_external_subtitle(&gpu);
+        assert!(island.expanded, "measuring a push must respect the user's expanded state");
+        island.expanded = false;
+        island.show_external_subtitle("短字幕".into(), None, "demo-player".into(), 5_000);
+        island.measure_external_subtitle(&gpu);
+        assert!(!island.expanded);
+        let short_layout = island.external_subtitle.as_ref().unwrap().layout.unwrap();
+        assert_eq!(short_layout.band_h, SUBTITLE_BAND_MIN_H);
+        let short_compact = island.external_subtitle.as_ref().unwrap().compact_layout.unwrap();
+        assert!(short_compact.band_h <= 32.0 && !short_compact.overflows);
+
+        // Extreme input is capped and marked for vertical scrolling instead of hard truncation.
+        let huge = "超长字幕内容测试。".repeat(60);
+        island.show_external_subtitle(huge, None, "demo-player".into(), 5_000);
+        island.measure_external_subtitle(&gpu);
+        let subtitle = island.external_subtitle.as_ref().unwrap();
+        let huge_layout = subtitle.layout.unwrap();
+        assert!(huge_layout.overflows);
+        assert_eq!(huge_layout.band_h, SUBTITLE_BAND_MAX_H);
+        let huge_compact = subtitle.compact_layout.unwrap();
+        assert!(huge_compact.overflows);
+        assert_eq!(huge_compact.band_h, SUBTITLE_COMPACT_MAX_H);
+        assert!(!island.expanded);
         Ok(())
     }
 }

@@ -143,6 +143,9 @@ pub fn classify_stage_window(exe_path: &str, title: &str) -> StageCategory {
         "lark.exe",
         "telegram.exe",
         "discord.exe",
+        "discorddevelopment.exe",
+        "discordptb.exe",
+        "discordcanary.exe",
         "slack.exe",
         "teams.exe",
         "ms-teams.exe",
@@ -386,6 +389,14 @@ mod tests {
             classify_stage_window("C:\\Apps\\WeChat.exe", "(5) 微信"),
             StageCategory::Chat
         );
+        for exe in [
+            "C:\\Apps\\Discord.exe",
+            "C:\\Apps\\DiscordDevelopment.exe",
+            "C:\\Apps\\DiscordPTB.exe",
+            "C:\\Apps\\DiscordCanary.exe",
+        ] {
+            assert_eq!(classify_stage_window(exe, "Discord"), StageCategory::Chat, "{exe}");
+        }
         assert_eq!(extract_unread_badge("(5) 微信"), 5);
         assert_eq!(extract_unread_badge("QQ · 12条新消息"), 12);
 

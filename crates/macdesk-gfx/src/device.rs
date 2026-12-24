@@ -520,6 +520,59 @@ impl GpuDevice {
         }
     }
 
+    /// Measure the DirectWrite extent of `text` using the same font family, size
+    /// rounding and wrapping rules as `GlassCanvas::draw_text_ex`.
+    ///
+    /// Returns `(used_width, used_height)`. For an unwrapped measurement pass a
+    /// large `width` (e.g. 100_000) and `wrap = false`; the returned width is the
+    /// actual line width, not the layout box width.
+    pub fn measure_text_extent(
+        &self,
+        text: &str,
+        width: f32,
+        size: f32,
+        weight: TextWeight,
+        wrap: bool,
+    ) -> (f32, f32) {
+        if text.is_empty() {
+            return (0.0, 0.0);
+        }
+        let fallback_h = (size * 1.38).max(16.0);
+        let Ok(fmt) = self.text_format_with_family(
+            size,
+            weight,
+            TextAlign::Center,
+            wrap,
+            false,
+            "Microsoft YaHei UI",
+        ) else {
+            return (0.0, fallback_h);
+        };
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            if let Ok(layout) = self.dwrite_factory.CreateTextLayout(
+                &wide,
+                &fmt,
+                width.max(1.0),
+                100_000.0,
+            ) {
+                let mut metrics = std::mem::zeroed();
+                if layout
+                    .GetMetrics(&mut metrics)
+                    .is_ok()
+                {
+                    let measured_w: f32 = metrics.width;
+                    let measured_h: f32 = metrics.height;
+                    return (
+                        measured_w.max(0.0),
+                        measured_h.max(fallback_h),
+                    );
+                }
+            }
+        }
+        (0.0, fallback_h)
+    }
+
     /// Marks the active pinned Dock icon keys as protected from LRU eviction.
     pub fn set_pinned_icon_keys(&self, keys: &[String]) {
         let mut pool = self.icon_bitmaps.lock();

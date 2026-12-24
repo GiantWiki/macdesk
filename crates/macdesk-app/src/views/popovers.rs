@@ -4,7 +4,7 @@ use chrono::{Datelike, Local, NaiveDate};
 use macdesk_core::config::MacDeskConfig;
 use macdesk_core::dock_metrics::ScreenRect;
 use macdesk_core::lunar::solar_to_lunar;
-use macdesk_core::state::{AppSnapshot, DockAppEntry, DockEntryKind, WindowInfo};
+use macdesk_core::state::{AppSnapshot, DockAppEntry, DockEntryKind};
 use macdesk_gfx::canvas::{GlassCanvas, RectF};
 use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
 use macdesk_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
@@ -18,10 +18,11 @@ use macdesk_win32::windows::{focus_window, get_current_username};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
 /// Chromium-based browsers keep a last composited surface that DWM can thumbnail even after
 /// the window is minimized, so a minimized Chrome/Edge window with no captured frame can still
 /// show its real content instead of a titlebar-only PrintWindow stub.
-fn supports_minimized_dwm_thumbnail(window: &WindowInfo) -> bool {
+fn supports_minimized_dwm_thumbnail(window: &macdesk_core::state::WindowInfo) -> bool {
     let exe = window.exe_path.trim().to_ascii_lowercase();
     [
         "chrome.exe",
@@ -33,6 +34,46 @@ fn supports_minimized_dwm_thumbnail(window: &WindowInfo) -> bool {
     ]
     .iter()
     .any(|name| exe.ends_with(name))
+}
+
+/// What a Dock hover-preview card should draw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DockPreviewCardKind {
+    /// A non-minimized window parked completely off-screen: offer restoration onto a display.
+    ParkedOffscreen,
+    /// Minimized / live-previewed / native window whose cached frame or live thumbnail is shown.
+    Thumbnail,
+    /// Minimized / live-previewed / native window with previews disabled: show placeholder text.
+    Placeholder,
+    /// Ordinary visible window: let DWM thumbnail the live window.
+    DwmThumbnail,
+}
+
+/// Decide the preview-card branch.
+///
+/// A minimized window's live rect sits at (-32000, -32000), so `entirely_offscreen` is true for
+/// every minimized window. Only a *non-minimized* window parked off-screen (e.g. Chrome at
+/// (-21333, -21333)) should show the "窗口在屏幕外" recovery notice; minimized windows must keep
+/// the cached static frame / DWM fallback / "窗口已最小化" placeholder regardless of whether the
+/// experimental live-preview switch is on.
+fn dock_preview_card_kind(
+    native_only: bool,
+    minimized: bool,
+    offscreen_live: bool,
+    entirely_offscreen: bool,
+    static_preview_enabled: bool,
+    live_preview_enabled: bool,
+) -> DockPreviewCardKind {
+    if !native_only && !minimized && !offscreen_live && entirely_offscreen {
+        return DockPreviewCardKind::ParkedOffscreen;
+    }
+    if native_only || offscreen_live || minimized {
+        if !native_only && (static_preview_enabled || live_preview_enabled) {
+            return DockPreviewCardKind::Thumbnail;
+        }
+        return DockPreviewCardKind::Placeholder;
+    }
+    DockPreviewCardKind::DwmThumbnail
 }
 
 #[derive(Debug, Clone)]
@@ -1375,10 +1416,14 @@ impl PopoverHost {
                 )
             }
             ActivePopover::DockPreview { anchor_x, hwnds, .. } => {
-                let count = hwnds.len().clamp(1, 5) as i32;
+                let count = hwnds.len().clamp(1, 5);
+                let desired_w = cfg.dock.minimized_preview_width.clamp(160.0, 300.0);
                 let max_log_w = (log_screen_w.round() as i32 - 24).max(240);
-                let w = (count * 224 + 28).min(max_log_w);
-                let h = 192;
+                let w = ((count as f32 * desired_w + 28.0).round() as i32)
+                    .min(max_log_w)
+                    .max(180);
+                let card_h = cfg.dock.minimized_preview_height.clamp(100.0, 260.0).round();
+                let h = (36.0 + card_h + 14.0).round() as i32;
                 (w, h, anchor_px(*anchor_x, w), bottom_py(h, 84.0))
             }
             ActivePopover::Onboarding => {
@@ -3586,14 +3631,18 @@ impl PopoverHost {
                     );
 
                     let count = hwnds.len().clamp(1, 5);
-                    let card_w =
-                        ((w as f32 - 28.0 - (count as f32 - 1.0) * 10.0) / count as f32).min(218.0);
+                    let configured_w = cfg.dock.minimized_preview_width.clamp(160.0, 300.0);
+                    let card_w = ((w as f32 - 28.0 - (count as f32 - 1.0) * 10.0)
+                        / count as f32)
+                        .min(configured_w)
+                        .max(80.0);
+                    let card_h = cfg.dock.minimized_preview_height.clamp(100.0, 260.0).round();
                     let start_x =
                         (w as f32 - (count as f32 * card_w + (count as f32 - 1.0) * 10.0)) * 0.5;
 
                     for (idx, (hwnd, title, is_active)) in hwnds.iter().take(5).enumerate() {
                         let card =
-                            RectF::new(start_x + idx as f32 * (card_w + 10.0), 36.0, card_w, 142.0);
+                            RectF::new(start_x + idx as f32 * (card_w + 10.0), 36.0, card_w, card_h);
                         let hov = hover_pos.is_some_and(|(x, y)| card.contains(x, y));
                         let bg = if hov {
                             theme.accent.with_alpha(0.18)
@@ -3675,15 +3724,41 @@ impl PopoverHost {
                         let native_only = source.is_some_and(|window| {
                             macdesk_core::compatibility::native_compatibility_app(&cfg.compatibility, &window.exe_path)
                         });
-                        if native_only || source.is_some_and(|window| window.minimized) {
-                            if !native_only && cfg.dock.minimized_preview {
-                                let live_restore = cfg.dock.experimental_live_minimized
-                                    && macdesk_win32::window_preview::StageLivePreview::busy(*hwnd);
-                                // Prefer the last visible frame captured by the worker. If it
-                                // was never captured (e.g. Chrome windows already minimized at
-                                // startup), Chromium can still supply DWM's last composited
-                                // surface; the placeholder stays underneath as a fallback.
-                                if live_restore {
+                        let offscreen_live =
+                            macdesk_win32::window_preview::offscreen_preview_active(*hwnd);
+                        let card_kind = dock_preview_card_kind(
+                            native_only,
+                            source.is_some_and(|window| window.minimized),
+                            offscreen_live,
+                            source.is_some_and(|_| {
+                                macdesk_win32::windows::window_is_entirely_offscreen(*hwnd)
+                            }),
+                            cfg.dock.minimized_preview,
+                            cfg.dock.experimental_live_minimized,
+                        );
+                        match card_kind {
+                            DockPreviewCardKind::ParkedOffscreen => {
+                                c.draw_text(
+                                    "窗口在屏幕外，点击恢复到当前屏幕",
+                                    thumb_inner,
+                                    13.0,
+                                    TextWeight::Medium,
+                                    theme.text,
+                                    TextAlign::Center,
+                                );
+                            }
+                            DockPreviewCardKind::Thumbnail => {
+                                let live_dwm = !offscreen_live
+                                    && cfg.dock.experimental_live_minimized
+                                    && source.is_some_and(|window| {
+                                        macdesk_win32::window_preview::supports_live_minimized_preview(
+                                            &window.exe_path,
+                                        )
+                                    });
+                                // The cached last frame stays underneath as a fallback. In the
+                                // opt-in live mode, Chromium windows either stream off-screen
+                                // frames (offscreen_live) or register a DWM thumbnail on top.
+                                if live_dwm {
                                     thumb_slots.push((*hwnd, thumb_rect));
                                 }
                                 if let Some(bmp) = gpu.get_window_preview(*hwnd) {
@@ -3705,19 +3780,27 @@ impl PopoverHost {
                                         c.draw_bitmap_rounded(&bmp, dst, 6.0, 1.0);
                                         c.stroke_rounded_rect(dst, 6.0, theme.glass_border.with_alpha(0.55), 1.0);
                                     }
-                                } else if !live_restore {
+                                } else {
                                     c.draw_text("窗口已最小化，点击恢复",
                                         thumb_inner, 14.0, TextWeight::Medium, theme.text, TextAlign::Center);
-                                    if source.is_some_and(supports_minimized_dwm_thumbnail) {
+                                    if !live_dwm
+                                        && source.is_some_and(|window| {
+                                            macdesk_win32::window_preview::supports_live_minimized_preview(
+                                                &window.exe_path,
+                                            )
+                                        })
+                                    {
                                         thumb_slots.push((*hwnd, thumb_rect));
                                     }
                                 }
-                            } else {
+                            }
+                            DockPreviewCardKind::Placeholder => {
                                 c.draw_text(if native_only { "原生窗口 · 点击打开" } else { "窗口已最小化 · 点击恢复" },
                                     thumb_inner, 11.0, TextWeight::Medium, theme.text_muted, TextAlign::Center);
                             }
-                        } else {
-                            thumb_slots.push((*hwnd, thumb_rect));
+                            DockPreviewCardKind::DwmThumbnail => {
+                                thumb_slots.push((*hwnd, thumb_rect));
+                            }
                         }
                         hits.push(Hit {
                             rect: RectF::new(card.x, card.y + 24.0, card.w, card.h - 24.0),
@@ -4124,7 +4207,7 @@ mod tests {
 
     #[test]
     fn chromium_browser_windows_can_use_minimized_dwm_thumbnail_fallback() {
-        let mut window = WindowInfo::default();
+        let mut window = macdesk_core::state::WindowInfo::default();
         for exe in [
             r"C:\Program Files\Google\Chrome\Application\chrome.exe",
             r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
@@ -4135,6 +4218,48 @@ mod tests {
         }
         window.exe_path = r"C:\Windows\System32\notepad.exe".into();
         assert!(!supports_minimized_dwm_thumbnail(&window));
+    }
+
+    #[test]
+    fn minimized_windows_keep_cached_preview_instead_of_offscreen_notice() {
+        use DockPreviewCardKind::*;
+        // Regression: hover preview on, experimental live preview off, static minimized preview on.
+        // Every minimized window lives at (-32000, -32000), so `entirely_offscreen` is true; it must
+        // still take the cached-frame / DWM branch, never the "窗口在屏幕外" recovery notice.
+        assert_eq!(
+            dock_preview_card_kind(false, true, false, true, true, false),
+            Thumbnail
+        );
+        // Experimental live preview on: still the thumbnail branch.
+        assert_eq!(
+            dock_preview_card_kind(false, true, false, true, false, true),
+            Thumbnail
+        );
+        // Live preview restored the window hidden in place: thumbnail branch.
+        assert_eq!(
+            dock_preview_card_kind(false, false, true, false, true, true),
+            Thumbnail
+        );
+        // Both preview modes off: minimized placeholder, never the off-screen recovery notice.
+        assert_eq!(
+            dock_preview_card_kind(false, true, false, true, false, false),
+            Placeholder
+        );
+        // A non-minimized window parked off-screen (Chrome at -21333) still gets the notice.
+        assert_eq!(
+            dock_preview_card_kind(false, false, false, true, true, false),
+            ParkedOffscreen
+        );
+        // Native-compatibility windows are never offered the recovery notice.
+        assert_eq!(
+            dock_preview_card_kind(true, false, false, true, true, false),
+            Placeholder
+        );
+        // Ordinary visible window: ordinary DWM thumbnail.
+        assert_eq!(
+            dock_preview_card_kind(false, false, false, false, true, false),
+            DwmThumbnail
+        );
     }
 
     #[test]

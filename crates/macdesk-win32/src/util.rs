@@ -28,6 +28,16 @@ pub fn hwnd_to_isize(h: HWND) -> isize {
     h.0 as isize
 }
 
+/// Fill `buf` from the Windows system-preferred CSPRNG (for local API tokens).
+pub fn fill_random(buf: &mut [u8]) -> bool {
+    use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+    if buf.is_empty() {
+        return true;
+    }
+    let status = unsafe { BCryptGenRandom(None, buf, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    status.is_ok()
+}
+
 pub fn shell_open(target: &str, args: &str) {
     crate::launch::launch_async(target, args, |_| {});
 }
@@ -100,6 +110,10 @@ pub fn friendly_app_name(exe_path: &str, title: &str) -> String {
         "qqmusic" => "QQ 音乐".into(),
         "feishu" | "lark" => "飞书".into(),
         "dingtalk" => "钉钉".into(),
+        "discord" => "Discord".into(),
+        "discorddevelopment" => "Discord Development".into(),
+        "discordptb" => "Discord PTB".into(),
+        "discordcanary" => "Discord Canary".into(),
         "steam" => "Steam".into(),
         "taskmgr" => "任务管理器".into(),
         "systemsettings" => "系统设置".into(),
@@ -266,5 +280,10 @@ mod tests {
         assert_eq!(friendly_app_name("C:\\WeChat\\WeChat.exe", ""), "微信");
         assert_eq!(friendly_app_name("C:\\Weixin\\Weixin.exe", ""), "微信");
         assert_eq!(friendly_app_name("C:\\QQ\\QQ.exe", ""), "QQ");
+        assert_eq!(friendly_app_name("C:\\Discord\\Discord.exe", ""), "Discord");
+        assert_eq!(
+            friendly_app_name("C:\\DiscordDev\\DiscordDevelopment.exe", ""),
+            "Discord Development"
+        );
     }
 }

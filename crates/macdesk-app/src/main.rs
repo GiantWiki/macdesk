@@ -1,8 +1,10 @@
 #![windows_subsystem = "windows"]
 
 mod actions;
+mod frame_pacing;
 mod raw_mouse;
 mod shell_batch;
+mod subtitle_api;
 mod test_run;
 mod text_caret;
 mod updater_flow;
@@ -12,6 +14,10 @@ mod worker;
 mod wechat;
 
 use crate::actions::{is_known_beautify_preset, AppAction};
+use crate::frame_pacing::{
+    FramePacing, MonitorCadence, MonitorTarget, fastest_refresh_hz, max_allowed_fps,
+    monitor_target_fps, resolve_frame_pacing,
+};
 use crate::views::dock::DockView;
 use crate::views::island::DynamicIslandView;
 use crate::views::menubar::MenuBarView;
@@ -32,7 +38,8 @@ use macdesk_core::ai_quota::{merge_ai_quota_providers, AiProviderQuota};
 use macdesk_core::compatibility::{native_compatibility_app, native_system_surface, toggle_native_app};
 use macdesk_core::config::{
     should_reserve_menubar_work_area, AiRelayConfig, ConfigStore, DockPin, HotCornersConfig,
-    LaunchpadCategory, MacDeskConfig, SecondaryTaskbarMode, StageChainRule, WidgetItemConfig,
+    LaunchpadCategory, LyricsOnlineDecision, MacDeskConfig, SecondaryTaskbarMode, StageChainRule,
+    WidgetItemConfig,
 };
 use macdesk_core::dock_metrics::{should_reserve_dock_work_area, ScreenRect};
 use macdesk_core::island_model::format_net_speed_short;
@@ -51,7 +58,6 @@ use macdesk_win32::keyhook::{
 };
 use macdesk_win32::launch::LaunchMode;
 use macdesk_win32::net_stats::{query_self_telemetry, reclaim_idle_working_set, ProcessTelemetry};
-use macdesk_win32::window_preview::StageLivePreview;
 use macdesk_win32::osd_suppress::{
     restart_osd_hook_for_explorer, set_taskbar_guard_hidden, stop_osd_hook_thread,
     suppress_win10_native_osd, CrashGuardHandle,
@@ -66,6 +72,7 @@ use macdesk_win32::updater::GITHUB_URL;
 use macdesk_win32::windows::{
     close_window, copy_text_to_clipboard, get_cursor_pos, secondary_monitor_rects,
     get_primary_monitor_rects,
+    monitor_modes,
     get_taskbar_auto_hide, is_any_mouse_button_down, is_window_foreground, minimize_window,
     power_action, primary_bottom_taskbar_height_px,
     refit_maximized_windows_to_work_area, relaunch_as_admin, restore_default_work_area,
@@ -120,6 +127,28 @@ fn mark_stage_walls_dirty(primary: &mut StageWallView, secondaries: &mut [StageW
         wall.invalidate_mount_verify();
         wall.dirty = true;
     }
+}
+
+fn format_monitor_refreshes(rates: &[MonitorTarget]) -> String {
+    let mut sorted = rates.to_vec();
+    sorted.sort_by_key(|monitor| (monitor.rect.left, monitor.rect.top));
+    if sorted.is_empty() {
+        return "未检测到".into();
+    }
+    sorted
+        .iter()
+        .map(|monitor| {
+            format!(
+                "{}x{}@{}Hz({},{})",
+                monitor.rect.width(),
+                monitor.rect.height(),
+                monitor.refresh_hz,
+                monitor.rect.left,
+                monitor.rect.top
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" / ")
 }
 
 fn log_stage_render_timing(logger: &Logger, label: &str, timing: StageRenderTiming) {
@@ -461,20 +490,19 @@ fn apply_stage_toggle_plan(
     }
 }
 
-/// Keeps temporary-restore leases in sync with the active experimental Dock hover preview.
-/// Leases are intentionally keyed by the deck's stable HWND list (not the live snapshot's
-/// minimized flag), otherwise the restore itself would look like "no longer minimized" and
-/// immediately re-minimize the window in an oscillation loop.
+/// Keeps at most one hidden-in-place live Dock preview worker alive for the current hovered app.
+/// This is the opt-in "最小化窗口动态预览（实验性）" path; with the switch off it does nothing
+/// and Dock previews stay on the normal static-frame/DWM path.
 fn reconcile_dock_live_previews(
     cfg: &MacDeskConfig,
     snap: &AppSnapshot,
     active: &ActivePopover,
     session_locked: bool,
-    leases: &mut HashMap<isize, StageLivePreview>,
+    live: &mut HashSet<isize>,
     attempted: &mut HashSet<isize>,
+    bg: &BackgroundRuntime,
 ) -> bool {
     let enabled = cfg.dock.show_preview
-        && cfg.dock.minimized_preview
         && cfg.dock.experimental_live_minimized
         && !session_locked
         && !snap.shell_suspended();
@@ -490,51 +518,150 @@ fn reconcile_dock_live_previews(
     };
 
     let mut changed = false;
-    let mut failed = Vec::new();
-    leases.retain(|hwnd, lease| {
-        if lease.finished() {
-            failed.push(*hwnd);
-            changed = true;
-            false
-        } else if !deck.contains(hwnd) {
-            changed = true;
-            false
-        } else {
+    live.retain(|hwnd| {
+        if deck.contains(hwnd) {
             true
+        } else {
+            bg.send(WorkerCommand::StopDockLivePreview(*hwnd));
+            changed = true;
+            false
         }
     });
-    for hwnd in failed {
-        attempted.insert(hwnd);
-    }
     attempted.retain(|hwnd| deck.contains(hwnd));
 
-    for hwnd in deck {
-        if leases.contains_key(&hwnd) || attempted.contains(&hwnd) {
-            continue;
-        }
-        let Some(win) = snap.windows.iter().find(|window| window.hwnd == hwnd) else {
-            continue;
-        };
-        if !win.minimized
-            || win.pid == 0
-            || native_compatibility_app(&cfg.compatibility, &win.exe_path)
-        {
-            continue;
-        }
-        if StageLivePreview::busy(hwnd) {
-            continue;
-        }
-        match StageLivePreview::start_dock_preview(hwnd, win.pid) {
-            Some(lease) => {
-                leases.insert(hwnd, lease);
-                changed = true;
+    // Start only one live source at a time. Multiple minimized Electron windows being
+    // restored simultaneously was the main cause of visible window churn.
+    if live.is_empty() {
+        for hwnd in deck {
+            if attempted.contains(&hwnd) {
+                continue;
             }
-            None => {
-                attempted.insert(hwnd);
+            let Some(win) = snap.windows.iter().find(|window| window.hwnd == hwnd) else {
+                continue;
+            };
+            if !win.minimized
+                || win.pid == 0
+                || native_compatibility_app(&cfg.compatibility, &win.exe_path)
+                || !macdesk_win32::window_preview::supports_live_minimized_preview(&win.exe_path)
+            {
+                continue;
             }
+            bg.send(WorkerCommand::StartDockLivePreview {
+                hwnd,
+                pid: win.pid,
+            });
+            live.insert(hwnd);
+            changed = true;
+            break;
         }
     }
     changed
+}
+
+/// Restores a hidden live-preview source before the user focuses, minimizes or closes it.
+fn stop_dock_live_preview(
+    hwnd: isize,
+    live: &mut HashSet<isize>,
+    attempted: &mut HashSet<isize>,
+    bg: &BackgroundRuntime,
+) {
+    if live.remove(&hwnd) {
+        macdesk_win32::window_preview::restore_offscreen_preview(hwnd);
+        bg.send(WorkerCommand::StopDockLivePreview(hwnd));
+        attempted.insert(hwnd);
+    }
+}
+
+/// Host-side state for one hidden-in-place Stage live capture (minimized Chromium/Electron
+/// card whose restore rect the requesting cockpit cannot cover).
+#[derive(Clone, Copy)]
+struct StageHiddenLiveState {
+    pid: u32,
+    started: bool,
+    frames: u64,
+    failures: u32,
+    retry_at: Option<Instant>,
+}
+
+/// Keeps the worker's hidden-in-place capture threads in sync with the Stage cards that need
+/// them. Runs before a Stage render (to detach any capture whose window is about to be mounted
+/// as a real hero window) and again right after rendering (to start/stop captures for the new
+/// card layout). Stopping restores the layered source synchronously before the Stop command, so
+/// a window about to be mounted as a real window is never left alpha-0/transparent.
+fn reconcile_stage_hidden_live(
+    cfg: &MacDeskConfig,
+    primary: &mut StageWallView,
+    secondaries: &mut [StageWallView],
+    session_locked: bool,
+    active: &mut HashMap<isize, StageHiddenLiveState>,
+    bg: &BackgroundRuntime,
+) {
+    let enabled = cfg.stage_wall.experimental_live_previews && !session_locked;
+    let mut desired: HashMap<isize, u32> = HashMap::new();
+    if enabled {
+        for wall in std::iter::once(&*primary).chain(secondaries.iter()) {
+            if wall.open {
+                for (&hwnd, &pid) in wall.hidden_live_wanted() {
+                    desired.entry(hwnd).or_insert(pid);
+                }
+            }
+        }
+    }
+    // Any card about to become a real window must first leave the hidden-in-place state.
+    let mut about_to_mount: Vec<isize> = Vec::new();
+    for wall in std::iter::once(&*primary).chain(secondaries.iter()) {
+        if wall.open {
+            if let Some(hwnd) = wall.pending_real_mount_hwnd() {
+                about_to_mount.push(hwnd);
+            }
+        }
+    }
+    for hwnd in &about_to_mount {
+        desired.remove(hwnd);
+    }
+    let to_stop: Vec<isize> = active
+        .keys()
+        .filter(|hwnd| !desired.contains_key(hwnd))
+        .copied()
+        .collect();
+    for hwnd in to_stop {
+        macdesk_win32::window_preview::restore_offscreen_preview(hwnd);
+        bg.send(WorkerCommand::StopStageHiddenLive(hwnd));
+        active.remove(&hwnd);
+        for wall in std::iter::once(&mut *primary).chain(secondaries.iter_mut()) {
+            wall.clear_hidden_live_frame(hwnd);
+        }
+    }
+    if !enabled {
+        return;
+    }
+    let now = Instant::now();
+    let mut wanted: Vec<(isize, u32)> = desired.into_iter().collect();
+    wanted.sort_unstable_by_key(|&(hwnd, _)| hwnd);
+    for (hwnd, pid) in wanted {
+        if let Some(state) = active.get_mut(&hwnd) {
+            if state.pid != pid {
+                macdesk_win32::window_preview::restore_offscreen_preview(hwnd);
+                bg.send(WorkerCommand::StopStageHiddenLive(hwnd));
+                active.remove(&hwnd);
+            } else if state.started {
+                continue;
+            } else if state.retry_at.is_some_and(|at| at > now) {
+                continue;
+            }
+        }
+        let state = active.entry(hwnd).or_insert(StageHiddenLiveState {
+            pid,
+            started: false,
+            frames: 0,
+            failures: 0,
+            retry_at: None,
+        });
+        state.pid = pid;
+        state.started = true;
+        state.retry_at = None;
+        bg.send(WorkerCommand::StartStageHiddenLive { hwnd, pid });
+    }
 }
 
 /// After an explicit cross-monitor transfer, do not wait for the worker's next debounced
@@ -920,9 +1047,12 @@ fn run() -> anyhow::Result<()> {
     logger.info(
         "boot",
         format!(
-            "MacDesk Native v{} starting | renderer={} | {}",
+            "MacDesk Native v{} starting | renderer={} | exe={} | {}",
             env!("CARGO_PKG_VERSION"),
             gpu.renderer_name,
+            std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "unknown".into()),
             GITHUB_URL
         ),
     );
@@ -1095,6 +1225,11 @@ fn run() -> anyhow::Result<()> {
         &cfg_store,
         logger.clone(),
     );
+    let mut subtitle_api = crate::subtitle_api::SubtitleApiRuntime::new(
+        cfg_store.data_dir().to_path_buf(),
+        menubar.win.hwnd_isize(),
+        WM_APP_WAKE,
+    );
     let win11_icon_kinds = || -> Vec<String> {
         vec![
             "explorer".into(),
@@ -1178,6 +1313,14 @@ fn run() -> anyhow::Result<()> {
     let mut actions: Vec<AppAction> = Vec::with_capacity(16);
     // QA hooks for isolated `--smoke-test` instances only: render a panel without driving the mouse.
     let qa_panel = is_test_run.then(|| std::env::var("MACDESK_QA_PANEL").unwrap_or_default());
+    let qa_dock_preview_hwnd: Option<isize> = if is_test_run {
+        std::env::var("MACDESK_QA_DOCK_PREVIEW_HWND")
+            .ok()
+            .and_then(|s| s.parse().ok())
+    } else {
+        None
+    };
+    let mut qa_dock_preview_done = false;
     if let Some(panel) = qa_panel.as_deref() {
         match panel {
             "controlcenter" => actions.push(AppAction::ToggleControlCenter(0.0)),
@@ -1254,7 +1397,12 @@ fn run() -> anyhow::Result<()> {
     let mut pre_compat_taskbar_visible = false;
     let mut session_locked = false;
     let mut prev_mouse_down = false;
-    let mut smoothed_fps = 180.0f32;
+    // Real presented-frame telemetry over a 1s wall-clock window. Idle time is included,
+    // so a stopped animation truthfully reads 0 FPS instead of keeping a stale 180.
+    let mut displayed_fps = 0.0f32;
+    let mut fps_window_started = Instant::now();
+    let mut fps_window_frames: u32 = 0;
+    let mut skip_next_fps_frame = false;
     // The check → offer → download → install flow. It owns the update status; the
     // snapshot only ever holds a copy of it (see `updater_flow.rs`).
     let mut update_flow = UpdateFlow::new();
@@ -1305,6 +1453,18 @@ fn run() -> anyhow::Result<()> {
     let mut first_cursor_sync = true;
     let mut prev_any_animating = false;
     let mut woke_from_sleep = true;
+    let mut monitor_refreshes: Vec<MonitorTarget> = monitor_modes()
+        .into_iter()
+        .map(MonitorTarget::from_mode)
+        .collect();
+    let mut monitor_cadences = vec![MonitorCadence::default(); monitor_refreshes.len()];
+    let mut last_monitor_refresh_probe = Instant::now();
+    if !monitor_refreshes.is_empty() {
+        logger.info(
+            "display",
+            format!("各屏刷新率: {}", format_monitor_refreshes(&monitor_refreshes)),
+        );
+    }
     let mut smoke_baseline: Option<(Instant, ProcessTelemetry)> = None;
     let mut bench_done = false;
     let mut preview_uploads = 0u64;
@@ -1313,6 +1473,9 @@ fn run() -> anyhow::Result<()> {
     let mut has_preview_textures = false;
     let mut stage_preview_monitors = 0;
     let mut lyrics_lookup_in_flight = None;
+    // Track generation for which the undecided-app prompt was already surfaced, so
+    // switching tabs or collapsing the island is not undone every frame.
+    let mut lyrics_consent_offered: Option<u64> = None;
     let mut media_track_generation = 0u64;
     let mut last_played: Option<(String, String)> = None;
     let mut cover_generation = 0u64;
@@ -1381,12 +1544,53 @@ fn run() -> anyhow::Result<()> {
     let mut launchpad_prewarm_at =
         launchpad_prewarm_enabled.then(|| Instant::now() + Duration::from_millis(1500));
     let mut launchpad_prewarm_icons_pending = false;
-    let mut dock_live_leases: HashMap<isize, StageLivePreview> = HashMap::new();
+    let mut dock_live_previews: HashSet<isize> = HashSet::new();
     let mut dock_live_attempted: HashSet<isize> = HashSet::new();
-
+    let mut stage_hidden_live: HashMap<isize, StageHiddenLiveState> = HashMap::new();
     'main: loop {
         // 帧看门狗用的迭代起点：只统计"这一轮主循环真正干活的时间"，不包含后面的休眠。
         let iter_t0 = Instant::now();
+        // Refresh rates can change without resolution/DPI changing (60 ↔ 160 Hz), so probe
+        // cheaply every couple of seconds and keep each physical display's own value.
+        if last_monitor_refresh_probe.elapsed() >= Duration::from_secs(2) {
+            last_monitor_refresh_probe = Instant::now();
+            let fresh: Vec<MonitorTarget> = monitor_modes()
+                .into_iter()
+                .map(MonitorTarget::from_mode)
+                .collect();
+            if !fresh.is_empty() && fresh != monitor_refreshes {
+                let old_monitors = std::mem::replace(&mut monitor_refreshes, fresh);
+                let next_cadences = monitor_refreshes
+                    .iter()
+                    .map(|monitor| {
+                        old_monitors
+                            .iter()
+                            .position(|old| old.device == monitor.device)
+                            .and_then(|index| monitor_cadences.get(index).cloned())
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                monitor_cadences = next_cadences;
+                logger.debug(
+                    "display",
+                    format!("各屏刷新率更新: {}", format_monitor_refreshes(&monitor_refreshes)),
+                );
+            }
+        }
+        if !is_test_run {
+            if cfg_store.data.subtitle_api.enabled
+                && cfg_store.data.subtitle_api.token.trim().is_empty()
+            {
+                match crate::subtitle_api::generate_token() {
+                    Some(token) => {
+                        cfg_store.data.subtitle_api.token = token;
+                        queue_save_cfg(&bg, &cfg_store);
+                    }
+                    None => logger.warn("subtitle-api", "系统随机源不可用，无法生成字幕接口令牌"),
+                }
+            }
+            subtitle_api.sync(&cfg_store.data.subtitle_api, &logger);
+        }
         // Pump all pending Win32 messages without blocking
         unsafe {
             let mut msg = MSG::default();
@@ -1418,6 +1622,27 @@ fn run() -> anyhow::Result<()> {
 
         // Drain granular OS-event-driven background updates (zero monolithic AppSnapshot cloning!)
         bg.ack_ui_wake();
+        for event in subtitle_api.drain() {
+            match event {
+                crate::subtitle_api::SubtitleApiEvent::Show {
+                    text,
+                    translation,
+                    source,
+                    ttl_ms,
+                    sequence,
+                } => {
+                    logger.debug(
+                        "subtitle-api",
+                        format!("收到外部字幕 #{sequence}（{} 字符）", text.chars().count()),
+                    );
+                    island.show_external_subtitle(text, translation, source, ttl_ms);
+                    island.measure_external_subtitle(&gpu);
+                }
+                crate::subtitle_api::SubtitleApiEvent::Clear => {
+                    island.clear_external_subtitle();
+                }
+            }
+        }
         let mut had_bg_event = false;
         while let Ok(ev) = bg.event_rx.try_recv() {
             had_bg_event = true;
@@ -1806,6 +2031,8 @@ fn run() -> anyhow::Result<()> {
                 WorkerEvent::MediaLyricsMatched(lyrics) => {
                     if lyrics_lookup_in_flight.take() == Some(media_track_generation)
                         && cfg_store.data.island.auto_lyrics
+                        && cfg_store.data.island.lyrics_online_decision(&snap.media.app_name)
+                            == LyricsOnlineDecision::Allowed
                     {
                         logger.debug("media", if lyrics.is_some() { "已自动匹配同步歌词" } else { "未匹配到同步歌词" });
                         island.complete_lyrics_lookup(lyrics);
@@ -2281,7 +2508,79 @@ fn run() -> anyhow::Result<()> {
                         preview_discarded += 1;
                     }
                 }
-                WorkerEvent::RecycleCountUpdated(count) => {
+                WorkerEvent::DockLivePreviewFrame { hwnd, bmp } => {
+                    let dock_wants = matches!(&popovers.active, ActivePopover::DockPreview { hwnds, .. }
+                        if hwnds.iter().any(|item| item.0 == hwnd));
+                    let current = bg.current_preview(hwnd, &bmp);
+                    if dock_wants
+                        && !session_locked
+                        && !snap.shell_suspended()
+                        && cfg_store.data.dock.experimental_live_minimized
+                        && current
+                        && gpu.put_window_preview(hwnd, bmp.width, bmp.height, &bmp.pixels)
+                    {
+                        has_preview_textures = true;
+                        popovers.dirty = true;
+                    }
+                }
+                    WorkerEvent::DockLivePreviewEnded { hwnd } => {
+                        dock_live_previews.remove(&hwnd);
+                        dock_live_attempted.insert(hwnd);
+                        if matches!(popovers.active, ActivePopover::DockPreview { .. }) {
+                            popovers.dirty = true;
+                        }
+                    }
+                    WorkerEvent::StageHiddenLiveFrame { hwnd, pid, bmp } => {
+                        let primary_wants = stage_wall.open && stage_wall.wants_hidden_live(hwnd, pid);
+                        let secondary_wants = secondary_stage_walls
+                            .iter()
+                            .any(|wall| wall.wants_hidden_live(hwnd, pid));
+                        if (primary_wants || secondary_wants)
+                            && stage_hidden_live
+                                .get(&hwnd)
+                                .is_some_and(|state| state.pid == pid && state.started)
+                            && !session_locked
+                            && !snap.shell_suspended()
+                            && cfg_store.data.stage_wall.experimental_live_previews
+                        {
+                            if let Some(bitmap) =
+                                gpu.create_preview_bitmap(bmp.width, bmp.height, &bmp.pixels)
+                            {
+                                if let Some(state) = stage_hidden_live.get_mut(&hwnd) {
+                                    state.frames = state.frames.saturating_add(1);
+                                    state.failures = 0;
+                                }
+                                if primary_wants {
+                                    stage_wall.receive_hidden_live_frame(hwnd, pid, &bitmap);
+                                }
+                                for wall in &mut secondary_stage_walls {
+                                    if wall.wants_hidden_live(hwnd, pid) {
+                                        wall.receive_hidden_live_frame(hwnd, pid, &bitmap);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    WorkerEvent::StageHiddenLiveEnded { hwnd, pid } => {
+                        if let Some(state) = stage_hidden_live.get_mut(&hwnd) {
+                            if state.pid == pid {
+                                state.started = false;
+                                state.failures = state.failures.saturating_add(1);
+                                let delay_ms = if state.failures >= 4 {
+                                    15_000
+                                } else {
+                                    400u64 << (state.failures.saturating_sub(1)).min(3)
+                                };
+                                state.retry_at =
+                                    Some(Instant::now() + Duration::from_millis(delay_ms));
+                            }
+                        }
+                        stage_wall.clear_hidden_live_frame(hwnd);
+                        for wall in &mut secondary_stage_walls {
+                            wall.clear_hidden_live_frame(hwnd);
+                        }
+                    }
+                    WorkerEvent::RecycleCountUpdated(count) => {
                     if snap.stats.recycle_count != count {
                         snap.stats.recycle_count = count;
                         mark_docks_dirty(&mut dock, &mut secondary_docks);
@@ -2707,13 +3006,15 @@ fn run() -> anyhow::Result<()> {
             let preview_dock = popovers.dock_monitor().and_then(|rect|
                 secondary_docks.iter().find(|dock| dock.monitor_rect() == rect)).unwrap_or(&dock);
             let preview_scale = popovers.win.dpi_scale.max(0.5);
-            popovers.update_dock_preview_hover(
-                gx_phys as f32 / preview_scale,
-                gy_phys as f32 / preview_scale,
-                preview_dock.hovered_uid(),
-                preview_dock.hovered_has_windows(),
-                preview_dock.is_hidden_or_hiding(),
-            );
+            if qa_dock_preview_hwnd.is_none() {
+                popovers.update_dock_preview_hover(
+                    gx_phys as f32 / preview_scale,
+                    gy_phys as f32 / preview_scale,
+                    preview_dock.hovered_uid(),
+                    preview_dock.hovered_has_windows(),
+                    preview_dock.is_hidden_or_hiding(),
+                );
+            }
 
             // Global Click-Outside Auto-Dismiss for ALL popovers, expanded Dynamic Island, & Widget Gallery!
             let mouse_just_pressed = if raw_sink_ok {
@@ -2894,6 +3195,18 @@ fn run() -> anyhow::Result<()> {
         // Execute the current action batch. Follow-up actions are queued for the
         // next frame, which lets workflows such as restoring a config reuse the
         // central SaveConfig synchronization path without borrowing the drain.
+        if let Some(hwnd) = qa_dock_preview_hwnd {
+            if !qa_dock_preview_done && snap.windows.iter().any(|w| w.hwnd == hwnd) {
+                logger.info("qa", format!("opening DockPreview for hwnd={hwnd}"));
+                actions.push(AppAction::ShowDockPreview {
+                    source_uid: "qa:discord".into(),
+                    anchor_x: 600.0,
+                    app_name: "Discord".into(),
+                    hwnds: vec![(hwnd, "Discord".into(), false)],
+                });
+                qa_dock_preview_done = true;
+            }
+        }
         let queued_actions = std::mem::take(&mut actions);
         for act in queued_actions {
             let (act, dock_monitor) = match act {
@@ -3031,7 +3344,10 @@ fn run() -> anyhow::Result<()> {
                         Some((monitor, (monitor.bottom - work.bottom).max(0))),
                     );
                 }
-                AppAction::ClosePopovers => popovers.close(),
+                AppAction::ClosePopovers => {
+                    logger.info("qa", "ClosePopovers action");
+                    popovers.close();
+                }
                 AppAction::TrayClick { item, right_click } => {
                     if right_click {
                         popovers.keep_tray_open_for_context_menu();
@@ -3998,6 +4314,12 @@ fn run() -> anyhow::Result<()> {
                     actions.push(wechat_alert_action(pid, &snap));
                 }
                 AppAction::FocusWindow(h) => {
+                    stop_dock_live_preview(
+                        h,
+                        &mut dock_live_previews,
+                        &mut dock_live_attempted,
+                        &bg,
+                    );
                     // Issue #19: focusing a window costs 20-70ms (AttachThreadInput + foreground
                     // handoff). Running it inline dropped 4-12 frames at 180Hz — the "点击程序坞
                     // 图标会卡一会". Hand the whole carry+focus sequence to a worker and report the
@@ -4019,6 +4341,12 @@ fn run() -> anyhow::Result<()> {
                     );
                 }
                 AppAction::MinimizeWindow(h) => {
+                    stop_dock_live_preview(
+                        h,
+                        &mut dock_live_previews,
+                        &mut dock_live_attempted,
+                        &bg,
+                    );
                     // Dock activation already decided minimise vs. follow-the-Dock restore.
                     // Once here, a minimise request must always minimise even when the window
                     // lives on another monitor (previously it was silently changed to focus).
@@ -4029,7 +4357,15 @@ fn run() -> anyhow::Result<()> {
                         minimize_window(h);
                     }
                 }
-                AppAction::CloseWindow(h) => close_window(h),
+                AppAction::CloseWindow(h) => {
+                    stop_dock_live_preview(
+                        h,
+                        &mut dock_live_previews,
+                        &mut dock_live_attempted,
+                        &bg,
+                    );
+                    close_window(h);
+                }
                 AppAction::CloseAllWindows(hwnds) => {
                     for h in hwnds {
                         close_window(h);
@@ -4196,6 +4532,37 @@ fn run() -> anyhow::Result<()> {
                 AppAction::PickMediaLyrics => {
                     if snap.media.active && !snap.media.title.is_empty() {
                         bg.send(WorkerCommand::PickMediaLyrics(media_track(&snap.media)));
+                    }
+                }
+                AppAction::LyricsAllowApp(app) => {
+                    let app = app.trim().to_string();
+                    if cfg_store.data.island.allow_lyrics_app(&app) {
+                        queue_save_cfg(&bg, &cfg_store);
+                        logger.debug("media", format!("已允许来源应用联网匹配歌词: {app}"));
+                        lyrics_consent_offered = None;
+                        island.mark_state_dirty();
+                        settings.dirty = true;
+                    }
+                }
+                AppAction::LyricsDenyApp(app) => {
+                    let app = app.trim().to_string();
+                    if cfg_store.data.island.deny_lyrics_app(&app) {
+                        queue_save_cfg(&bg, &cfg_store);
+                        logger.debug("media", format!("已拒绝来源应用联网匹配歌词: {app}"));
+                        lyrics_consent_offered = None;
+                        lyrics_lookup_in_flight = None;
+                        island.cancel_lyrics_lookup();
+                        island.mark_state_dirty();
+                        settings.dirty = true;
+                    }
+                }
+                AppAction::LyricsForgetApp(app) => {
+                    let app = app.trim().to_string();
+                    if cfg_store.data.island.forget_lyrics_app(&app) {
+                        queue_save_cfg(&bg, &cfg_store);
+                        lyrics_consent_offered = None;
+                        island.mark_state_dirty();
+                        settings.dirty = true;
                     }
                 }
                 AppAction::SetMasterVolume(v) => {
@@ -4554,6 +4921,26 @@ fn run() -> anyhow::Result<()> {
                     island.mark_state_dirty();
                 }
                 AppAction::CopyText(txt) => copy_text_to_clipboard(&txt),
+                AppAction::CopySubtitleApiInfo => match subtitle_api.endpoint() {
+                    Some(base_url) => {
+                        let info = serde_json::json!({
+                            "baseUrl": base_url,
+                            "token": cfg_store.data.subtitle_api.token.trim(),
+                        });
+                        let text = serde_json::to_string_pretty(&info).unwrap_or_default();
+                        copy_text_to_clipboard(&text);
+                        overlays.open(ActiveOverlay::Notice {
+                            title: "已复制字幕接口连接信息".into(),
+                            subtitle: "包含 baseUrl 与 token；其他软件可从剪贴板读取".into(),
+                            expires_at: Instant::now() + Duration::from_secs(4),
+                        });
+                    }
+                    None => overlays.open(ActiveOverlay::Notice {
+                        title: "字幕接口未运行".into(),
+                        subtitle: "请确认已启用本机字幕接口，并检查端口占用或运行日志".into(),
+                        expires_at: Instant::now() + Duration::from_secs(4),
+                    }),
+                },
                 AppAction::NotifDismiss(id) => {
                     local_dismissed_notifs.insert(id);
                     snap.notifications.retain(|n| n.id != id);
@@ -5343,7 +5730,8 @@ fn run() -> anyhow::Result<()> {
             first_cursor_sync = true;
         }
 
-        // Advance 180Hz spring animations (NEVER inject a 50ms dt teleport spike on Frame 1 waking from 0Hz sleep!)
+        // Advance spring animations. Never inject a huge wall-clock dt on the first frame
+        // after event-driven sleep; use the configured cadence as that first step.
         let now = Instant::now();
         if launchpad_prewarm_at.is_some_and(|at| now >= at) {
             launchpad_prewarm_at = None;
@@ -5353,16 +5741,39 @@ fn run() -> anyhow::Result<()> {
             }
         }
         let raw_dt = now.duration_since(last_frame);
-        let dt = if woke_from_sleep {
-            1.0 / 180.0
+        let fallback_dt = if woke_from_sleep {
+            1.0 / 120.0
         } else {
-            raw_dt.as_secs_f32().clamp(0.001, 0.033)
+            raw_dt.as_secs_f32().clamp(0.001, 0.05)
         };
         last_frame = now;
-        if dt > 0.001 {
-            let inst_fps = (1.0 / dt).clamp(1.0, 240.0);
-            smoothed_fps = smoothed_fps * 0.9 + inst_fps * 0.1;
+        // Each display owns its animation cadence: its own refresh rate, capped by its own
+        // configured limit. The main loop may run faster for another display; a display only
+        // ticks when its own deadline is due.
+        let frame_caps: Vec<Option<u32>> = monitor_refreshes
+            .iter()
+            .map(|monitor| cfg_store.data.frame_rate_cap_for_display(&monitor.device))
+            .collect();
+        let frame_targets: Vec<Option<u32>> = monitor_refreshes
+            .iter()
+            .enumerate()
+            .map(|(index, monitor)| monitor_target_fps(monitor.refresh_hz, frame_caps[index]))
+            .collect();
+        let mut tick_dts: Vec<Option<f32>> = Vec::with_capacity(monitor_refreshes.len());
+        for index in 0..monitor_refreshes.len() {
+            tick_dts.push(monitor_cadences[index].begin(
+                now,
+                frame_targets[index],
+                woke_from_sleep,
+            ));
         }
+        let primary_monitor_index = monitor_refreshes
+            .iter()
+            .position(|monitor| monitor.rect == mon_rect);
+        let primary_dt = match primary_monitor_index {
+            Some(index) => tick_dts[index],
+            None => Some(fallback_dt),
+        };
 
         // Gate OS timezone clock lookup to <=5Hz (zero overhead during 180Hz animations / 1000Hz mouse sweeps)
         if now.duration_since(last_clock_poll) >= Duration::from_millis(200) {
@@ -5413,39 +5824,99 @@ fn run() -> anyhow::Result<()> {
             && !snap.shell_suspended()
             && cfg_store.data.widgets.enabled
             && widgets.media_visible();
-        let mut any_animating = false;
+        let mut monitor_active_flags = vec![false; monitor_refreshes.len()];
+        let mut unknown_active_monitors: Vec<ScreenRect> = Vec::new();
         if !stage_wall.open {
             dock.set_active_preview(if popovers.dock_monitor().is_none() {
                 popovers.dock_preview_source_uid()
             } else {
                 None
             });
-            any_animating |=
-                menubar.tick(dt, &cfg_store.data, &snap, popovers.is_top_popover_open() && popovers.dock_monitor().is_none());
-            anim_menubar = any_animating;
-            for bar in &mut secondary_menubars {
-                any_animating |= bar.tick(dt, &cfg_store.data, &snap,
-                    popovers.is_top_popover_open() && popovers.dock_monitor() == bar.monitor_rect());
+            if let Some(dt) = primary_dt {
+                let menu_anim = menubar.tick(
+                    dt,
+                    &cfg_store.data,
+                    &snap,
+                    popovers.is_top_popover_open() && popovers.dock_monitor().is_none(),
+                );
+                anim_menubar = menu_anim;
+                if let Some(index) = primary_monitor_index {
+                    monitor_active_flags[index] |= menu_anim;
+                } else if menu_anim {
+                    unknown_active_monitors.push(mon_rect);
+                }
+                let dock_anim = dock.tick(dt, &cfg_store.data.dock, &mut actions);
+                anim_dock = dock_anim;
+                if let Some(index) = primary_monitor_index {
+                    monitor_active_flags[index] |= dock_anim;
+                } else if dock_anim {
+                    unknown_active_monitors.push(dock.monitor_rect());
+                }
+                let island_anim = island.tick(dt, &cfg_store.data, &snap, media_widget_visible);
+                anim_island = island_anim;
+                if let Some(index) = primary_monitor_index {
+                    monitor_active_flags[index] |= island_anim;
+                } else if island_anim {
+                    unknown_active_monitors.push(mon_rect);
+                }
             }
-            anim_menubar |= any_animating;
-            any_animating |= dock.tick(dt, &cfg_store.data.dock, &mut actions);
-            anim_dock = any_animating && !anim_menubar;
+            for bar in &mut secondary_menubars {
+                let bar_monitor = bar.monitor_rect();
+                let monitor_index = bar_monitor.and_then(|rect| {
+                    monitor_refreshes.iter().position(|monitor| monitor.rect == rect)
+                });
+                let bar_dt = match monitor_index {
+                    Some(index) => tick_dts[index],
+                    None => Some(fallback_dt),
+                };
+                if let Some(dt) = bar_dt {
+                    let anim = bar.tick(
+                        dt,
+                        &cfg_store.data,
+                        &snap,
+                        popovers.is_top_popover_open()
+                            && popovers.dock_monitor() == bar_monitor,
+                    );
+                    anim_menubar |= anim;
+                    if let Some(index) = monitor_index {
+                        monitor_active_flags[index] |= anim;
+                    } else if anim {
+                        if let Some(rect) = bar_monitor {
+                            unknown_active_monitors.push(rect);
+                        }
+                    }
+                }
+            }
             for secondary in &mut secondary_docks {
                 secondary.set_active_preview(if popovers.dock_monitor() == Some(secondary.monitor_rect()) {
                     popovers.dock_preview_source_uid()
                 } else {
                     None
                 });
-                any_animating |= secondary.tick(dt, &secondary_config, &mut actions);
+                let dock_monitor = secondary.monitor_rect();
+                let monitor_index = monitor_refreshes
+                    .iter()
+                    .position(|monitor| monitor.rect == dock_monitor);
+                let dock_dt = match monitor_index {
+                    Some(index) => tick_dts[index],
+                    None => Some(fallback_dt),
+                };
+                if let Some(dt) = dock_dt {
+                    let anim = secondary.tick(dt, &secondary_config, &mut actions);
+                    anim_dock |= anim;
+                    if let Some(index) = monitor_index {
+                        monitor_active_flags[index] |= anim;
+                    } else if anim {
+                        unknown_active_monitors.push(dock_monitor);
+                    }
+                }
             }
-            any_animating |= island.tick(dt, &cfg_store.data, &snap, media_widget_visible);
             let attention = island.wechat_attention();
             let motion = !cfg_store.data.island.appearance.reduced_motion;
             dock.set_wechat_attention(attention, motion && cfg_store.data.dock.bounce);
             for secondary in &mut secondary_docks {
                 secondary.set_wechat_attention(attention, motion && secondary_config.bounce);
             }
-            anim_island = any_animating && !anim_menubar && !anim_dock;
         } else {
             stage_wall.tick();
         }
@@ -5462,7 +5933,13 @@ fn run() -> anyhow::Result<()> {
             cover_busy = true;
             bg.send(WorkerCommand::LoadCover(cover_generation, media_track(&snap.media)));
         }
-        if !cfg_store.data.island.auto_lyrics {
+        let lyrics_decision = cfg_store.data.island.lyrics_online_decision(&snap.media.app_name);
+        if lyrics_decision != LyricsOnlineDecision::Ask
+            || lyrics_consent_offered.is_some_and(|generation| generation != media_track_generation)
+        {
+            lyrics_consent_offered = None;
+        }
+        if lyrics_decision == LyricsOnlineDecision::Disabled {
             island.cancel_lyrics_lookup();
         } else if !is_test_run
             && !stage_wall.open
@@ -5470,11 +5947,28 @@ fn run() -> anyhow::Result<()> {
             && !snap.shell_suspended()
             && (media_widget_visible || (cfg_store.data.island.enabled && island.shows_media()))
             && snap.media.can_lookup_lyrics()
-            && lyrics_lookup_in_flight.is_none()
-            && island.begin_lyrics_lookup()
         {
-            lyrics_lookup_in_flight = Some(media_track_generation);
-            bg.send(WorkerCommand::LookupMediaLyrics(snap.media.clone()));
+            match lyrics_decision {
+                LyricsOnlineDecision::Allowed => {
+                    if lyrics_lookup_in_flight.is_none() && island.begin_lyrics_lookup() {
+                        lyrics_lookup_in_flight = Some(media_track_generation);
+                        bg.send(WorkerCommand::LookupMediaLyrics(snap.media.clone()));
+                    }
+                }
+                LyricsOnlineDecision::Ask => {
+                    if cfg_store.data.island.enabled
+                        && cfg_store.data.island.modules.media.enabled
+                        && !island.has_loaded_lyrics()
+                        && !island.external_subtitle_active()
+                        && island.visible_for_media(&cfg_store.data, &snap)
+                        && lyrics_consent_offered != Some(media_track_generation)
+                    {
+                        island.request_lyrics_consent();
+                        lyrics_consent_offered = Some(media_track_generation);
+                    }
+                }
+                LyricsOnlineDecision::Blocked | LyricsOnlineDecision::Disabled => {}
+            }
         }
         let widget_lyric = if media_widget_visible { island.current_lyric() } else { None };
         if widget_lyric != snap.media_lyric.as_deref() {
@@ -5483,8 +5977,45 @@ fn run() -> anyhow::Result<()> {
         }
         popovers.tick();
         widget_gallery.tick();
-        any_animating |= overlays.tick();
+        let overlays_anim = overlays.tick();
+        if overlays_anim {
+            if let Some(index) = primary_monitor_index {
+                if tick_dts[index].is_some() {
+                    monitor_active_flags[index] = true;
+                }
+            } else {
+                unknown_active_monitors.push(mon_rect);
+            }
+        }
         let anim_overlays = overlays.dirty;
+
+        // Only displays that actually ticked this iteration update their cadence state.
+        // Displays skipped because they were not due keep their previous animation state.
+        for index in 0..monitor_refreshes.len() {
+            if tick_dts[index].is_some() {
+                monitor_cadences[index].finish(
+                    now,
+                    monitor_active_flags[index],
+                    frame_targets[index],
+                );
+            }
+        }
+        let mut active_anim_monitors: Vec<ScreenRect> = Vec::new();
+        let mut any_animating = false;
+        for (index, cadence) in monitor_cadences.iter().enumerate() {
+            if cadence.animating() {
+                any_animating = true;
+                if let Some(monitor) = monitor_refreshes.get(index) {
+                    active_anim_monitors.push(monitor.rect);
+                }
+            }
+        }
+        for rect in unknown_active_monitors {
+            any_animating = true;
+            if !active_anim_monitors.contains(&rect) {
+                active_anim_monitors.push(rect);
+            }
+        }
 
         // Resolve expiring overlays before relaunch and render any due offer in this frame.
         if let Some(exe) = update_flow.take_restart(!matches!(overlays.active, ActiveOverlay::None)) {
@@ -5544,8 +6075,9 @@ fn run() -> anyhow::Result<()> {
             &snap,
             &popovers.active,
             session_locked,
-            &mut dock_live_leases,
+            &mut dock_live_previews,
             &mut dock_live_attempted,
+            &bg,
         ) {
             popovers.dirty = true;
         }
@@ -5574,6 +6106,7 @@ fn run() -> anyhow::Result<()> {
         }
 
         // Render ONLY dirty windows, then commit DirectComposition atomically in ONE frame!
+        let render_started_at = Instant::now();
         let mut rendered_any = false;
         if !stage_wall.open {
             let menu_data_changed = menubar.dirty;
@@ -5642,6 +6175,16 @@ fn run() -> anyhow::Result<()> {
         stage_preview_monitors = open_monitors;
         let mut stage_rendered = false;
         let mut secondary_stage_rendered = Vec::new();
+        // Detach hidden-in-place captures whose window is about to become a real hero card
+        // BEFORE the Stage mounts it; `pending_activate_hwnd` is set by handle_events.
+        reconcile_stage_hidden_live(
+            &cfg_store.data,
+            &mut stage_wall,
+            &mut secondary_stage_walls,
+            session_locked,
+            &mut stage_hidden_live,
+            &bg,
+        );
         if stage_wall.dirty {
             stage_wall.render(&gpu, &cfg_store.data, &snap, &theme, &mut actions);
             stage_rendered = stage_wall.open;
@@ -5656,6 +6199,15 @@ fn run() -> anyhow::Result<()> {
                 rendered_any = true;
             }
         }
+        // Start/stop hidden captures for the card layout that was just rendered.
+        reconcile_stage_hidden_live(
+            &cfg_store.data,
+            &mut stage_wall,
+            &mut secondary_stage_walls,
+            session_locked,
+            &mut stage_hidden_live,
+            &bg,
+        );
         if stage_changed {
             bg.retain_stage_requests(|hwnd, pid| stage_wall.wants_preview(hwnd, pid)
                 || secondary_stage_walls.iter().any(|wall| wall.wants_preview(hwnd, pid)));
@@ -5665,14 +6217,21 @@ fn run() -> anyhow::Result<()> {
             rendered_any = true;
         }
         if settings.dirty {
-            settings.render(&gpu, &cfg_store.data, &snap, &theme, smoothed_fps);
+            settings.render(&gpu, &cfg_store.data, &snap, &theme, displayed_fps);
             rendered_any = true;
         }
         let dcomp_pending = take_dcomp_needs_commit();
+        let presented_frame = rendered_any || dcomp_pending;
         let mut pace_non_anim_burst = false;
         let commit_started = Instant::now();
-        if rendered_any || dcomp_pending {
+        if presented_frame {
             gpu.commit_composition();
+            // Safety drain for any explicitly deferred window restores (normal Focus hero
+            // switches already restore outgoing windows inside reconcile before commit).
+            stage_wall.flush_deferred_releases();
+            for wall in &mut secondary_stage_walls {
+                wall.flush_deferred_releases();
+            }
             if rendered_any && !any_animating {
                 let burst = last_non_anim_commit_at.elapsed() < Duration::from_millis(6);
                 last_non_anim_commit_at = Instant::now();
@@ -5680,19 +6239,49 @@ fn run() -> anyhow::Result<()> {
             }
         }
         let commit_us = commit_started.elapsed().as_micros() as u64;
+        // Count real commits over wall-clock time. A wakeup with no frame, and the periodic
+        // redraw of the telemetry text itself, must not inflate the displayed FPS.
+        let telemetry_redraw = std::mem::take(&mut skip_next_fps_frame);
+        if presented_frame && !telemetry_redraw {
+            fps_window_frames = fps_window_frames.saturating_add(1);
+        }
+        let fps_now = Instant::now();
+        let fps_elapsed = fps_now.duration_since(fps_window_started);
+        if fps_elapsed >= Duration::from_secs(1) {
+            let measured = fps_window_frames as f32 / fps_elapsed.as_secs_f32().max(0.001);
+            let changed = (displayed_fps < 0.5) != (measured < 0.5)
+                || (measured - displayed_fps).abs() >= 1.0;
+            displayed_fps = measured;
+            fps_window_started = fps_now;
+            fps_window_frames = 0;
+            if changed && settings.telemetry_visible() {
+                settings.dirty = true;
+                skip_next_fps_frame = true;
+            }
+        }
         if stage_rendered {
             stage_wall.note_render_commit(commit_us);
             log_stage_render_timing(&logger, "主屏", stage_wall.last_render_timing());
         }
-        for index in secondary_stage_rendered {
-            let wall = &mut secondary_stage_walls[index];
-            wall.note_render_commit(commit_us);
-            let rect = wall.monitor_rect();
-            log_stage_render_timing(
-                &logger,
-                &format!("副屏@{},{}", rect.left, rect.top),
-                wall.last_render_timing(),
-            );
+        for line in stage_wall.take_diagnostics() {
+            logger.info("stage-diag", format!("主屏 {line}"));
+        }
+        for (index, wall) in secondary_stage_walls.iter_mut().enumerate() {
+            if secondary_stage_rendered.contains(&index) {
+                wall.note_render_commit(commit_us);
+                let rect = wall.monitor_rect();
+                log_stage_render_timing(
+                    &logger,
+                    &format!("副屏@{},{}", rect.left, rect.top),
+                    wall.last_render_timing(),
+                );
+            }
+            for line in wall.take_diagnostics() {
+                logger.info(
+                    "stage-diag",
+                    format!("副屏@{},{} {line}", wall.monitor_rect().left, wall.monitor_rect().top),
+                );
+            }
         }
 
         // Recover gracefully from GPU driver updates / TDR resets / RDP display transitions!
@@ -6059,8 +6648,63 @@ fn run() -> anyhow::Result<()> {
             }
         }
 
+        // Resolve the loop's pacing from each display's own limit and the displays whose
+        // animations are actually running. Per-display ticking above already keeps a slower
+        // display at its own cadence even when the loop runs faster for another display.
+        let mut pacing = resolve_frame_pacing(
+            &monitor_refreshes,
+            &frame_caps,
+            &active_anim_monitors,
+            pace_non_anim_burst,
+        );
+        // Some surfaces (for example an input-driven Stage Wall repaint) are not part of
+        // the tracked animation set. Bound those frames by the fastest allowed display.
+        let fastest_hz = fastest_refresh_hz(&monitor_refreshes);
+        let untracked_render = active_anim_monitors.is_empty() || pace_non_anim_burst;
+        let fallback_fps = if untracked_render {
+            max_allowed_fps(&monitor_refreshes, &frame_caps).or(fastest_hz)
+        } else {
+            None
+        };
+        if let Some(fps) = fallback_fps {
+            if !matches!(pacing, FramePacing::TimeLimit(_))
+                && (presented_frame || any_animating || pace_non_anim_burst)
+            {
+                pacing = FramePacing::TimeLimit(fps.max(1));
+            }
+        }
+        let pacing = match pacing {
+            FramePacing::TimeLimit(fps)
+                if matches!(gpu.renderer_mode, RendererMode::Warp | RendererMode::LowMemory)
+                    && any_animating =>
+            {
+                // Keep the historical WARP thrash guard (~100Hz ceiling) while a timer cap
+                // is active. Display-sync mode keeps its separate 10ms guard below.
+                FramePacing::TimeLimit(fps.min(100))
+            }
+            other => other,
+        };
+        if let FramePacing::TimeLimit(fps) = pacing {
+            if presented_frame || any_animating || pace_non_anim_burst {
+                let interval = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
+                let elapsed = if presented_frame {
+                    render_started_at.elapsed()
+                } else {
+                    iter_t0.elapsed()
+                };
+                if elapsed < interval {
+                    // This is the frame limiter itself. Queued window messages are drained on
+                    // the next loop after the remaining slice; unlike DwmFlush this wait counts
+                    // from the start of rendering and therefore preserves the cap.
+                    std::thread::sleep(interval - elapsed);
+                }
+                woke_from_sleep = false;
+                continue;
+            }
+        }
+
         // True 0Hz Event-Driven Idle Frame Pacing:
-        // - Actively animating -> lock cleanly to DWM VSync (exact 180Hz!)
+        // - Actively animating in display-sync mode -> wait for DWM VSync
         // - Completely idle -> sleep until the exact next clock/OSD/deadline event (up to 60s!)
         //   and wake in <50us on ANY Raw Input mouse move/click, global hotkey, or OS worker event!
         unsafe {
@@ -6078,9 +6722,9 @@ fn run() -> anyhow::Result<()> {
                 MsgWaitForMultipleObjectsEx(None, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 woke_from_sleep = false;
             } else if any_animating || pace_non_anim_burst {
-                // On 180Hz/240Hz monitors with software WARP, pace continuous spring animations
-                // smoothly to ~90Hz (~11ms) so 16 WARP CPU threads never thrash while Hardware GPU
-                // runs at full native 180Hz+ VSync!
+                // On high-refresh monitors with software WARP, pace continuous spring animations
+                // smoothly to ~100Hz (10ms) so WARP CPU threads never thrash while Hardware GPU
+                // runs at native display VSync!
                 if matches!(gpu.renderer_mode, RendererMode::Warp | RendererMode::LowMemory) && any_animating {
                     let elapsed = last_warp_anim_at.elapsed();
                     if elapsed < Duration::from_millis(10) {
@@ -6134,6 +6778,15 @@ fn run() -> anyhow::Result<()> {
                                 ms = ms.min(d);
                             }
                         }
+                    }
+                    // While the telemetry page is visible, drop a stale active FPS reading to
+                    // idle at the end of its 1s window, then stop waking until the next frame.
+                    if settings.telemetry_visible()
+                        && (displayed_fps >= 0.5 || fps_window_frames > 0)
+                    {
+                        let rem = Duration::from_millis(1000)
+                            .saturating_sub(fps_window_started.elapsed());
+                        ms = ms.min(rem.as_millis().clamp(1, 1000) as u32);
                     }
                     if let Some(due) = devices_refresh_due {
                         let rem = due.saturating_duration_since(Instant::now()).as_millis() as u32;
@@ -6234,6 +6887,7 @@ fn run() -> anyhow::Result<()> {
         stop_osd_hook_thread();
     }
     // Drop background runtime BEFORE exit so queued SaveConfigDisk writes flush & worker threads join cleanly!
+    drop(subtitle_api);
     drop(bg);
     logger.info("shutdown", "MacDesk Native exiting cleanly");
     // A spawned process can fail during startup. Always return a usable desktop first.

@@ -22,10 +22,11 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, CreateRectRgn, DeleteDC, DeleteObject, GetDC,
-    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, RedrawWindow,
+    EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromPoint, MonitorFromRect,
+    MonitorFromWindow, RedrawWindow,
     ReleaseDC, SelectObject, GetWindowRgn, SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-    HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
-    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME,
+    DEVMODEW, ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME,
     RDW_INVALIDATE, NULLREGION, SRCCOPY,
 };
 use windows::Win32::UI::ColorSystem::SetDeviceGammaRamp;
@@ -69,13 +70,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsIconic, IsWindow, IsWindowVisible, IsZoomed, OpenIcon, PostMessageW, PostThreadMessageW,
     RegisterClassW, RegisterShellHookWindow, RegisterWindowMessageW, SendMessageTimeoutW,
     SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow, ShowWindowAsync,
-    SystemParametersInfoW, TranslateMessage, ASFW_ANY,
+    SystemParametersInfoW, TranslateMessage, ANIMATIONINFO, ASFW_ANY,
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
     EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GA_ROOTOWNER,
-    GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_OWNER, HSHELL_REDRAW,
+    GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, HSHELL_REDRAW,
     HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED,
     HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, MSG,
-    SC_RESTORE, SMTO_ABORTIFHUNG, SPIF_SENDCHANGE, SPI_SETWORKAREA, SWP_ASYNCWINDOWPOS,
+    SC_RESTORE, SMTO_ABORTIFHUNG, SPIF_SENDCHANGE, SPI_GETANIMATION, SPI_SETANIMATION,
+    SPI_SETWORKAREA, SWP_ASYNCWINDOWPOS,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE,
     SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOWPLACEMENT,
@@ -188,6 +190,39 @@ pub fn monitor_device_names() -> Vec<(ScreenRect, String)> {
     monitors
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonitorMode {
+    /// Stable Windows display-source name (`\\.\DISPLAY1`, ...), used as the per-display key.
+    pub device: String,
+    pub rect: ScreenRect,
+    pub refresh_hz: u32,
+}
+
+/// Current mode for every attached display. Mixed-refresh setups (for example 60 Hz primary
+/// + 160 Hz secondary) deliberately keep each display's own value instead of reusing the
+/// primary monitor's mode.
+pub fn monitor_modes() -> Vec<MonitorMode> {
+    monitor_device_names()
+        .into_iter()
+        .filter_map(|(rect, device)| {
+            let wide: Vec<u16> = device.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut devmode = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            let ok = unsafe {
+                EnumDisplaySettingsW(PCWSTR(wide.as_ptr()), ENUM_CURRENT_SETTINGS, &mut devmode)
+            };
+            (ok.as_bool() && (24..=1000).contains(&devmode.dmDisplayFrequency))
+                .then_some(MonitorMode {
+                    device,
+                    rect,
+                    refresh_hz: devmode.dmDisplayFrequency,
+                })
+        })
+        .collect()
+}
+
 pub fn secondary_monitor_rects(taskbars_hidden: bool, include_lift: bool) -> Vec<(ScreenRect, i32)> {
     unsafe extern "system" fn collect(
         hmon: HMONITOR,
@@ -275,7 +310,75 @@ pub(crate) fn monitor_handle(rect: ScreenRect) -> Option<HMONITOR> {
 
 pub fn window_is_on_monitor(hwnd_id: isize, rect: ScreenRect) -> bool {
     let Some(monitor) = monitor_handle(rect) else { return false };
-    unsafe { MonitorFromWindow(hwnd_from_isize(hwnd_id), MONITOR_DEFAULTTONEAREST) == monitor }
+    let hwnd = hwnd_from_isize(hwnd_id);
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        // MonitorFromWindow returns the *nearest* monitor even for a window parked far
+        // off-screen, which made Dock clicks believe a lost window was already "here".
+        // Check the real window rectangle against the target monitor instead; minimized
+        // windows use their saved restore placement because their live rect is -32000.
+        let window_rect = if IsIconic(hwnd).as_bool() {
+            window_restore_rect(hwnd_id)
+        } else {
+            let mut r = RECT::default();
+            GetWindowRect(hwnd, &mut r).is_ok().then_some(ScreenRect {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            })
+        };
+        let Some(wr) = window_rect else { return false };
+        let mut target = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut target).as_bool() {
+            return false;
+        }
+        let mr = target.rcMonitor;
+        wr.right > mr.left && wr.left < mr.right && wr.bottom > mr.top && wr.top < mr.bottom
+    }
+}
+
+/// True when the window's live rectangle (or saved restore placement when minimized)
+/// intersects no physical display at all. Used to recover windows parked far off-screen.
+pub fn window_is_entirely_offscreen(hwnd_id: isize) -> bool {
+    let hwnd = hwnd_from_isize(hwnd_id);
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        let rect = if IsIconic(hwnd).as_bool() {
+            let mut placement = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            GetWindowPlacement(hwnd, &mut placement)
+                .is_ok()
+                .then_some(placement.rcNormalPosition)
+        } else {
+            let mut r = RECT::default();
+            GetWindowRect(hwnd, &mut r).is_ok().then_some(r)
+        };
+        let Some(r) = rect else { return false };
+        MonitorFromRect(&r, MONITOR_DEFAULTTONULL).is_invalid()
+    }
+}
+
+/// Tiny helper windows and the -32000 parking coordinates of withdrawn/minimized
+/// windows are omitted from snapshots. A normal-sized titled window that merely
+/// lost its position (e.g. Chrome at -21333) must be kept so Dock can recover it.
+fn window_rect_is_ignorable_helper(rect: ScreenRect, minimized: bool) -> bool {
+    !minimized
+        && (rect.width() < 48
+            || rect.height() < 48
+            || rect.right <= -30000
+            || rect.bottom <= -30000
+            || rect.left >= 30000
+            || rect.top >= 30000)
 }
 
 /// Saved restore position of a minimized window. Its live `GetWindowRect` is parked far
@@ -317,11 +420,27 @@ fn monitor_transfer_rect(hwnd: HWND, rect: ScreenRect) -> Option<(i32, i32, i32,
         {
             return None;
         }
+        // A window whose saved normal rectangle intersects no display was parked/lost
+        // off-screen (e.g. Chrome at -21333). The ordinary "relative to source monitor"
+        // math would clamp to the target origin and keep its unusable tiny size, so
+        // rebuild a comfortable rectangle centered in the target work area instead.
+        let normal = placement.rcNormalPosition;
+        let normal_on_any_display =
+            !MonitorFromRect(&normal, MONITOR_DEFAULTTONULL).is_invalid();
+        if !normal_on_any_display {
+            let work = to.rcWork;
+            let work_w = (work.right - work.left).max(1);
+            let work_h = (work.bottom - work.top).max(1);
+            let width = work_w.min(1100).max(320);
+            let height = work_h.min(760).max(240);
+            let left = work.left + (work_w - width) / 2;
+            let top = work.top + (work_h - height) / 2;
+            return Some((left, top, width, height, false));
+        }
         // WINDOWPLACEMENT uses workspace coordinates for ordinary application windows.
         let tool_window = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0;
         let src_origin = if tool_window { from.rcWork } else { from.rcMonitor };
         let dst_origin = if tool_window { to.rcWork } else { to.rcMonitor };
-        let normal = placement.rcNormalPosition;
         let width = (normal.right - normal.left).clamp(1, (to.rcWork.right - to.rcWork.left).max(1));
         let height = (normal.bottom - normal.top).clamp(1, (to.rcWork.bottom - to.rcWork.top).max(1));
         let left = dst_origin.left
@@ -342,7 +461,10 @@ pub fn move_window_to_monitor(hwnd_id: isize, rect: ScreenRect) -> bool {
             return false;
         }
         let source = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        if source == target {
+        // MonitorFromWindow returns the nearest display even when the window is parked
+        // entirely outside the virtual desktop, so only skip the move when its real
+        // rectangle actually intersects the target display.
+        if source == target && window_is_on_monitor(hwnd_id, rect) {
             return true;
         }
         let Some((left, top, width, height, _)) = monitor_transfer_rect(hwnd, rect) else {
@@ -1329,6 +1451,9 @@ pub fn tray_chat_group_for_exe_path(exe_path: &str) -> Option<&'static str> {
         "wxwork" => Some("wxwork"),
         "telegram" => Some("telegram"),
         "discord" => Some("discord"),
+        "discorddevelopment" => Some("discorddevelopment"),
+        "discordptb" => Some("discordptb"),
+        "discordcanary" => Some("discordcanary"),
         "slack" => Some("slack"),
         _ => None,
     }
@@ -1356,6 +1481,9 @@ pub fn stage_tray_wake_chat(exe_path: &str) -> Option<(&'static str, &'static st
         "wxwork" => Some(("wxwork", "企业微信")),
         "telegram" => Some(("telegram", "Telegram")),
         "discord" => Some(("discord", "Discord")),
+        "discorddevelopment" => Some(("discorddevelopment", "Discord Development")),
+        "discordptb" => Some(("discordptb", "Discord PTB")),
+        "discordcanary" => Some(("discordcanary", "Discord Canary")),
         "slack" => Some(("slack", "Slack")),
         _ => None,
     }
@@ -1372,6 +1500,9 @@ pub fn stage_tray_wake_rank(group: &str) -> u8 {
         "wxwork" => 5,
         "telegram" => 6,
         "discord" => 7,
+        "discorddevelopment" => 7,
+        "discordptb" => 7,
+        "discordcanary" => 7,
         "slack" => 8,
         _ => u8::MAX,
     }
@@ -1751,10 +1882,11 @@ pub fn scan_desktop_windows(
                 None
             };
 
-            // Ignore tiny or offscreen helpers before checking for a pending restore.
-            if !minimized && rect.is_some_and(|r| {
-                r.width() < 48 || r.height() < 48 || r.right <= -10000 || r.bottom <= -10000
-            }) {
+            // Ignore tiny helpers and the -32000 parking coordinates Windows uses for
+            // minimized/withdrawn windows. A real visible app window parked somewhat
+            // off-screen (e.g. Chrome at -21333) must stay in the snapshot so the Dock
+            // still sees the app as running and can bring it back instead of launching it.
+            if rect.is_some_and(|r| window_rect_is_ignorable_helper(r, minimized)) {
                 return BOOL(1);
             }
 
@@ -2206,6 +2338,11 @@ pub(crate) fn focus_live_app_window(
     if !is_live_app_window(hwnd_id, pid) {
         return None;
     }
+    // A window parked outside every display has no usable "current monitor"; bring it to
+    // the primary work area even when the caller did not pin a target monitor.
+    let monitor = monitor.or_else(|| {
+        window_is_entirely_offscreen(hwnd_id).then(|| get_primary_monitor_rects().0)
+    });
     let transfer = monitor.filter(|&rect| !window_is_on_monitor(hwnd_id, rect));
     if let Some(rect) = transfer {
         move_window_to_monitor(hwnd_id, rect);
@@ -2213,6 +2350,10 @@ pub(crate) fn focus_live_app_window(
             return None;
         }
     }
+    // Chrome/Edge can end up with a tiny normal window (e.g. inherited 645x88 from a
+    // previously off-screen window). Repair every undersized visible browser window of
+    // this process so the Dock click lands on a usable window instead of a toolbar strip.
+    let _ = repair_undersized_browser_windows(pid);
     let _ = unsafe { AllowSetForegroundWindow(pid) };
     let ok = focus_window_inner(hwnd_id, false);
     if !is_live_app_window(hwnd_id, pid) {
@@ -2222,6 +2363,84 @@ pub(crate) fn focus_live_app_window(
         correct_monitor_for_process(hwnd_id, pid, rect);
     }
     Some(ok)
+}
+
+fn browser_exe_path(path: &str) -> bool {
+    let exe = path.trim().to_ascii_lowercase();
+    [
+        "chrome.exe",
+        "msedge.exe",
+        "brave.exe",
+        "chromium.exe",
+        "opera.exe",
+        "vivaldi.exe",
+    ]
+    .iter()
+    .any(|name| exe.ends_with(name))
+}
+
+fn browser_window_needs_repair(width: i32, height: i32) -> bool {
+    width < 480 || height < 300
+}
+
+/// Repairs visible, non-minimized, non-tool Chromium browser windows whose window
+/// rectangle is too small to show web content (e.g. Chrome's 645x88 strip inherited
+/// from a lost off-screen window). Returns the number of repaired windows.
+pub fn repair_undersized_browser_windows(pid: u32) -> usize {
+    if !browser_exe_path(&query_exe_path(pid)) {
+        return 0;
+    }
+    let snap = scan_desktop_windows(&Default::default(), 0, 0);
+    let mut repaired = 0;
+    for window in snap.windows.iter().filter(|w| w.pid == pid) {
+        if window.minimized || window.maximized || window.hwnd == 0 {
+            continue;
+        }
+        let hwnd = hwnd_from_isize(window.hwnd);
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool()
+                || !IsWindowVisible(hwnd).as_bool()
+                || IsIconic(hwnd).as_bool()
+                || IsZoomed(hwnd).as_bool()
+            {
+                continue;
+            }
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            if ex & (WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) != 0 {
+                continue;
+            }
+            let mut rc = RECT::default();
+            if GetWindowRect(hwnd, &mut rc).is_err() {
+                continue;
+            }
+            let width = rc.right - rc.left;
+            let height = rc.bottom - rc.top;
+            if !browser_window_needs_repair(width, height) {
+                continue;
+            }
+            let work = window_monitor_work_area(window.hwnd);
+            let work_w = work.width().max(1);
+            let work_h = work.height().max(1);
+            let target_w = work_w.min(1100).max(1);
+            let target_h = work_h.min(760).max(1);
+            let left = work.left + (work_w - target_w) / 2;
+            let top = work.top + (work_h - target_h) / 2;
+            if SetWindowPos(
+                hwnd,
+                None,
+                left,
+                top,
+                target_w,
+                target_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .is_ok()
+            {
+                repaired += 1;
+            }
+        }
+    }
+    repaired
 }
 
 /// The activation itself, shared by `focus_window` and `focus_window_serial`.
@@ -2299,6 +2518,12 @@ fn focus_window_inner(hwnd_id: isize, allow_hidden: bool) -> bool {
             target_hwnd
         };
 
+        // A hidden/minimized window carrying WS_EX_TOPMOST is almost always a stale flag
+        // left by a transient activation or an interrupted cockpit mount. Clearing it before
+        // restoring/activating keeps the app in the normal band so the topmost Dock stays
+        // above it once it becomes visible again.
+        clear_stale_hidden_topmost(hwnd);
+
         // Only the legacy tray path intentionally shows a hidden main window.
         if !allow_hidden && !IsWindowVisible(hwnd).as_bool() {
             return true;
@@ -2338,6 +2563,10 @@ fn focus_window_inner(hwnd_id: isize, allow_hidden: bool) -> bool {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             let was_topmost = (ex & WS_EX_TOPMOST.0) != 0;
             if !was_topmost {
+                // Remember that this topmost flag is only our short-lived activation aid.
+                // Stage snapshots made during this window must not persist it as if the
+                // application itself were an always-on-top window.
+                set_transient_topmost(hwnd_id, true);
                 let _ = SetWindowPos(
                     hwnd,
                     Some(HWND_TOPMOST),
@@ -2356,6 +2585,39 @@ fn focus_window_inner(hwnd_id: isize, allow_hidden: bool) -> bool {
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
                 );
+                // The async NOTOPMOST above can be dropped or delayed behind a busy/hung
+                // target queue, leaving a transiently promoted app permanently topmost over
+                // the Stage Wall. Confirm and clear it from a background thread (never the
+                // caller/UI thread); skip windows that a cockpit has since mounted as real.
+                let cleanup_hwnd = hwnd_id;
+                let cleanup_pid = window_process_id(hwnd_id);
+                let spawned = std::thread::Builder::new()
+                    .name("macdesk-topmost-clear".into())
+                    .spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(240));
+                        if stage_window_has_confined_slot(cleanup_hwnd)
+                            || !window_belongs_to_process(cleanup_hwnd, cleanup_pid)
+                        {
+                            set_transient_topmost(cleanup_hwnd, false);
+                            return;
+                        }
+                        let h = hwnd_from_isize(cleanup_hwnd);
+                        if IsWindow(Some(h)).as_bool() && window_has_topmost(h) {
+                            let _ = SetWindowPos(
+                                h,
+                                Some(HWND_NOTOPMOST),
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                            );
+                        }
+                        set_transient_topmost(cleanup_hwnd, false);
+                    });
+                if spawned.is_err() {
+                    set_transient_topmost(hwnd_id, false);
+                }
             } else {
                 let _ = SetWindowPos(
                     hwnd,
@@ -4153,10 +4415,16 @@ pub fn snapshot_real_window(hwnd_id: isize) -> Option<RealWindowSnapshot> {
             return None;
         }
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let was_topmost = (ex & WS_EX_TOPMOST.0 as isize) != 0;
         let was_iconic = IsIconic(hwnd).as_bool();
-        let was_zoomed = IsZoomed(hwnd).as_bool();
         let was_hidden = !IsWindowVisible(hwnd).as_bool();
+        // A minimized/hidden window's topmost bit is stale for desktop-restore purposes,
+        // and a flag set by MacDesk's own transient focus aid is not part of the user's
+        // pre-cockpit layout. Preserve genuine topmost only for live visible windows.
+        let was_topmost = (ex & WS_EX_TOPMOST.0 as isize) != 0
+            && !was_iconic
+            && !was_hidden
+            && !transient_topmost_contains(hwnd_id);
+        let was_zoomed = IsZoomed(hwnd).as_bool();
         Some(RealWindowSnapshot {
             hwnd: hwnd_id,
             pid,
@@ -4205,6 +4473,11 @@ fn dwm_invisible_border_insets(hwnd: HWND) -> (i32, i32, i32, i32) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StageMountOutcome {
     Mounted,
+    /// Positioned at the exact Stage slot but deliberately left below the topmost cockpit
+    /// until the new cockpit frame has been committed. The caller promotes it immediately
+    /// after commit so Strip page switches do not pop windows in one by one over the old
+    /// frame (or flash an empty card before the new frame lands).
+    Prepared,
     /// The window is alive but transiently cannot be placed (minimized/unminimizing,
     /// cloaked, hidden by the client, or in the middle of a DWM animation). Keep the
     /// original snapshot and retry; this is very different from a UIPI refusal.
@@ -4254,6 +4527,42 @@ pub fn stage_window_is_mounted_in_slot(hwnd_id: isize, target: ScreenRect) -> bo
 
 fn window_has_topmost(hwnd: HWND) -> bool {
     unsafe { (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) != 0 }
+}
+
+fn clear_stale_hidden_topmost(hwnd: HWND) {
+    let stale = window_has_topmost(hwnd)
+        && unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() };
+    if stale {
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+fn transient_topmost_set() -> &'static Mutex<HashSet<isize>> {
+    static SET: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn transient_topmost_contains(hwnd_id: isize) -> bool {
+    transient_topmost_set().lock().contains(&hwnd_id)
+}
+
+fn set_transient_topmost(hwnd_id: isize, active: bool) {
+    let mut set = transient_topmost_set().lock();
+    if active {
+        set.insert(hwnd_id);
+    } else {
+        set.remove(&hwnd_id);
+    }
 }
 
 /// Puts a real window into the topmost band without trusting `SetWindowPos`'s BOOL alone.
@@ -4310,6 +4619,80 @@ fn promote_window_to_topmost(hwnd: HWND, no_activate: bool, allow_foreground: bo
     }
 }
 
+/// Serializes temporary system-animation suspension during Stage mount/restore so two
+/// concurrently timed mounts cannot re-enable animations while the other is still restoring.
+static WINDOW_ANIMATION_LOCK: Mutex<()> = Mutex::new(());
+
+/// Restores the user's "animate windows when minimizing/maximizing" preference on drop.
+pub struct WindowAnimationGuard {
+    _lock: parking_lot::MutexGuard<'static, ()>,
+    restore: Option<ANIMATIONINFO>,
+}
+
+impl Drop for WindowAnimationGuard {
+    fn drop(&mut self) {
+        if let Some(mut original) = self.restore.take() {
+            unsafe {
+                let _ = SystemParametersInfoW(
+                    SPI_SETANIMATION,
+                    std::mem::size_of::<ANIMATIONINFO>() as u32,
+                    Some(&mut original as *mut ANIMATIONINFO as *mut _),
+                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                );
+            }
+        }
+    }
+}
+
+/// DWM plays a minimize/restore storyboard above every window (including a topmost cockpit)
+/// when a minimized window is restored from the taskbar. For the instant needed to place a
+/// real window directly into its Stage slot, suspend that animation globally and restore the
+/// original preference immediately afterwards. The guard also serializes callers.
+pub fn suspend_window_animations() -> WindowAnimationGuard {
+    let lock = WINDOW_ANIMATION_LOCK.lock();
+    let mut current = ANIMATIONINFO {
+        cbSize: std::mem::size_of::<ANIMATIONINFO>() as u32,
+        iMinAnimate: 0,
+    };
+    unsafe {
+        if SystemParametersInfoW(
+            SPI_GETANIMATION,
+            current.cbSize,
+            Some(&mut current as *mut ANIMATIONINFO as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+            && current.iMinAnimate != 0
+        {
+            let original = ANIMATIONINFO {
+                cbSize: current.cbSize,
+                iMinAnimate: current.iMinAnimate,
+            };
+            let mut disabled = ANIMATIONINFO {
+                cbSize: current.cbSize,
+                iMinAnimate: 0,
+            };
+            if SystemParametersInfoW(
+                SPI_SETANIMATION,
+                disabled.cbSize,
+                Some(&mut disabled as *mut ANIMATIONINFO as *mut _),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+            .is_ok()
+            {
+                return WindowAnimationGuard {
+                    _lock: lock,
+                    restore: Some(original),
+                };
+            }
+        }
+    }
+    WindowAnimationGuard {
+        _lock: lock,
+        restore: None,
+    }
+}
+
 /// Mounts a real interactive native window (`真窗`) directly above the Stage Wall Cockpit at exact
 /// visible coordinates `target`, compensating DWM invisible shadow borders cleanly.
 /// A minimized/zoomed window is restored first. If DWM is still animating it, report
@@ -4320,6 +4703,49 @@ pub fn mount_real_window_in_stage(
     activate: bool,
     allow_foreground: bool,
 ) -> StageMountOutcome {
+    place_real_window_in_stage(hwnd_id, target, activate, allow_foreground, true)
+}
+
+/// Positions a real window at its exact Stage slot while leaving it below the topmost cockpit.
+/// Pair with [`promote_prepared_real_window_in_stage`] after `commit_composition()`.
+pub fn prepare_real_window_in_stage(
+    hwnd_id: isize,
+    target: ScreenRect,
+    activate: bool,
+    allow_foreground: bool,
+) -> StageMountOutcome {
+    place_real_window_in_stage(hwnd_id, target, activate, allow_foreground, false)
+}
+
+/// Promotes a window positioned by [`prepare_real_window_in_stage`] into the topmost band above
+/// the cockpit. This is intentionally a no-move/no-resize call so it is cheap after commit.
+pub fn promote_prepared_real_window_in_stage(
+    hwnd_id: isize,
+    no_activate: bool,
+    allow_foreground: bool,
+) -> bool {
+    unsafe {
+        let hwnd = hwnd_from_isize(hwnd_id);
+        if !IsWindow(Some(hwnd)).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || is_cloaked(hwnd)
+        {
+            return false;
+        }
+        promote_window_to_topmost(hwnd, no_activate, allow_foreground)
+            && !IsIconic(hwnd).as_bool()
+            && !is_cloaked(hwnd)
+    }
+}
+
+fn place_real_window_in_stage(
+    hwnd_id: isize,
+    target: ScreenRect,
+    activate: bool,
+    allow_foreground: bool,
+    promote: bool,
+) -> StageMountOutcome {
     unsafe {
         let hwnd = hwnd_from_isize(hwnd_id);
         // The client may have hidden itself (or DWM may be mid-animation) since the last render.
@@ -4329,24 +4755,85 @@ pub fn mount_real_window_in_stage(
         {
             return StageMountOutcome::Deferred;
         }
-        if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
-            let _ = ShowWindow(
-                hwnd,
-                if activate {
-                    SW_SHOWNORMAL
-                } else {
-                    SW_SHOWNOACTIVATE
-                },
-            );
-            if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+        let restoring_state = IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool();
+        let _animation_guard = restoring_state.then(suspend_window_animations);
+        if restoring_state {
+            // Never replay the window's old maximize/minimize/restore animation on top of
+            // the cockpit. ShowWindow(SW_RESTORE/SW_SHOWNORMAL) animates from the old
+            // desktop geometry through DWM (above the topmost Stage frame) and the
+            // follow-up SetWindowPos is then a second visible move. SetWindowPlacement
+            // atomically restores directly into the target rectangle with no animation;
+            // the temporary raw rectangle is then refined (still before topmost promotion)
+            // using the normal-state DWM shadow insets.
+            // A genuinely topmost app (or a window left topmost by an interrupted session)
+            // would stay visible above the cockpit during the raw target placement below,
+            // exposing the 1-16px shadow-border correction as a visible second shift. Drop
+            // topmost for the placement and let the readback-checked promotion restore it
+            // once the geometry is exact.
+            if window_has_topmost(hwnd) {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
             }
-            // Minimizing/restoring is animated by DWM. Do not report a mount while the
-            // HWND is still iconic or cloaked: the cached rect would otherwise outlive
-            // the failed restore and leave an empty hero until the next manual action.
+            let mut placement = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(hwnd, &mut placement).is_err() {
+                return StageMountOutcome::Deferred;
+            }
+            placement.flags =
+                windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT_FLAGS(0);
+            placement.showCmd = if activate {
+                SW_SHOWNORMAL.0 as u32
+            } else {
+                SW_SHOWNOACTIVATE.0 as u32
+            };
+            placement.rcNormalPosition = RECT {
+                left: target.left,
+                top: target.top,
+                right: target.right,
+                bottom: target.bottom,
+            };
+            if SetWindowPlacement(hwnd, &placement).is_err() {
+                return StageMountOutcome::Deferred;
+            }
+            // Do not report a mount while the HWND is still iconic/maximized or cloaked:
+            // the cached rect would otherwise outlive the failed restore and leave an
+            // empty hero until the next manual action.
             if IsIconic(hwnd).as_bool() || is_cloaked(hwnd) {
                 return StageMountOutcome::Deferred;
             }
+            if IsZoomed(hwnd).as_bool() {
+                // SetWindowPlacement should have normalized a zoomed window. If a shell/UWP
+                // frame ignored that show state, finish the restore only after the placement
+                // already moved the normal rect onto the target, so it cannot animate through
+                // the previous desktop geometry.
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() || is_cloaked(hwnd) {
+                    return StageMountOutcome::Deferred;
+                }
+            }
+        }
+        if !promote && window_has_topmost(hwnd) {
+            // Hide the prepared window behind the topmost cockpit without changing its
+            // geometry yet. Doing this before the exact placement keeps the window invisible
+            // for the whole prepare phase, so it cannot pop over the outgoing Strip frame.
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
         }
         let (pl, pt, pr, pb) = dwm_invisible_border_insets(hwnd);
         let x = target.left - pl;
@@ -4362,13 +4849,19 @@ pub fn mount_real_window_in_stage(
         // keep it there; otherwise place it at the top of its band and then promote with a
         // readback-checked level change (a bare HWND_TOPMOST from a non-foreground caller can
         // silently be a no-op on Windows, leaving e.g. Explorer hidden behind the cockpit).
-        let insert_after = if window_has_topmost(hwnd) {
+        let insert_after = if promote && window_has_topmost(hwnd) {
             HWND_TOPMOST
         } else {
             HWND_TOP
         };
         if SetWindowPos(hwnd, Some(insert_after), x, y, w, h, flags).is_err() {
             return StageMountOutcome::Refused;
+        }
+        if !promote {
+            if IsIconic(hwnd).as_bool() || is_cloaked(hwnd) {
+                return StageMountOutcome::Deferred;
+            }
+            return StageMountOutcome::Prepared;
         }
         if !promote_window_to_topmost(hwnd, no_activate_promotion, allow_foreground) {
             // Do not report a mount that Windows silently ignored: the caller will restore
@@ -4454,6 +4947,153 @@ pub fn sync_stage_below_real_windows(stage_hwnd_id: isize, mounted_hwnds: &[isiz
     }
 }
 
+/// Drops the cached DWM invisible-border insets for a real window at mount time so the
+/// per-frame geometry fast path below does not re-query DWM while a card is being dragged.
+pub fn stage_window_frame_insets(hwnd_id: isize) -> (i32, i32, i32, i32) {
+    dwm_invisible_border_insets(hwnd_from_isize(hwnd_id))
+}
+
+/// Geometry-only update for an already mounted, verified-topmost real Stage window.
+/// `SWP_ASYNCWINDOWPOS` posts the move to the target thread and returns immediately, so a
+/// busy video/Chromium app can no longer stall the UI thread once per drag frame. Z-order is
+/// deliberately untouched (`SWP_NOZORDER`): the window is already in the topmost band above
+/// the cockpit.
+pub fn reposition_mounted_window_in_stage(
+    hwnd_id: isize,
+    target: ScreenRect,
+    insets: (i32, i32, i32, i32),
+) -> bool {
+    let (pl, pt, pr, pb) = insets;
+    let x = target.left - pl;
+    let y = target.top - pt;
+    let w = (target.width() + pl + pr).max(160);
+    let h = (target.height() + pt + pb).max(120);
+    unsafe {
+        SetWindowPos(
+            hwnd_from_isize(hwnd_id),
+            None,
+            x,
+            y,
+            w,
+            h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        )
+        .is_ok()
+    }
+}
+
+/// Put the cockpit back at the head of the topmost band. Mounted real windows are re-raised
+/// above it immediately afterwards by `sync_stage_below_real_windows`.
+pub fn stage_is_topmost(stage_hwnd_id: isize) -> bool {
+    let hwnd = hwnd_from_isize(stage_hwnd_id);
+    unsafe { IsWindow(Some(hwnd)).as_bool() && window_has_topmost(hwnd) }
+}
+
+pub fn raise_stage_above_foreign_topmost(stage_hwnd_id: isize) {
+    unsafe {
+        let stage = hwnd_from_isize(stage_hwnd_id);
+        if !IsWindow(Some(stage)).as_bool() {
+            return;
+        }
+        let _ = SetWindowPos(
+            stage,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        if !window_has_topmost(stage) {
+            let _ = promote_window_to_topmost(stage, true, false);
+        }
+    }
+}
+
+/// Raises an already-mounted real window to the very top of the topmost band. Used only when
+/// a foreign topmost window was sitting above the real-window layer: the cockpit is first
+/// raised above that window, then the mounted windows are stacked back above the cockpit in
+/// their deterministic top-to-bottom order.
+pub fn raise_mounted_window_to_topmost(hwnd_id: isize) {
+    unsafe {
+        let hwnd = hwnd_from_isize(hwnd_id);
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return;
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// True when a visible, non-cloaked, foreign topmost window sits above the cockpit and is
+/// not one of the cockpit's mounted real windows. Used by the low-frequency z-order health
+/// tick so Stage can recover from later topmost steals without polling every frame.
+pub fn stage_has_foreign_topmost_above(stage_hwnd_id: isize, mounted_hwnds: &[isize]) -> bool {
+    unsafe {
+        let stage = hwnd_from_isize(stage_hwnd_id);
+        if !IsWindow(Some(stage)).as_bool() {
+            return false;
+        }
+        let mut stage_rect = RECT::default();
+        if GetWindowRect(stage, &mut stage_rect).is_err() {
+            return false;
+        }
+        let own_pid = std::process::id();
+        let mut cur = stage;
+        for _ in 0..512 {
+            let Ok(prev) = GetWindow(cur, GW_HWNDPREV) else {
+                break;
+            };
+            if prev.0.is_null() {
+                break;
+            }
+            cur = prev;
+            if !IsWindowVisible(cur).as_bool() || IsIconic(cur).as_bool() || is_cloaked(cur) {
+                continue;
+            }
+            if (GetWindowLongPtrW(cur, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) == 0 {
+                break;
+            }
+            if mounted_hwnds.contains(&hwnd_to_isize(cur)) {
+                continue;
+            }
+            let mut rect = RECT::default();
+            if GetWindowRect(cur, &mut rect).is_err() {
+                continue;
+            }
+            // Topmost windows on another monitor (and 1x1 helper windows such as
+            // ThumbnailDeviceHelperWnd) cannot cover this cockpit. Ignoring them avoids
+            // pointless z-order churn on every stage click.
+            if rect.right <= rect.left
+                || rect.bottom <= rect.top
+                || rect.right - rect.left < 32
+                || rect.bottom - rect.top < 32
+                || rect.right <= stage_rect.left
+                || rect.left >= stage_rect.right
+                || rect.bottom <= stage_rect.top
+                || rect.top >= stage_rect.bottom
+            {
+                continue;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(cur, Some(&mut pid));
+            if pid == own_pid {
+                // Never fight our own secondary cockpit or HUD surfaces.
+                continue;
+            }
+            return true;
+        }
+        false
+    }
+}
+
 /// Atomically restores a real window to its exact pre-cockpit desktop `WINDOWPLACEMENT` (normal
 /// rect + maximized/minimized state) and original topmost Z-order — 0% desktop layout mutation!
 pub fn restore_real_window_snapshot(snap: RealWindowSnapshot) {
@@ -4462,7 +5102,11 @@ pub fn restore_real_window_snapshot(snap: RealWindowSnapshot) {
         if !window_belongs_to_process(snap.hwnd, snap.pid) {
             return;
         }
-        let z = if snap.was_topmost {
+        // Re-minimizing/re-maximizing an outgoing hero must not replay a minimize/maximize
+        // storyboard above the fresh cockpit frame either.
+        let _animation_guard =
+            (snap.was_iconic || snap.was_zoomed).then(suspend_window_animations);
+        let z = if snap.was_topmost && !snap.was_iconic && !snap.was_hidden {
             HWND_TOPMOST
         } else {
             HWND_NOTOPMOST
@@ -4704,6 +5348,98 @@ mod tests {
         assert!(hidden_main_window_is_safe("mmui::MainWindow", ""));
     }
 
+    #[test]
+    fn offscreen_real_window_rect_is_kept_for_dock_recovery() {
+        let lost_chrome = ScreenRect {
+            left: -21333,
+            top: -21333,
+            right: -20689,
+            bottom: -21246,
+        };
+        assert!(!window_rect_is_ignorable_helper(lost_chrome, false));
+        let parked = ScreenRect {
+            left: -32000,
+            top: -32000,
+            right: -31356,
+            bottom: -31913,
+        };
+        assert!(window_rect_is_ignorable_helper(parked, false));
+        assert!(!window_rect_is_ignorable_helper(parked, true));
+        let tiny = ScreenRect {
+            left: 10,
+            top: 10,
+            right: 30,
+            bottom: 100,
+        };
+        assert!(window_rect_is_ignorable_helper(tiny, false));
+    }
+
+    #[test]
+    fn undersized_browser_strip_is_repaired_but_normal_window_is_not() {
+        assert!(browser_window_needs_repair(645, 88));
+        assert!(browser_window_needs_repair(320, 700));
+        assert!(!browser_window_needs_repair(1100, 760));
+        assert!(!browser_window_needs_repair(480, 300));
+        assert!(browser_exe_path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
+        assert!(browser_exe_path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"));
+        assert!(!browser_exe_path(r"C:\Windows\System32\notepad.exe"));
+    }
+
+    #[test]
+    fn lost_offscreen_window_moves_back_at_comfortable_size() {
+        use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
+        let _test = RESTORE_TEST.lock();
+        let (monitor, _) = get_primary_monitor_rects();
+        let class = to_wide("STATIC");
+        let title = to_wide("macdesk offscreen recovery fixture");
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                PCWSTR(class.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_OVERLAPPEDWINDOW,
+                -21333,
+                -21333,
+                644,
+                87,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let id = hwnd_to_isize(hwnd);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                -21333,
+                -21333,
+                644,
+                87,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            assert!(window_is_entirely_offscreen(id));
+            assert!(!window_is_on_monitor(id, monitor));
+            assert!(move_window_to_monitor(id, monitor));
+            for _ in 0..60 {
+                if window_is_on_monitor(id, monitor) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            assert!(
+                window_is_on_monitor(id, monitor),
+                "lost window did not land on the target monitor"
+            );
+            let mut wr = RECT::default();
+            assert!(GetWindowRect(hwnd, &mut wr).is_ok());
+            assert!(wr.right - wr.left >= 600, "recovered width {}", wr.right - wr.left);
+            assert!(wr.bottom - wr.top >= 600, "recovered height {}", wr.bottom - wr.top);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
     // Isolate the two foreground fixtures before either test creates a window.
     static RESTORE_TEST: Mutex<()> = Mutex::new(());
 
@@ -4824,6 +5560,76 @@ mod tests {
     }
 
     #[test]
+    fn stale_hidden_or_transient_topmost_is_not_preserved_by_stage() {
+        use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
+
+        let _test = RESTORE_TEST.lock();
+        unsafe {
+            let class = to_wide("STATIC");
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                PCWSTR(class.as_ptr()),
+                PCWSTR::null(),
+                WS_OVERLAPPEDWINDOW,
+                120,
+                120,
+                480,
+                320,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let id = hwnd_to_isize(hwnd);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            assert!(promote_window_to_topmost(hwnd, false, true));
+            assert!(window_has_topmost(hwnd));
+
+            let visible = snapshot_real_window(id).expect("visible fixture snapshot");
+            assert!(!visible.was_hidden);
+            assert!(
+                visible.was_topmost,
+                "genuine visible topmost window must be preserved"
+            );
+
+            // A hidden topmost flag is stale; neither focus nor a Stage snapshot may preserve it.
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            assert!(window_has_topmost(hwnd), "fixture must keep topmost while hidden");
+            let hidden = snapshot_real_window(id).expect("hidden fixture snapshot");
+            assert!(hidden.was_hidden);
+            assert!(!hidden.was_topmost);
+            clear_stale_hidden_topmost(hwnd);
+            assert!(!window_has_topmost(hwnd));
+
+            // A genuinely visible topmost window keeps its flag, unless the flag was only
+            // MacDesk's short-lived focus aid.
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            assert!(promote_window_to_topmost(hwnd, false, true));
+            set_transient_topmost(id, true);
+            assert!(
+                !snapshot_real_window(id).unwrap().was_topmost,
+                "a transient focus promotion must not become a Stage snapshot's topmost"
+            );
+            set_transient_topmost(id, false);
+
+            // Even if an old snapshot says topmost, a hidden/iconic restore clears it.
+            let stale = RealWindowSnapshot {
+                was_iconic: true,
+                was_hidden: false,
+                was_topmost: true,
+                ..visible
+            };
+            restore_real_window_snapshot(stale);
+            assert!(
+                !window_has_topmost(hwnd),
+                "restoring an iconic window must not leave it above the Dock"
+            );
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
     fn stage_release_restores_placement_without_showing_a_hidden_client() {
         use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
 
@@ -4927,6 +5733,92 @@ mod tests {
             );
             assert!(!IsIconic(hwnd).as_bool());
 
+            restore_real_window_snapshot(before);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn window_animation_guard_restores_the_user_preference() {
+        fn min_animate() -> i32 {
+            let mut info = ANIMATIONINFO {
+                cbSize: std::mem::size_of::<ANIMATIONINFO>() as u32,
+                iMinAnimate: 0,
+            };
+            assert!(unsafe {
+                SystemParametersInfoW(
+                    SPI_GETANIMATION,
+                    info.cbSize,
+                    Some(&mut info as *mut ANIMATIONINFO as *mut _),
+                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                )
+                .is_ok()
+            });
+            info.iMinAnimate
+        }
+        let before = min_animate();
+        {
+            let _guard = suspend_window_animations();
+            assert_eq!(
+                min_animate(),
+                0,
+                "minimize/restore storyboard must be disabled during the mount"
+            );
+        }
+        assert_eq!(
+            min_animate(),
+            before,
+            "the user's animation preference must be restored on drop"
+        );
+    }
+
+    #[test]
+    fn stage_mounts_a_maximized_window_directly_into_the_target_without_staying_zoomed() {
+        use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
+
+        let _test = RESTORE_TEST.lock();
+        unsafe {
+            let class = to_wide("STATIC");
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                PCWSTR(class.as_ptr()),
+                PCWSTR::null(),
+                WS_OVERLAPPEDWINDOW,
+                120,
+                120,
+                520,
+                360,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let id = hwnd_to_isize(hwnd);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            assert!(IsZoomed(hwnd).as_bool(), "fixture must start maximized");
+            let before = snapshot_real_window(id).unwrap();
+            let target = ScreenRect {
+                left: 220,
+                top: 180,
+                right: 820,
+                bottom: 560,
+            };
+            assert_eq!(
+                mount_real_window_in_stage(id, target, false, false),
+                StageMountOutcome::Mounted
+            );
+            assert!(!IsZoomed(hwnd).as_bool(), "mounted hero must not stay maximized");
+            let mut wr = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut wr);
+            // The bare STATIC fixture has no real DWM frame shadow, so assert the raw
+            // placement: it must be at the requested slot (outer rect only grows by the
+            // clamped invisible-border padding), not at its old maximized/restored rect.
+            assert!(wr.left <= target.left && wr.left >= target.left - 16, "left {}", wr.left);
+            assert!(wr.top <= target.top && wr.top >= target.top - 16, "top {}", wr.top);
+            assert_eq!(wr.right, target.right);
+            assert_eq!(wr.bottom, target.bottom);
             restore_real_window_snapshot(before);
             let _ = DestroyWindow(hwnd);
         }
@@ -5260,6 +6152,27 @@ mod tests {
             stage_tray_wake_chat(r"C:\Apps\Discord.exe"),
             Some(("discord", "Discord"))
         );
+        for (exe, group, name) in [
+            (
+                r"C:\Apps\DiscordDevelopment.exe",
+                "discorddevelopment",
+                "Discord Development",
+            ),
+            (r"C:\Apps\DiscordPTB.exe", "discordptb", "Discord PTB"),
+            (
+                r"C:\Apps\DiscordCanary.exe",
+                "discordcanary",
+                "Discord Canary",
+            ),
+        ] {
+            assert_eq!(tray_chat_group_for_exe_path(exe), Some(group));
+            assert_eq!(stage_tray_wake_chat(exe), Some((group, name)));
+            assert_eq!(
+                stage_tray_wake_rank(group),
+                stage_tray_wake_rank("discord"),
+                "all Discord channels must share the same wake-icon rank"
+            );
+        }
         assert_eq!(
             stage_tray_wake_chat(r"D:\Telegram\Telegram.exe"),
             Some(("telegram", "Telegram"))
@@ -5478,6 +6391,92 @@ mod tests {
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn async_stage_reposition_returns_before_a_busy_target_pumps() -> anyhow::Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, PM_REMOVE};
+
+        let (hwnd_tx, hwnd_rx) = std::sync::mpsc::channel::<isize>();
+        let (rect_tx, rect_rx) = std::sync::mpsc::channel::<Option<ScreenRect>>();
+        let worker = std::thread::spawn(move || {
+            unsafe {
+                let hwnd = CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    windows::core::w!("STATIC"),
+                    windows::core::w!("async stage fixture"),
+                    WS_POPUP,
+                    20,
+                    20,
+                    320,
+                    200,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                let id = hwnd.0 as isize;
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                hwnd_tx.send(id).ok();
+                // This target thread is busy for 350 ms. A synchronous SetWindowPos from the
+                // caller would block for that whole time; the async Stage path must return now.
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                let mut msg = MSG::default();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+                while std::time::Instant::now() < deadline {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let mut r = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut r);
+                rect_tx
+                    .send(Some(ScreenRect {
+                        left: r.left,
+                        top: r.top,
+                        right: r.right,
+                        bottom: r.bottom,
+                    }))
+                    .ok();
+                let _ = DestroyWindow(hwnd);
+            }
+        });
+
+        let id = hwnd_rx.recv_timeout(std::time::Duration::from_secs(2))?;
+        let insets = stage_window_frame_insets(id);
+        let target = ScreenRect {
+            left: 500,
+            top: 400,
+            right: 900,
+            bottom: 700,
+        };
+        let started = std::time::Instant::now();
+        assert!(reposition_mounted_window_in_stage(id, target, insets));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "async reposition blocked the caller for {elapsed:?}"
+        );
+
+        let final_rect = rect_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(|_| anyhow::anyhow!("timed out waiting for the fixture rect"))?
+            .ok_or_else(|| anyhow::anyhow!("fixture sent no rect"))?;
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("async stage fixture thread panicked"))?;
+        let (pl, pt, pr, pb) = insets;
+        let expected = ScreenRect {
+            left: target.left - pl,
+            top: target.top - pt,
+            right: target.right + pr,
+            bottom: target.bottom + pb,
+        };
+        assert_eq!(final_rect, expected);
         Ok(())
     }
 }
