@@ -18,7 +18,8 @@ use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
 use windows::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DWMWA_TRANSITIONS_FORCEDISABLED,
 };
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, CreateRectRgn, DeleteDC, DeleteObject, GetDC,
@@ -70,14 +71,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsIconic, IsWindow, IsWindowVisible, IsZoomed, OpenIcon, PostMessageW, PostThreadMessageW,
     RegisterClassW, RegisterShellHookWindow, RegisterWindowMessageW, SendMessageTimeoutW,
     SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow, ShowWindowAsync,
-    SystemParametersInfoW, TranslateMessage, ANIMATIONINFO, ASFW_ANY,
+    SystemParametersInfoW, TranslateMessage, ASFW_ANY,
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
     EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GA_ROOTOWNER,
     GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, HSHELL_REDRAW,
     HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED,
     HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, MSG,
-    SC_RESTORE, SMTO_ABORTIFHUNG, SPIF_SENDCHANGE, SPI_GETANIMATION, SPI_SETANIMATION,
-    SPI_SETWORKAREA, SWP_ASYNCWINDOWPOS,
+    SC_RESTORE, SMTO_ABORTIFHUNG, SPIF_SENDCHANGE, SPI_SETWORKAREA, SWP_ASYNCWINDOWPOS,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE,
     SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOWPLACEMENT,
@@ -4619,77 +4619,70 @@ fn promote_window_to_topmost(hwnd: HWND, no_activate: bool, allow_foreground: bo
     }
 }
 
-/// Serializes temporary system-animation suspension during Stage mount/restore so two
-/// concurrently timed mounts cannot re-enable animations while the other is still restoring.
-static WINDOW_ANIMATION_LOCK: Mutex<()> = Mutex::new(());
-
-/// Restores the user's "animate windows when minimizing/maximizing" preference on drop.
-pub struct WindowAnimationGuard {
-    _lock: parking_lot::MutexGuard<'static, ()>,
-    restore: Option<ANIMATIONINFO>,
-}
-
-impl Drop for WindowAnimationGuard {
-    fn drop(&mut self) {
-        if let Some(mut original) = self.restore.take() {
-            unsafe {
-                let _ = SystemParametersInfoW(
-                    SPI_SETANIMATION,
-                    std::mem::size_of::<ANIMATIONINFO>() as u32,
-                    Some(&mut original as *mut ANIMATIONINFO as *mut _),
-                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-                );
-            }
-        }
-    }
-}
-
-/// DWM plays a minimize/restore storyboard above every window (including a topmost cockpit)
-/// when a minimized window is restored from the taskbar. For the instant needed to place a
-/// real window directly into its Stage slot, suspend that animation globally and restore the
-/// original preference immediately afterwards. The guard also serializes callers.
-pub fn suspend_window_animations() -> WindowAnimationGuard {
-    let lock = WINDOW_ANIMATION_LOCK.lock();
-    let mut current = ANIMATIONINFO {
-        cbSize: std::mem::size_of::<ANIMATIONINFO>() as u32,
-        iMinAnimate: 0,
-    };
+/// Sets or clears `DWMWA_TRANSITIONS_FORCEDISABLED` on one target window. Returns whether
+/// DWM accepted the attribute; failures are non-fatal because direct placement still works.
+fn set_window_transitions_disabled(hwnd: HWND, disabled: bool) -> bool {
+    let value = BOOL::from(disabled);
     unsafe {
-        if SystemParametersInfoW(
-            SPI_GETANIMATION,
-            current.cbSize,
-            Some(&mut current as *mut ANIMATIONINFO as *mut _),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &value as *const BOOL as *const core::ffi::c_void,
+            std::mem::size_of::<BOOL>() as u32,
         )
-        .is_ok()
-            && current.iMinAnimate != 0
-        {
-            let original = ANIMATIONINFO {
-                cbSize: current.cbSize,
-                iMinAnimate: current.iMinAnimate,
-            };
-            let mut disabled = ANIMATIONINFO {
-                cbSize: current.cbSize,
-                iMinAnimate: 0,
-            };
-            if SystemParametersInfoW(
-                SPI_SETANIMATION,
-                disabled.cbSize,
-                Some(&mut disabled as *mut ANIMATIONINFO as *mut _),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            )
-            .is_ok()
-            {
-                return WindowAnimationGuard {
-                    _lock: lock,
-                    restore: Some(original),
-                };
-            }
+    }
+    .is_ok()
+}
+
+/// Reads back `DWMWA_TRANSITIONS_FORCEDISABLED` if this Windows build allows querying it.
+/// Microsoft documents the attribute for `DwmSetWindowAttribute`; `DwmGetWindowAttribute`
+/// returns `E_INVALIDARG` here (write-only attribute), so callers fall back to the documented
+/// default of `FALSE` (transitions enabled).
+fn window_transitions_disabled(hwnd: HWND) -> Option<bool> {
+    let mut value = BOOL(0);
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &mut value as *mut BOOL as *mut core::ffi::c_void,
+            std::mem::size_of::<BOOL>() as u32,
+        )
+    }
+    .is_ok();
+    ok.then(|| value.as_bool())
+}
+
+/// Restores `DWMWA_TRANSITIONS_FORCEDISABLED` on the target window on drop.
+///
+/// Stage mount/restore previously suspended animations with the global
+/// `SystemParametersInfoW(SPI_SETANIMATION)` preference, which could remain disabled for the
+/// whole session if MacDesk crashed before Drop. This guard instead scopes the suppression to
+/// the single target window through `DWMWA_TRANSITIONS_FORCEDISABLED`, only affecting DWM
+/// transitions on that window during placement; it never touches any global animation setting.
+pub struct WindowTransitionsGuard {
+    hwnd: HWND,
+    restore: Option<BOOL>,
+}
+
+impl Drop for WindowTransitionsGuard {
+    fn drop(&mut self) {
+        if let Some(previous) = self.restore.take() {
+            let _ = set_window_transitions_disabled(self.hwnd, previous.as_bool());
         }
     }
-    WindowAnimationGuard {
-        _lock: lock,
-        restore: None,
+}
+
+/// Disables DWM transitions on `hwnd` while the returned guard is held, then restores the
+/// window's prior attribute on drop. Because the attribute is write-only on current Windows
+/// (`DwmGetWindowAttribute` returns `E_INVALIDARG`), an unreadable prior value falls back to
+/// the documented default `FALSE` (transitions enabled). If the set call fails the guard is a
+/// no-op and callers still proceed with direct placement.
+pub fn suppress_window_transitions(hwnd: HWND) -> WindowTransitionsGuard {
+    let previous = window_transitions_disabled(hwnd).unwrap_or(false);
+    let applied = set_window_transitions_disabled(hwnd, true);
+    WindowTransitionsGuard {
+        hwnd,
+        restore: applied.then(|| BOOL::from(previous)),
     }
 }
 
@@ -4756,7 +4749,8 @@ fn place_real_window_in_stage(
             return StageMountOutcome::Deferred;
         }
         let restoring_state = IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool();
-        let _animation_guard = restoring_state.then(suspend_window_animations);
+        let _transitions_guard =
+            restoring_state.then(|| suppress_window_transitions(hwnd));
         if restoring_state {
             // Never replay the window's old maximize/minimize/restore animation on top of
             // the cockpit. ShowWindow(SW_RESTORE/SW_SHOWNORMAL) animates from the old
@@ -5104,8 +5098,8 @@ pub fn restore_real_window_snapshot(snap: RealWindowSnapshot) {
         }
         // Re-minimizing/re-maximizing an outgoing hero must not replay a minimize/maximize
         // storyboard above the fresh cockpit frame either.
-        let _animation_guard =
-            (snap.was_iconic || snap.was_zoomed).then(suspend_window_animations);
+        let _transitions_guard =
+            (snap.was_iconic || snap.was_zoomed).then(|| suppress_window_transitions(hwnd));
         let z = if snap.was_topmost && !snap.was_iconic && !snap.was_hidden {
             HWND_TOPMOST
         } else {
@@ -5739,37 +5733,148 @@ mod tests {
     }
 
     #[test]
-    fn window_animation_guard_restores_the_user_preference() {
-        fn min_animate() -> i32 {
-            let mut info = ANIMATIONINFO {
-                cbSize: std::mem::size_of::<ANIMATIONINFO>() as u32,
-                iMinAnimate: 0,
-            };
-            assert!(unsafe {
-                SystemParametersInfoW(
-                    SPI_GETANIMATION,
-                    info.cbSize,
-                    Some(&mut info as *mut ANIMATIONINFO as *mut _),
-                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+    fn window_transitions_guard_scopes_suppression_to_the_target_window() {
+        use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
+
+        let _test = RESTORE_TEST.lock();
+        unsafe {
+            let class = to_wide("STATIC");
+            let make = |x: i32| {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    PCWSTR(class.as_ptr()),
+                    PCWSTR::null(),
+                    WS_OVERLAPPEDWINDOW,
+                    x,
+                    100,
+                    360,
+                    240,
+                    None,
+                    None,
+                    None,
+                    None,
                 )
-                .is_ok()
-            });
-            info.iMinAnimate
-        }
-        let before = min_animate();
-        {
-            let _guard = suspend_window_animations();
+                .unwrap()
+            };
+            let target = make(100);
+            let other = make(520);
+            let _ = ShowWindow(target, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(other, SW_SHOWNOACTIVATE);
+
+            // `DWMWA_TRANSITIONS_FORCEDISABLED` is write-only on current Windows:
+            // `DwmGetWindowAttribute` returns E_INVALIDARG instead of a prior value, so the
+            // guard assumes the documented default FALSE and restores FALSE on drop.
+            let before = window_transitions_disabled(target);
+            assert_ne!(
+                before,
+                Some(true),
+                "a fresh window must not start with transitions forcibly disabled"
+            );
+            let expected_prior = before.unwrap_or(false);
+            {
+                let guard = suppress_window_transitions(target);
+                assert!(
+                    guard.restore.is_some(),
+                    "DWM must accept DWMWA_TRANSITIONS_FORCEDISABLED on a real target window"
+                );
+                assert_eq!(
+                    guard.restore,
+                    Some(BOOL::from(expected_prior)),
+                    "the guard must restore the readable prior value, or FALSE (enabled) if unreadable"
+                );
+                if let Some(disabled) = window_transitions_disabled(target) {
+                    assert!(disabled, "target window transitions must be disabled while held");
+                }
+                // The attribute is per-window; the guard never receives another HWND.
+                assert_eq!(guard.hwnd, target);
+            }
+            let restored = window_transitions_disabled(target);
+            assert_ne!(
+                restored,
+                Some(true),
+                "guard drop must restore the target window's transitions"
+            );
+            assert!(
+                set_window_transitions_disabled(target, false),
+                "the restore call used by Drop must succeed on a live target window"
+            );
+
+            // The session-wide minimize/maximize animation preference must stay untouched
+            // throughout a guarded placement and its drop.
+            fn min_animate() -> i32 {
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    ANIMATIONINFO, SPI_GETANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+                };
+                let mut info = ANIMATIONINFO {
+                    cbSize: std::mem::size_of::<ANIMATIONINFO>() as u32,
+                    iMinAnimate: 0,
+                };
+                assert!(
+                    unsafe {
+                        SystemParametersInfoW(
+                            SPI_GETANIMATION,
+                            info.cbSize,
+                            Some(&mut info as *mut ANIMATIONINFO as *mut _),
+                            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                        )
+                    }
+                    .is_ok()
+                );
+                info.iMinAnimate
+            }
+            let before = min_animate();
+            {
+                let _guard = suppress_window_transitions(target);
+                assert_eq!(
+                    min_animate(),
+                    before,
+                    "per-window transition suppression must not alter the global preference"
+                );
+            }
             assert_eq!(
                 min_animate(),
-                0,
-                "minimize/restore storyboard must be disabled during the mount"
+                before,
+                "guard drop must not alter the global animation preference"
             );
+
+            let _ = DestroyWindow(other);
+            let _ = DestroyWindow(target);
         }
-        assert_eq!(
-            min_animate(),
-            before,
-            "the user's animation preference must be restored on drop"
-        );
+    }
+
+    #[test]
+    fn window_transitions_attribute_can_be_set_and_cleared_on_a_real_window() {
+        use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
+
+        let _test = RESTORE_TEST.lock();
+        unsafe {
+            let class = to_wide("STATIC");
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                PCWSTR(class.as_ptr()),
+                PCWSTR::null(),
+                WS_OVERLAPPEDWINDOW,
+                100,
+                100,
+                360,
+                240,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            assert!(set_window_transitions_disabled(hwnd, true));
+            if let Some(disabled) = window_transitions_disabled(hwnd) {
+                assert!(disabled);
+            }
+            assert!(set_window_transitions_disabled(hwnd, false));
+            if let Some(disabled) = window_transitions_disabled(hwnd) {
+                assert!(!disabled);
+            }
+            let _ = DestroyWindow(hwnd);
+        }
     }
 
     #[test]
