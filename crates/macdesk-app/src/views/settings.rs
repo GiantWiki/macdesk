@@ -139,7 +139,7 @@ impl SettingsView {
     /// Additional searchable control names that do not appear in the tab title/subtitle.
     fn tab_keywords() -> [&'static str; Self::TAB_COUNT] {
         [
-            "", "", "", "", "Dynamic Island 接管音量 亮度 OSD 自动匹配歌词 灵动岛形态 悬停 宽度 圆角 速度 动画 减少动态效果", "",
+            "", "", "窗口预览 动态预览 静态截图 临时还原 最小化 悬停 实时预览", "", "Dynamic Island 接管音量 亮度 OSD 自动匹配歌词 灵动岛形态 悬停 宽度 圆角 速度 动画 减少动态效果", "",
             "台前 连锁 连锁启动 连锁模式 联动 分离启动 独立启动 自定义规则 主屏启动 副屏启动 切换主屏 切换副屏 实验 实时 预览 自动 重排 尺寸 排除名单",
             "", "", "", "", "", "",
         ]
@@ -983,6 +983,9 @@ impl SettingsView {
             "dock.bounce" => cfg.dock.bounce = !cfg.dock.bounce,
             "dock.showPreview" => cfg.dock.show_preview = !cfg.dock.show_preview,
             "dock.minimizedPreview" => cfg.dock.minimized_preview = !cfg.dock.minimized_preview,
+            "dock.experimentalLiveMinimized" => {
+                cfg.dock.experimental_live_minimized = !cfg.dock.experimental_live_minimized;
+            }
             "dock.showTooltip" => cfg.dock.show_tooltip = !cfg.dock.show_tooltip,
             "dock.adaptiveBackdrop" => cfg.dock.adaptive_backdrop = !cfg.dock.adaptive_backdrop,
             "dock.showFinder" => cfg.dock.show_finder = !cfg.dock.show_finder,
@@ -2341,7 +2344,7 @@ impl SettingsView {
                     let core_toggles = [
                         ("主屏程序坞", cfg.dock.enabled, "dock.enabled"),
                         ("预留底部工作区", cfg.dock.reserve, "dock.reserve"),
-                        ("悬停实时预览", cfg.dock.show_preview, "dock.showPreview"),
+                        ("悬停显示窗口预览", cfg.dock.show_preview, "dock.showPreview"),
                     ];
                     let seg_w = (top_card.w - 24.0) / core_toggles.len() as f32;
                     for (i, (lbl, on, key)) in core_toggles.iter().enumerate() {
@@ -2362,7 +2365,7 @@ impl SettingsView {
                     let mp_card = RectF::new(content.x, fb.row_y, content.w, 46.0);
                     draw_settings_card(c, mp_card, 13.0, theme, 1.0);
                     c.draw_text(
-                        "最小化窗口截图预览",
+                        "最小化窗口静态截图预览",
                         RectF::new(mp_card.x + 14.0, mp_card.y, mp_card.w - 80.0, 24.0),
                         12.8,
                         TextWeight::SemiBold,
@@ -2370,7 +2373,7 @@ impl SettingsView {
                         TextAlign::Left,
                     );
                     c.draw_text(
-                        "悬停程序坞时显示最小化前最后一帧；关闭可减少截图开销",
+                        "未最小化窗口显示实时缩略图；最小化窗口默认显示最后一帧静态截图",
                         RectF::new(mp_card.x + 14.0, mp_card.y + 24.0, mp_card.w - 80.0, 18.0),
                         11.0,
                         TextWeight::Normal,
@@ -2380,6 +2383,32 @@ impl SettingsView {
                     let mp_sw = RectF::new(mp_card.right() - 52.0, mp_card.cy() - 10.5, 38.0, 21.0);
                     draw_mac_switch(c, mp_sw, cfg.dock.minimized_preview, theme);
                     fb.hits.push((mp_sw.inset(-8.0, -8.0), SettingHit::Toggle("dock.minimizedPreview")));
+                    fb.row_y += 53.0;
+                    let live_card = RectF::new(content.x, fb.row_y, content.w, 46.0);
+                    draw_settings_card(c, live_card, 13.0, theme, 1.0);
+                    c.draw_text(
+                        "最小化窗口动态预览（实验性）",
+                        RectF::new(live_card.x + 14.0, live_card.y, live_card.w - 80.0, 24.0),
+                        12.8,
+                        TextWeight::SemiBold,
+                        theme.text,
+                        TextAlign::Left,
+                    );
+                    c.draw_text(
+                        "悬停时临时还原窗口实时播放画面；移开或关闭预览后恢复最小化",
+                        RectF::new(live_card.x + 14.0, live_card.y + 24.0, live_card.w - 80.0, 18.0),
+                        11.0,
+                        TextWeight::Normal,
+                        theme.text_muted,
+                        TextAlign::Left,
+                    );
+                    let live_sw =
+                        RectF::new(live_card.right() - 52.0, live_card.cy() - 10.5, 38.0, 21.0);
+                    draw_mac_switch(c, live_sw, cfg.dock.experimental_live_minimized, theme);
+                    fb.hits.push((
+                        live_sw.inset(-8.0, -8.0),
+                        SettingHit::Toggle("dock.experimentalLiveMinimized"),
+                    ));
                     fb.row_y += 53.0;
 
                     // 2. Compact Choice Cards: Hover Effect / Hide Mode / Reveal Sensitivity
@@ -2814,7 +2843,7 @@ impl SettingsView {
                     fb.add_toggle("在菜单栏显示台前调度入口", "一键打开 Stage Wall 实时窗口驾驶舱", cfg.stage_wall.show_in_menu_bar, "stageWall.showInMenuBar");
                     let live_row = RectF::new(content.x, fb.row_y, content.w, 52.0);
                     draw_settings_card(c, live_row, 12.0, theme, 1.0);
-                    c.draw_text("多窗口实时预览 · 实验性", RectF::new(live_row.x + 14.0, live_row.y,
+                    c.draw_text("台前多窗口实时预览 · 实验性", RectF::new(live_row.x + 14.0, live_row.y,
                         live_row.w - 84.0, live_row.h), 14.0, TextWeight::SemiBold, theme.text, TextAlign::Left);
                     let live_switch = RectF::new(live_row.right() - 54.0, live_row.cy() - 11.0, 38.0, 22.0);
                     draw_mac_switch(c, live_switch, cfg.stage_wall.experimental_live_previews, theme);
@@ -3947,6 +3976,24 @@ mod tests {
             assert_eq!(cfg.stage_wall.experimental_live_previews, enabled);
             assert_eq!(cfg.dock.minimized_preview, dock);
         }
+    }
+
+    #[test]
+    fn dock_live_minimized_preview_is_opt_in_and_round_trips() {
+        let mut cfg = MacDeskConfig::default();
+        assert!(!cfg.dock.experimental_live_minimized);
+        SettingsView::apply_toggle(
+            &mut cfg,
+            "dock.experimentalLiveMinimized",
+            &mut Vec::new(),
+        );
+        assert!(cfg.dock.experimental_live_minimized);
+        let persisted: MacDeskConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(persisted.dock.experimental_live_minimized);
+        // Older configs without the field keep the experimental feature off.
+        let legacy: MacDeskConfig = serde_json::from_str(r#"{"dock":{}}"#).unwrap();
+        assert!(!legacy.dock.experimental_live_minimized);
     }
 
     #[test]

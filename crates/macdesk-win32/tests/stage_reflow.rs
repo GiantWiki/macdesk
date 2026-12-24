@@ -70,3 +70,59 @@ fn maximized_reflow_and_user_takeover() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires isolated desktop"]
+fn dock_hover_restores_temporarily_without_stealing_user_moves() -> anyhow::Result<()> {
+    unsafe {
+        let target = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            windows::core::w!("STATIC"),
+            windows::core::w!("Dock preview fixture"),
+            WS_OVERLAPPEDWINDOW,
+            120,
+            120,
+            520,
+            360,
+            None,
+            None,
+            None,
+            None,
+        )?;
+        let id = target.0 as isize;
+        let _ = ShowWindow(target, SW_SHOWNOACTIVATE);
+        pump_preview(80);
+        let original = window_restore_rect(id).unwrap();
+        let _ = ShowWindow(target, SW_MINIMIZE);
+        pump_preview(120);
+        assert!(IsIconic(target).as_bool());
+
+        let lease = StageLivePreview::start_dock_preview(id, std::process::id()).unwrap();
+        pump_preview(320);
+        assert!(!IsIconic(target).as_bool(), "dock hover should temporarily restore");
+        assert_eq!(window_restore_rect(id), Some(original));
+        drop(lease);
+        pump_preview(300);
+        assert!(IsIconic(target).as_bool(), "dropping hover lease re-minimizes");
+        assert_eq!(window_restore_rect(id), Some(original));
+
+        let lease = StageLivePreview::start_dock_preview(id, std::process::id()).unwrap();
+        pump_preview(280);
+        assert!(!IsIconic(target).as_bool());
+        SetWindowPos(
+            target,
+            None,
+            180,
+            160,
+            540,
+            380,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )?;
+        pump_preview(120);
+        drop(lease);
+        pump_preview(300);
+        assert!(!IsIconic(target).as_bool(), "user move transfers ownership");
+        DestroyWindow(target)?;
+    }
+    Ok(())
+}

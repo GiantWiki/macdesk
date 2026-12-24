@@ -18,7 +18,9 @@ use crate::views::menubar::MenuBarView;
 use crate::views::overlays::{ActiveOverlay, OverlayHost};
 use crate::views::popovers::{ActivePopover, PopoverHost};
 use crate::views::settings::SettingsView;
-use crate::views::stage_wall::{stage_display_slots, StageDisplaySlot, StageWallView};
+use crate::views::stage_wall::{
+    StageDisplaySlot, StageRenderTiming, StageWallView, stage_display_slots,
+};
 use crate::views::todo::{todo_clear_done, todo_delete_at};
 use crate::views::widget_gallery::WidgetGalleryView;
 use crate::views::widgets::{next_widget_accent, next_widget_size, WidgetsView};
@@ -49,6 +51,7 @@ use macdesk_win32::keyhook::{
 };
 use macdesk_win32::launch::LaunchMode;
 use macdesk_win32::net_stats::{query_self_telemetry, reclaim_idle_working_set, ProcessTelemetry};
+use macdesk_win32::window_preview::StageLivePreview;
 use macdesk_win32::osd_suppress::{
     restart_osd_hook_for_explorer, set_taskbar_guard_hidden, stop_osd_hook_thread,
     suppress_win10_native_osd, CrashGuardHandle,
@@ -110,10 +113,30 @@ fn stage_any_open(primary: &StageWallView, secondaries: &[StageWallView]) -> boo
 
 fn mark_stage_walls_dirty(primary: &mut StageWallView, secondaries: &mut [StageWallView]) {
     if primary.open {
+        primary.invalidate_mount_verify();
         primary.dirty = true;
     }
     for wall in secondaries.iter_mut().filter(|wall| wall.open) {
+        wall.invalidate_mount_verify();
         wall.dirty = true;
+    }
+}
+
+fn log_stage_render_timing(logger: &Logger, label: &str, timing: StageRenderTiming) {
+    if timing.total_us >= 50_000 || timing.commit_us >= 50_000 {
+        logger.warn(
+            "perf",
+            format!(
+                "台前渲染分段[{label}]: total {:.0}ms | prep {:.0} | canvas {:.0} (draw {:.0}) | dwm {:.0} | reconcile {:.0} | commit {:.0}",
+                timing.total_us as f32 / 1000.0,
+                timing.prep_us as f32 / 1000.0,
+                timing.canvas_us as f32 / 1000.0,
+                timing.canvas_draw_us as f32 / 1000.0,
+                timing.dwm_sync_us as f32 / 1000.0,
+                timing.reconcile_us as f32 / 1000.0,
+                timing.commit_us as f32 / 1000.0,
+            ),
+        );
     }
 }
 
@@ -211,7 +234,8 @@ fn close_secondary_stage_walls(
 }
 
 /// Pairs each open cockpit with one open peer monitor for its card transfer button:
-/// main → first open secondary, secondary → main. With no peer wall the action is hidden.
+/// main → first open secondary; any secondary → primary monitor even when the primary
+/// cockpit is closed (the window simply returns to the primary desktop in that case).
 fn sync_stage_transfer_targets(
     primary: &mut StageWallView,
     secondaries: &mut [StageWallView],
@@ -227,7 +251,7 @@ fn sync_stage_transfer_targets(
     };
     primary.set_transfer_target(primary_target);
     for wall in secondaries.iter_mut() {
-        wall.set_transfer_target((primary.open && wall.open).then_some(primary_rect));
+        wall.set_transfer_target(wall.open.then_some(primary_rect));
     }
 }
 
@@ -358,17 +382,29 @@ fn apply_stage_toggle_plan(
         StageTogglePlan::Close(monitor) => {
             if stage_monitor_is_primary(monitor) {
                 if primary.open {
+                    let close_started = Instant::now();
                     primary.close();
-                    logger.info("stage", "台前驾驶舱[主屏] -> 关闭（其他已打开的屏保持）");
+                    logger.info(
+                        "stage",
+                        format!(
+                            "台前驾驶舱[主屏] -> 关闭（其他已打开的屏保持）close_ms={:.1}",
+                            close_started.elapsed().as_secs_f32() * 1000.0
+                        ),
+                    );
                 }
-            } else if remove_secondary_stage_wall(monitor, secondaries, own_hwnd_set, bg) {
-                logger.info(
-                    "stage",
-                    format!(
-                        "台前驾驶舱[副屏 @{},{}] -> 关闭（其他已打开的屏保持）",
-                        monitor.left, monitor.top
-                    ),
-                );
+            } else {
+                let close_started = Instant::now();
+                if remove_secondary_stage_wall(monitor, secondaries, own_hwnd_set, bg) {
+                    logger.info(
+                        "stage",
+                        format!(
+                            "台前驾驶舱[副屏 @{},{}] -> 关闭（其他已打开的屏保持）close_ms={:.1}",
+                            monitor.left,
+                            monitor.top,
+                            close_started.elapsed().as_secs_f32() * 1000.0
+                        ),
+                    );
+                }
             }
         }
         StageTogglePlan::Open { trigger, cascade } => {
@@ -423,6 +459,82 @@ fn apply_stage_toggle_plan(
     if opened {
         bg.send(WorkerCommand::LoadDownloads);
     }
+}
+
+/// Keeps temporary-restore leases in sync with the active experimental Dock hover preview.
+/// Leases are intentionally keyed by the deck's stable HWND list (not the live snapshot's
+/// minimized flag), otherwise the restore itself would look like "no longer minimized" and
+/// immediately re-minimize the window in an oscillation loop.
+fn reconcile_dock_live_previews(
+    cfg: &MacDeskConfig,
+    snap: &AppSnapshot,
+    active: &ActivePopover,
+    session_locked: bool,
+    leases: &mut HashMap<isize, StageLivePreview>,
+    attempted: &mut HashSet<isize>,
+) -> bool {
+    let enabled = cfg.dock.show_preview
+        && cfg.dock.minimized_preview
+        && cfg.dock.experimental_live_minimized
+        && !session_locked
+        && !snap.shell_suspended();
+    let deck: Vec<isize> = if enabled {
+        match active {
+            ActivePopover::DockPreview { hwnds, .. } => {
+                hwnds.iter().take(5).map(|(hwnd, _, _)| *hwnd).collect()
+            }
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+
+    let mut changed = false;
+    let mut failed = Vec::new();
+    leases.retain(|hwnd, lease| {
+        if lease.finished() {
+            failed.push(*hwnd);
+            changed = true;
+            false
+        } else if !deck.contains(hwnd) {
+            changed = true;
+            false
+        } else {
+            true
+        }
+    });
+    for hwnd in failed {
+        attempted.insert(hwnd);
+    }
+    attempted.retain(|hwnd| deck.contains(hwnd));
+
+    for hwnd in deck {
+        if leases.contains_key(&hwnd) || attempted.contains(&hwnd) {
+            continue;
+        }
+        let Some(win) = snap.windows.iter().find(|window| window.hwnd == hwnd) else {
+            continue;
+        };
+        if !win.minimized
+            || win.pid == 0
+            || native_compatibility_app(&cfg.compatibility, &win.exe_path)
+        {
+            continue;
+        }
+        if StageLivePreview::busy(hwnd) {
+            continue;
+        }
+        match StageLivePreview::start_dock_preview(hwnd, win.pid) {
+            Some(lease) => {
+                leases.insert(hwnd, lease);
+                changed = true;
+            }
+            None => {
+                attempted.insert(hwnd);
+            }
+        }
+    }
+    changed
 }
 
 /// After an explicit cross-monitor transfer, do not wait for the worker's next debounced
@@ -1261,6 +1373,16 @@ fn run() -> anyhow::Result<()> {
     let mut local_dismissed_notifs: HashSet<i64> = HashSet::new();
     let mut latest_local_ai_providers: Vec<AiProviderQuota> = Vec::new();
     let mut latest_relay_providers: Vec<AiProviderQuota> = Vec::new();
+    // Warm the Launchpad catalog and its first two icon pages after the boot burst settles.
+    // Icons land only in the compressed packed cache; no GPU textures are uploaded until
+    // Launchpad is actually opened.
+    let launchpad_prewarm_enabled = !is_test_run
+        || std::env::var("MACDESK_QA_PREWARM").ok().as_deref() == Some("1");
+    let mut launchpad_prewarm_at =
+        launchpad_prewarm_enabled.then(|| Instant::now() + Duration::from_millis(1500));
+    let mut launchpad_prewarm_icons_pending = false;
+    let mut dock_live_leases: HashMap<isize, StageLivePreview> = HashMap::new();
+    let mut dock_live_attempted: HashSet<isize> = HashSet::new();
 
     'main: loop {
         // 帧看门狗用的迭代起点：只统计"这一轮主循环真正干活的时间"，不包含后面的休眠。
@@ -1442,6 +1564,11 @@ fn run() -> anyhow::Result<()> {
                     }
                     if matches!(overlays.active, ActiveOverlay::Switcher { .. }) {
                         overlays.dirty = true;
+                    }
+                }
+                WorkerEvent::WindowDragEnded => {
+                    if stage_any_open(&stage_wall, &secondary_stage_walls) {
+                        mark_stage_walls_dirty(&mut stage_wall, &mut secondary_stage_walls);
                     }
                 }
                 WorkerEvent::StatsUpdated(mut next) => {
@@ -1931,6 +2058,18 @@ fn run() -> anyhow::Result<()> {
                     }
                     if settings.open && !settings.minimized {
                         settings.dirty = true;
+                    }
+                    if launchpad_prewarm_icons_pending {
+                        launchpad_prewarm_icons_pending = false;
+                        if overlays.active != ActiveOverlay::Launchpad {
+                            let keys = crate::views::launchpad::all_catalog_keys(
+                                &snap.catalog,
+                                &cfg_store.data.launchpad,
+                            );
+                            if !keys.is_empty() {
+                                bg.send(WorkerCommand::PreloadLaunchpadIcons(keys));
+                            }
+                        }
                     }
                 }
                 WorkerEvent::WallpapersUpdated { list, current } => {
@@ -3575,6 +3714,8 @@ fn run() -> anyhow::Result<()> {
                     } else {
                         logger.debug("ui", "打开悬浮启动台");
                         overlays.open(ActiveOverlay::Launchpad);
+                        launchpad_prewarm_at = None;
+                        launchpad_prewarm_icons_pending = false;
                         bg.send(WorkerCommand::LoadCatalog);
                     }
                 }
@@ -3661,6 +3802,7 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::CloseStageWall { monitor, secondary } => {
                     if secondary {
+                        let close_started = Instant::now();
                         let closed = remove_secondary_stage_wall(
                             monitor,
                             &mut secondary_stage_walls,
@@ -3671,14 +3813,22 @@ fn run() -> anyhow::Result<()> {
                             logger.info(
                                 "stage",
                                 format!(
-                                    "台前驾驶舱[副屏 @{},{}] -> 关闭（其他已打开的屏保持）",
+                                    "台前驾驶舱[副屏 @{},{}] -> 关闭（其他已打开的屏保持）close_ms={:.1}",
                                     monitor.left, monitor.top
+                                    , close_started.elapsed().as_secs_f32() * 1000.0
                                 ),
                             );
                         }
                     } else if stage_wall.open {
+                        let close_started = Instant::now();
                         stage_wall.close();
-                        logger.info("stage", "台前驾驶舱[主屏] -> 关闭（其他已打开的屏保持）");
+                        logger.info(
+                            "stage",
+                            format!(
+                                "台前驾驶舱[主屏] -> 关闭（其他已打开的屏保持）close_ms={:.1}",
+                                close_started.elapsed().as_secs_f32() * 1000.0
+                            ),
+                        );
                     }
                     reconcile_stage_primary_filter(&mut stage_wall, &secondary_stage_walls);
                     sync_stage_transfer_targets(&mut stage_wall, &mut secondary_stage_walls);
@@ -5195,6 +5345,13 @@ fn run() -> anyhow::Result<()> {
 
         // Advance 180Hz spring animations (NEVER inject a 50ms dt teleport spike on Frame 1 waking from 0Hz sleep!)
         let now = Instant::now();
+        if launchpad_prewarm_at.is_some_and(|at| now >= at) {
+            launchpad_prewarm_at = None;
+            if overlays.active != ActiveOverlay::Launchpad {
+                launchpad_prewarm_icons_pending = true;
+                bg.send(WorkerCommand::LoadCatalog);
+            }
+        }
         let raw_dt = now.duration_since(last_frame);
         let dt = if woke_from_sleep {
             1.0 / 180.0
@@ -5382,6 +5539,16 @@ fn run() -> anyhow::Result<()> {
             cfg_store.data.glass_opacity,
         );
 
+        if reconcile_dock_live_previews(
+            &cfg_store.data,
+            &snap,
+            &popovers.active,
+            session_locked,
+            &mut dock_live_leases,
+            &mut dock_live_attempted,
+        ) {
+            popovers.dirty = true;
+        }
         // Only the primary Stage Wall replaces the desktop shell.
         if stage_wall.open != prev_stage_open {
             prev_stage_open = stage_wall.open;
@@ -5473,13 +5640,19 @@ fn run() -> anyhow::Result<()> {
         let stage_changed = stage_preview_monitors != open_monitors || stage_wall.dirty
             || secondary_stage_walls.iter().any(|wall| wall.dirty);
         stage_preview_monitors = open_monitors;
+        let mut stage_rendered = false;
+        let mut secondary_stage_rendered = Vec::new();
         if stage_wall.dirty {
             stage_wall.render(&gpu, &cfg_store.data, &snap, &theme, &mut actions);
+            stage_rendered = stage_wall.open;
             rendered_any |= stage_wall.open;
         }
-        for wall in &mut secondary_stage_walls {
+        for (index, wall) in secondary_stage_walls.iter_mut().enumerate() {
             if wall.dirty {
                 wall.render(&gpu, &cfg_store.data, &snap, &theme, &mut actions);
+                if wall.open {
+                    secondary_stage_rendered.push(index);
+                }
                 rendered_any = true;
             }
         }
@@ -5497,6 +5670,7 @@ fn run() -> anyhow::Result<()> {
         }
         let dcomp_pending = take_dcomp_needs_commit();
         let mut pace_non_anim_burst = false;
+        let commit_started = Instant::now();
         if rendered_any || dcomp_pending {
             gpu.commit_composition();
             if rendered_any && !any_animating {
@@ -5504,6 +5678,21 @@ fn run() -> anyhow::Result<()> {
                 last_non_anim_commit_at = Instant::now();
                 pace_non_anim_burst = burst;
             }
+        }
+        let commit_us = commit_started.elapsed().as_micros() as u64;
+        if stage_rendered {
+            stage_wall.note_render_commit(commit_us);
+            log_stage_render_timing(&logger, "主屏", stage_wall.last_render_timing());
+        }
+        for index in secondary_stage_rendered {
+            let wall = &mut secondary_stage_walls[index];
+            wall.note_render_commit(commit_us);
+            let rect = wall.monitor_rect();
+            log_stage_render_timing(
+                &logger,
+                &format!("副屏@{},{}", rect.left, rect.top),
+                wall.last_render_timing(),
+            );
         }
 
         // Recover gracefully from GPU driver updates / TDR resets / RDP display transitions!
@@ -6143,6 +6332,41 @@ fn detect_hot_corner_action<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secondary_stage_can_always_transfer_back_to_the_primary_monitor() -> anyhow::Result<()> {
+        let mut primary = StageWallView::new(1280, 720)?;
+        let primary_rect = primary.monitor_rect();
+        let secondary_rect = ScreenRect {
+            left: primary_rect.right,
+            top: primary_rect.top,
+            right: primary_rect.right + 1280,
+            bottom: primary_rect.bottom,
+        };
+        let secondary = StageWallView::new_for_monitor(secondary_rect)?;
+        let mut secondaries = vec![secondary];
+        secondaries[0].set_transfer_target(Some(secondary_rect));
+        assert_eq!(secondaries[0].transfer_target(), None);
+
+        // Primary cockpit is closed: the secondary cockpit must still offer its way home.
+        primary.open = false;
+        secondaries[0].open = true;
+        sync_stage_transfer_targets(&mut primary, &mut secondaries);
+        assert_eq!(secondaries[0].transfer_target(), Some(primary_rect));
+        assert_eq!(primary.transfer_target(), None);
+
+        // With both cockpits open both directions are available.
+        primary.open = true;
+        sync_stage_transfer_targets(&mut primary, &mut secondaries);
+        assert_eq!(secondaries[0].transfer_target(), Some(primary_rect));
+        assert_eq!(primary.transfer_target(), Some(secondary_rect));
+
+        // A closed secondary exposes no transfer target.
+        secondaries[0].open = false;
+        sync_stage_transfer_targets(&mut primary, &mut secondaries);
+        assert_eq!(secondaries[0].transfer_target(), None);
+        Ok(())
+    }
 
     #[test]
     fn wechat_click_never_launches_or_guesses_between_windows() -> anyhow::Result<()> {

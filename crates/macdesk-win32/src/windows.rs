@@ -773,12 +773,45 @@ pub fn rect_escapes_slot(vis: ScreenRect, slot: ScreenRect, tol: i32) -> bool {
         || vis.bottom > slot.bottom + tol
 }
 
+/// True while the user is holding a Stage-mounted real window in the native move/resize loop.
+/// Cockpits must not re-mount, restore, clamp or adopt the window during that user gesture.
+pub fn stage_window_in_user_movesize(hwnd_id: isize) -> bool {
+    stage_confinement().lock().in_movesize.contains(&hwnd_id)
+}
+
+/// True while some cockpit still has this window confined to one of its Stage slots.
+pub fn stage_window_has_confined_slot(hwnd_id: isize) -> bool {
+    stage_confinement().lock().slots.contains_key(&hwnd_id)
+}
+
+fn remove_stage_slot_from_state(st: &mut StageConfinementState, hwnd_id: isize) {
+    for owner_slots in st.owners.values_mut() {
+        owner_slots.remove(&hwnd_id);
+    }
+    st.owners.retain(|_, owner_slots| !owner_slots.is_empty());
+    st.last_enforced.remove(&hwnd_id);
+    rebuild_stage_confined_slots(st);
+}
+
+/// A slot always sits inside its owning cockpit's monitor. Comparing the live window's monitor
+/// with the slot's monitor distinguishes "user moved inside the slot" (clamp) from "user dragged
+/// the window to another display" (release ownership instead of snapping it back).
+fn window_is_on_slot_monitor(hwnd: HWND, slot: ScreenRect) -> bool {
+    unsafe {
+        let slot_center = POINT {
+            x: slot.left + slot.width() / 2,
+            y: slot.top + slot.height() / 2,
+        };
+        MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+            == MonitorFromPoint(slot_center, MONITOR_DEFAULTTONEAREST)
+    }
+}
+
 fn rebuild_stage_confined_slots(st: &mut StageConfinementState) {
     st.slots.clear();
     for owner_slots in st.owners.values() {
         st.slots.extend(owner_slots.iter().map(|(&h, &r)| (h, r)));
     }
-    st.in_movesize.retain(|h| st.slots.contains_key(h));
     st.last_enforced
         .retain(|h, (_, prev_slot)| st.slots.get(h) == Some(prev_slot));
     STAGE_CONFINEMENT_ACTIVE.store(!st.slots.is_empty(), Ordering::Release);
@@ -807,7 +840,6 @@ pub fn remove_stage_confined_slot(owner: usize, hwnd_id: isize) {
             st.owners.remove(&owner);
         }
     }
-    st.in_movesize.remove(&hwnd_id);
     st.last_enforced.remove(&hwnd_id);
     rebuild_stage_confined_slots(&mut st);
     drop(st);
@@ -929,30 +961,45 @@ unsafe extern "system" fn desktop_winevent_proc(
     if id_object != 0 || id_child != 0 || hwnd.0.is_null() {
         return;
     }
+    let hid = hwnd_to_isize(hwnd);
+    // Track every native move/resize even before any Stage slot exists: an unmounted
+    // window dragged from another display must not be adopted by a cockpit mid-drag.
+    if event == EVENT_SYSTEM_MOVESIZESTART {
+        stage_confinement().lock().in_movesize.insert(hid);
+    } else if event == EVENT_SYSTEM_MOVESIZEEND {
+        // Always clear the gesture flag, even if its slot was already released mid-drag.
+        stage_confinement().lock().in_movesize.remove(&hid);
+    }
     // Instant zero-polling confinement for Stage Wall mounted real windows:
     // - Clicking Maximize (□) fills the golden card slot instead of overflowing full-screen!
     // - Dragging/resizing outside the golden card snaps cleanly back inside on release (zero drag jitter)!
     if STAGE_CONFINEMENT_ACTIVE.load(Ordering::Acquire) {
-        let hid = hwnd_to_isize(hwnd);
         match event {
             EVENT_SYSTEM_MOVESIZESTART => {
                 let mut st = stage_confinement().lock();
                 if st.slots.contains_key(&hid) {
-                    st.in_movesize.insert(hid);
                     st.last_enforced.remove(&hid);
-                    return;
                 }
+                return;
             }
             EVENT_SYSTEM_MOVESIZEEND => {
                 let slot = {
                     let mut st = stage_confinement().lock();
-                    st.in_movesize.remove(&hid);
                     st.last_enforced.remove(&hid);
                     st.slots.get(&hid).copied()
                 };
                 if let Some(s) = slot {
-                    confine_real_window_to_slot(hid, s);
-                    return;
+                    if window_is_on_slot_monitor(hwnd, s) {
+                        confine_real_window_to_slot(hid, s);
+                    } else {
+                        // The user dropped a Stage-mounted window on another display. Never
+                        // snap it back: forget the source slot so a later location change or
+                        // owner reconciliation cannot clamp it to the old monitor.
+                        let mut st = stage_confinement().lock();
+                        remove_stage_slot_from_state(&mut st, hid);
+                    }
+                    // Fall through: the worker must still receive MOVESIZEEND so it rescans
+                    // and wakes Stage walls (source releases ownership, destination may adopt).
                 }
             }
             EVENT_OBJECT_LOCATIONCHANGE => {
@@ -4456,6 +4503,31 @@ pub fn restore_real_window_snapshot(snap: RealWindowSnapshot) {
     }
 }
 
+/// The user took over a Stage-mounted real window and dropped it on another display: restore
+/// only the pre-Stage topmost flag while keeping the final placement the user just chose.
+pub fn release_real_window_after_user_move(hwnd_id: isize, pid: u32, was_topmost: bool) {
+    unsafe {
+        if !window_belongs_to_process(hwnd_id, pid) {
+            return;
+        }
+        let hwnd = hwnd_from_isize(hwnd_id);
+        let z = if was_topmost {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        let _ = SetWindowPos(
+            hwnd,
+            Some(z),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
 /// Captures a window's current ScreenRect so Cockpit `真窗` docking can restore it cleanly later.
 pub fn get_window_screen_rect(hwnd_id: isize) -> Option<ScreenRect> {
     unsafe {
@@ -5256,5 +5328,156 @@ mod tests {
         };
         assert!(rect_escapes_slot(oversized, slot, 2));
         assert_eq!(clamp_rect_inside_slot(oversized, slot), slot);
+    }
+
+    #[test]
+    fn removing_one_confined_slot_keeps_other_cockpit_slots_intact() {
+        let a = ScreenRect { left: 0, top: 0, right: 800, bottom: 600 };
+        let b = ScreenRect { left: 1600, top: 0, right: 2400, bottom: 600 };
+        let mut st = StageConfinementState {
+            slots: HashMap::new(),
+            owners: HashMap::new(),
+            in_movesize: HashSet::new(),
+            last_enforced: HashMap::new(),
+        };
+        st.owners.insert(0, HashMap::from([(11, a)]));
+        st.owners.insert(7, HashMap::from([(22, b)]));
+        rebuild_stage_confined_slots(&mut st);
+        assert_eq!(st.slots.len(), 2);
+
+        remove_stage_slot_from_state(&mut st, 22);
+        assert_eq!(st.slots.get(&11), Some(&a));
+        assert!(!st.slots.contains_key(&22));
+        assert!(st.owners.contains_key(&0));
+        assert!(!st.owners.contains_key(&7));
+
+        st.owners.clear();
+        rebuild_stage_confined_slots(&mut st);
+    }
+
+    #[test]
+    #[ignore = "requires two displays"]
+    fn cross_display_drag_end_releases_slot_instead_of_clamping() -> anyhow::Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SetWindowPos, ShowWindow, SWP_NOACTIVATE,
+            SWP_NOZORDER, SW_SHOWNOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        let (primary, _) = get_primary_monitor_rects();
+        let Some((secondary, _)) = secondary_monitor_rects(false, false)
+            .into_iter()
+            .find(|(rect, _)| *rect != primary)
+        else {
+            return Ok(());
+        };
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                windows::core::w!("STATIC"),
+                windows::core::w!("Stage confinement fixture"),
+                WS_POPUP,
+                secondary.left + 100,
+                secondary.top + 200,
+                500,
+                360,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let id = hwnd.0 as isize;
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+
+        // Unmounted windows are tracked while in the native move/size loop too.
+        unsafe {
+            desktop_winevent_proc(
+                HWINEVENTHOOK::default(),
+                EVENT_SYSTEM_MOVESIZESTART,
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+            );
+        }
+        assert!(stage_window_in_user_movesize(id));
+
+        let slot = ScreenRect {
+            left: secondary.left + 100,
+            top: secondary.top + 200,
+            right: secondary.left + 600,
+            bottom: secondary.top + 560,
+        };
+        set_stage_confined_slots(999, &HashMap::from([(id, slot)]));
+        // User drops the mounted window on the primary display.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                primary.left + 200,
+                primary.top + 200,
+                500,
+                360,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )?;
+            desktop_winevent_proc(
+                HWINEVENTHOOK::default(),
+                EVENT_SYSTEM_MOVESIZEEND,
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+            );
+        }
+        assert!(!stage_window_in_user_movesize(id));
+        assert!(
+            !stage_confinement().lock().slots.contains_key(&id),
+            "cross-display drop must release the source slot"
+        );
+        let after = get_window_screen_rect(id).expect("fixture rect");
+        assert!(
+            after.left >= primary.left && after.right <= primary.right,
+            "window must stay on its drop display instead of snapping back to the secondary slot"
+        );
+
+        // Same-display overflow still clamps into the golden slot.
+        let slot = ScreenRect {
+            left: primary.left + 100,
+            top: primary.top + 200,
+            right: primary.left + 600,
+            bottom: primary.top + 560,
+        };
+        set_stage_confined_slots(999, &HashMap::from([(id, slot)]));
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                primary.left + 450,
+                primary.top + 380,
+                500,
+                360,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )?;
+            desktop_winevent_proc(
+                HWINEVENTHOOK::default(),
+                EVENT_SYSTEM_MOVESIZEEND,
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+            );
+        }
+        let after = get_window_screen_rect(id).expect("fixture rect");
+        assert!(after.right <= slot.right + 4 && after.bottom <= slot.bottom + 4);
+
+        clear_stage_confined_slots(999);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        Ok(())
     }
 }

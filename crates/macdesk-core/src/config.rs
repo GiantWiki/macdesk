@@ -176,6 +176,9 @@ pub struct DockConfig {
     pub show_preview: bool,
     /// Keep a last visible frame for minimized apps so Dock hover previews stay informative.
     pub minimized_preview: bool,
+    /// Experimental: temporarily restore minimized windows while their Dock hover preview is
+    /// open so the preview shows live DWM frames; restore minimized when the preview closes.
+    pub experimental_live_minimized: bool,
     pub show_tooltip: bool,
     pub opacity: u8,
     pub hide_mode: String,          // never | dodge | always
@@ -215,6 +218,7 @@ impl Default for DockConfig {
             bounce: true,
             show_preview: true,
             minimized_preview: true,
+            experimental_live_minimized: false,
             show_tooltip: true,
             opacity: 76,
             hide_mode: "never".into(),
