@@ -6454,13 +6454,42 @@ mod tests {
             assert!(!IsZoomed(hwnd).as_bool(), "mounted hero must not stay maximized");
             let mut wr = RECT::default();
             let _ = GetWindowRect(hwnd, &mut wr);
-            // The bare STATIC fixture has no real DWM frame shadow, so assert the raw
-            // placement: it must be at the requested slot (outer rect only grows by the
-            // clamped invisible-border padding), not at its old maximized/restored rect.
-            assert!(wr.left <= target.left && wr.left >= target.left - 16, "left {}", wr.left);
-            assert!(wr.top <= target.top && wr.top >= target.top - 16, "top {}", wr.top);
-            assert_eq!(wr.right, target.right);
-            assert_eq!(wr.bottom, target.bottom);
+            // `GetWindowRect` is the outer window rect. The mount subtracts DWM's
+            // invisible resize-border padding (clamped to 0..=16 px per side) from the
+            // requested visible slot, so the outer rect sits up to 16 px outside the
+            // target on every side. A bare STATIC fixture reports different padding
+            // depending on the DWM/DPI/animation state (observed 0..8 px right/bottom on
+            // another machine, 0..16 px left/top here), so do not require the outer rect
+            // to equal the target exactly; only assert that it stays inside the padding
+            // envelope and is nowhere near the old maximized rect.
+            assert!(
+                wr.left <= target.left && wr.left >= target.left - 16,
+                "left {} outside [{}, {}]",
+                wr.left,
+                target.left - 16,
+                target.left
+            );
+            assert!(
+                wr.top <= target.top && wr.top >= target.top - 16,
+                "top {} outside [{}, {}]",
+                wr.top,
+                target.top - 16,
+                target.top
+            );
+            assert!(
+                wr.right >= target.right && wr.right <= target.right + 16,
+                "right {} outside [{}, {}]",
+                wr.right,
+                target.right,
+                target.right + 16
+            );
+            assert!(
+                wr.bottom >= target.bottom && wr.bottom <= target.bottom + 16,
+                "bottom {} outside [{}, {}]",
+                wr.bottom,
+                target.bottom,
+                target.bottom + 16
+            );
             restore_real_window_snapshot(before);
             let _ = DestroyWindow(hwnd);
         }
