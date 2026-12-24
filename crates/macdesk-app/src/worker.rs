@@ -161,6 +161,9 @@ fn spawn_hidden_live(
                 };
             };
             if !macdesk_win32::window_preview::begin_offscreen_preview(hwnd, pid) {
+                // A failed begin may have left a retained lease after a partial rollback;
+                // settle it so it is never stranded without a capture thread.
+                let _ = macdesk_win32::window_preview::settle_offscreen_preview(hwnd);
                 notify_ended();
                 return;
             }
@@ -182,8 +185,14 @@ fn spawn_hidden_live(
                         )
                     }
                 };
-                if !enabled
-                    || !macdesk_win32::window_preview::offscreen_preview_still_valid(hwnd, pid)
+                if !enabled {
+                    break;
+                }
+                // Keep capturing only while the lease is healthy. Anything else leaves the
+                // loop and is classified explicitly below (takeover => forget style only;
+                // owner stop / state drift / guard loss => restore original minimized state).
+                if macdesk_win32::window_preview::offscreen_preview_health(hwnd).action()
+                    != macdesk_win32::window_preview::LeaseAction::Keep
                 {
                     break;
                 }
@@ -211,11 +220,9 @@ fn spawn_hidden_live(
                     std::thread::sleep(interval - elapsed);
                 }
             }
-            if macdesk_win32::window_preview::offscreen_preview_still_valid(hwnd, pid) {
-                macdesk_win32::window_preview::restore_offscreen_preview(hwnd);
-            } else {
-                macdesk_win32::window_preview::forget_offscreen_preview(hwnd);
-            }
+            // Bounded backoff retries; a persistent failure keeps the lease in both the
+            // local mirror and the guard's shared table for a later retry / guard drain.
+            let _ = macdesk_win32::window_preview::settle_offscreen_preview(hwnd);
             notify_ended();
         })
         .ok()?;
@@ -1012,6 +1019,9 @@ impl BackgroundRuntime {
                                             let _ = join.join();
                                         }
                                     }
+                                    // Defense in depth: retry any lease whose worker-exit
+                                    // restore failed transiently before the process exits.
+                                    macdesk_win32::window_preview::restore_all_offscreen_previews();
                                     // A file swap must finish or roll back before this process exits.
                                     if let Some(task) = installer.take() {
                                         let _ = task.join();
@@ -2010,7 +2020,7 @@ impl BackgroundRuntime {
                                             let _ = join.join();
                                         }
                                     }
-                                    macdesk_win32::window_preview::restore_offscreen_preview(hwnd);
+                                    let _ = macdesk_win32::window_preview::settle_offscreen_preview(hwnd);
                                 }
                                 WorkerCommand::StartStageHiddenLive { hwnd, pid } => {
                                     log_c.debug("preview", format!("启动台前隐藏动态抓帧 hwnd={hwnd} pid={pid}"));
@@ -2043,7 +2053,7 @@ impl BackgroundRuntime {
                                             let _ = join.join();
                                         }
                                     }
-                                    macdesk_win32::window_preview::restore_offscreen_preview(hwnd);
+                                    let _ = macdesk_win32::window_preview::settle_offscreen_preview(hwnd);
                                 }
                                 WorkerCommand::RequestWindowPreview(hwnd) | WorkerCommand::RequestStagePreview(hwnd, _) => {
                                     let stage = match cmd {

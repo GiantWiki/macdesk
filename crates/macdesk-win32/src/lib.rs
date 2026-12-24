@@ -16,6 +16,7 @@ mod native_tray;
 pub mod notifications;
 pub mod osd_suppress;
 pub mod peripherals;
+mod preview_lease;
 pub mod proxy;
 pub mod traybridge;
 pub mod trayhook;

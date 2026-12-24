@@ -22,7 +22,7 @@ use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetSystemMetrics, GetWindowPlacement, GetWindowRect, IsHungAppWindow, IsIconic, IsWindow,
     IsWindowVisible, PW_RENDERFULLCONTENT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WINDOWPLACEMENT,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetWindowPlacement, WINDOWPLACEMENT,
 };
 use windows_core::Interface;
 
@@ -1081,21 +1081,294 @@ pub fn capture_minimized_window_preview(hwnd_id: isize, target_aspect: f32) -> O
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct OffscreenPreview {
     original: WINDOWPLACEMENT,
     original_exstyle: isize,
+    pid: u32,
+    process_start_time: u64,
+    slot: usize,
+}
+
+/// How a live hidden-preview lease currently relates to the real window. Exit handling
+/// branches on this instead of a single "still valid" boolean so only a confirmed user
+/// takeover is forgotten without re-minimizing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseHealth {
+    /// Window is still in our verified hidden-restored state.
+    Healthy,
+    /// No local lease exists for this window.
+    NoLease,
+    /// The user brought the target to the foreground: clear our style, never minimize.
+    UserTakeover,
+    /// Window handle is no longer a window.
+    WindowGone,
+    /// Window now belongs to another process or a new process instance (PID reuse).
+    ProcessReplaced,
+    /// The crash guard (or its shared lease table) is unavailable.
+    GuardUnavailable,
+    /// `GetWindowPlacement` failed.
+    PlacementUnreadable,
+    /// Hidden layered/alpha-0 state was lost, or the window was minimized underneath us.
+    HiddenStateLost,
+    /// The window's normal restore rectangle changed without a user takeover (e.g. resize).
+    NormalRectChanged,
+}
+
+/// What release should do for a lease in a given health state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseAction {
+    Keep,
+    ForgetOnly,
+    Drop,
+    Restore,
+}
+
+impl LeaseHealth {
+    pub fn action(self) -> LeaseAction {
+        match self {
+            LeaseHealth::Healthy => LeaseAction::Keep,
+            LeaseHealth::UserTakeover => LeaseAction::ForgetOnly,
+            LeaseHealth::NoLease | LeaseHealth::WindowGone | LeaseHealth::ProcessReplaced => {
+                LeaseAction::Drop
+            }
+            LeaseHealth::GuardUnavailable
+            | LeaseHealth::PlacementUnreadable
+            | LeaseHealth::HiddenStateLost
+            | LeaseHealth::NormalRectChanged => LeaseAction::Restore,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LeaseProbe {
+    window_alive: bool,
+    same_process: bool,
+    foreground: bool,
+    guard_available: bool,
+    placement_ok: bool,
+    iconic: bool,
+    hidden_style: bool,
+    alpha_zero: bool,
+    normal_rect_matches: bool,
+}
+
+fn classify_lease_probe(probe: LeaseProbe) -> LeaseHealth {
+    if !probe.window_alive {
+        return LeaseHealth::WindowGone;
+    }
+    if !probe.same_process {
+        return LeaseHealth::ProcessReplaced;
+    }
+    if probe.foreground {
+        return LeaseHealth::UserTakeover;
+    }
+    if !probe.guard_available {
+        return LeaseHealth::GuardUnavailable;
+    }
+    if !probe.placement_ok {
+        return LeaseHealth::PlacementUnreadable;
+    }
+    if probe.iconic || !probe.hidden_style || !probe.alpha_zero {
+        return LeaseHealth::HiddenStateLost;
+    }
+    if !probe.normal_rect_matches {
+        return LeaseHealth::NormalRectChanged;
+    }
+    LeaseHealth::Healthy
 }
 
 /// Minimized Chromium/Electron windows currently restored **in place but invisible**
-/// (`WS_EX_LAYERED` + alpha 0) for the opt-in Dock live preview. WGC can capture hardware video
-/// only while the window is on-screen; leaving it visible would flash the real app on the
-/// desktop, so it stays on its original screen position at zero opacity and is restored to
-/// minimized placement on release. Kept outside the worker so the UI thread can clear the
-/// layered style synchronously before focusing/minimizing/closing the window.
+/// (`WS_EX_LAYERED` + alpha 0) for the opt-in Dock/Stage live preview. WGC can capture
+/// hardware video only while the window is on-screen; leaving it visible would flash the
+/// real app on the desktop, so it stays on its original screen position at zero opacity
+/// and is restored to minimized placement on release. The local map mirrors the
+/// authoritative crash record in the guard's shared lease table. Kept outside the worker
+/// so the UI thread can clear the layered style synchronously before focusing, minimizing
+/// or closing the window.
 static OFFSCREEN_PREVIEWS: std::sync::LazyLock<
     Mutex<std::collections::HashMap<isize, OffscreenPreview>>,
 > = std::sync::LazyLock::new(Default::default);
+
+/// Serialises every lease state transition (begin/restore/forget/drop) across the worker
+/// and UI threads so the local mirror, shared slot and window state never disagree.
+static LEASE_OP: Mutex<()> = Mutex::new(());
+
+fn lock_lease_op() -> std::sync::MutexGuard<'static, ()> {
+    LEASE_OP.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn lease_entry(hwnd_id: isize) -> Option<OffscreenPreview> {
+    OFFSCREEN_PREVIEWS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(&hwnd_id)
+        .copied()
+}
+
+fn probe_lease(hwnd_id: isize, entry: &OffscreenPreview) -> LeaseProbe {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetLayeredWindowAttributes, GetWindowLongPtrW, GWL_EXSTYLE,
+        LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    };
+    unsafe {
+        let hwnd = hwnd_from_isize(hwnd_id);
+        let window_alive = IsWindow(Some(hwnd)).as_bool();
+        let current_pid = if window_alive {
+            crate::windows::window_process_id(hwnd_id)
+        } else {
+            0
+        };
+        let same_process = window_alive
+            && current_pid != 0
+            && current_pid == entry.pid
+            && macdesk_preview_lease::recovery::process_start_time(current_pid)
+                == Some(entry.process_start_time);
+        let foreground = window_alive && crate::windows::is_window_foreground(hwnd_id);
+        let guard_available = crate::preview_lease::store_available();
+        let mut placement = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        let placement_ok = window_alive && GetWindowPlacement(hwnd, &mut placement).is_ok();
+        let iconic = window_alive && IsIconic(hwnd).as_bool();
+        let style = if window_alive {
+            GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+        } else {
+            0
+        };
+        let hidden_bits = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
+        let hidden_style = style & hidden_bits == hidden_bits;
+        let mut key = COLORREF(0);
+        let mut alpha = 0u8;
+        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+        let alpha_zero = window_alive
+            && GetLayeredWindowAttributes(hwnd, Some(&mut key), Some(&mut alpha), Some(&mut flags))
+                .is_ok()
+            && flags.0 & LWA_ALPHA.0 != 0
+            && alpha == 0;
+        let normal_rect_matches = placement_ok
+            && placement.rcNormalPosition.left == entry.original.rcNormalPosition.left
+            && placement.rcNormalPosition.top == entry.original.rcNormalPosition.top
+            && placement.rcNormalPosition.right == entry.original.rcNormalPosition.right
+            && placement.rcNormalPosition.bottom == entry.original.rcNormalPosition.bottom;
+        LeaseProbe {
+            window_alive,
+            same_process,
+            foreground,
+            guard_available,
+            placement_ok,
+            iconic,
+            hidden_style,
+            alpha_zero,
+            normal_rect_matches,
+        }
+    }
+}
+
+fn health_locked(hwnd_id: isize, entry: &OffscreenPreview) -> LeaseHealth {
+    classify_lease_probe(probe_lease(hwnd_id, entry))
+}
+
+fn clear_local_and_shared(hwnd_id: isize, entry: &OffscreenPreview) {
+    crate::preview_lease::clear_lease(entry.slot, hwnd_id);
+    OFFSCREEN_PREVIEWS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .remove(&hwnd_id);
+}
+
+unsafe fn wait_until_iconic(hwnd: HWND) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_millis(120);
+    loop {
+        if unsafe { IsIconic(hwnd) }.as_bool() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Confirmed user takeover: clear only our extended style, never minimize or move.
+/// Caller holds `LEASE_OP` and has already verified window identity.
+unsafe fn forget_only_locked(hwnd_id: isize, entry: &OffscreenPreview) -> bool {
+    unsafe {
+        let hwnd = hwnd_from_isize(hwnd_id);
+        if !macdesk_preview_lease::recovery::set_exstyle_verified(hwnd, entry.original_exstyle) {
+            return false;
+        }
+        clear_local_and_shared(hwnd_id, entry);
+        true
+    }
+}
+
+/// Restores the original minimized placement first, verifies `IsIconic`, then restores and
+/// verifies the original extended style. The lease is cleared only after both succeed; on
+/// failure it is kept (both locally and in the shared table) so callers can retry.
+unsafe fn restore_entry_locked(hwnd_id: isize, entry: &OffscreenPreview) -> bool {
+    unsafe {
+        let hwnd = hwnd_from_isize(hwnd_id);
+        if !IsWindow(Some(hwnd)).as_bool() {
+            clear_local_and_shared(hwnd_id, entry);
+            return true;
+        }
+        let current_pid = crate::windows::window_process_id(hwnd_id);
+        if current_pid == 0
+            || current_pid != entry.pid
+            || macdesk_preview_lease::recovery::process_start_time(current_pid)
+                != Some(entry.process_start_time)
+        {
+            clear_local_and_shared(hwnd_id, entry);
+            return true;
+        }
+        if crate::windows::is_window_foreground(hwnd_id) {
+            return forget_only_locked(hwnd_id, entry);
+        }
+        if SetWindowPlacement(hwnd, &entry.original).is_err() || !wait_until_iconic(hwnd) {
+            return false;
+        }
+        if !macdesk_preview_lease::recovery::set_exstyle_verified(hwnd, entry.original_exstyle) {
+            return false;
+        }
+        clear_local_and_shared(hwnd_id, entry);
+        true
+    }
+}
+
+/// Forget entry point: only a currently-confirmed user takeover skips minimizing; if the
+/// window is no longer foreground, fall back to the verified minimized restore.
+unsafe fn forget_entry_locked(hwnd_id: isize, entry: &OffscreenPreview) -> bool {
+    unsafe {
+        let hwnd = hwnd_from_isize(hwnd_id);
+        if !IsWindow(Some(hwnd)).as_bool() {
+            clear_local_and_shared(hwnd_id, entry);
+            return true;
+        }
+        let current_pid = crate::windows::window_process_id(hwnd_id);
+        if current_pid == 0
+            || current_pid != entry.pid
+            || macdesk_preview_lease::recovery::process_start_time(current_pid)
+                != Some(entry.process_start_time)
+        {
+            clear_local_and_shared(hwnd_id, entry);
+            return true;
+        }
+        if !crate::windows::is_window_foreground(hwnd_id) {
+            return restore_entry_locked(hwnd_id, entry);
+        }
+        forget_only_locked(hwnd_id, entry)
+    }
+}
+
+/// Test-only/isolated-run harness: installs an in-process lease table when the real crash
+/// guard is intentionally skipped (`--smoke-test` / `--bench-dock`). Not crash-safe and
+/// never used by a normal production launch.
+pub fn install_test_lease_harness() -> bool {
+    crate::preview_lease::install_test_harness()
+}
 
 /// Chromium/Electron apps that keep rendering a composited surface while restored hidden.
 pub fn supports_live_minimized_preview(exe_path: &str) -> bool {
@@ -1128,9 +1401,19 @@ pub fn begin_offscreen_preview(hwnd_id: isize, pid: u32) -> bool {
         WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     };
     use windows::Win32::Foundation::COLORREF;
+    let _op = lock_lease_op();
+    // Fail closed: never restore a minimized window on-screen without a live crash guard
+    // holding its lease in the shared table.
+    if !crate::preview_lease::store_available() {
+        return false;
+    }
+    if lease_entry(hwnd_id).is_some() {
+        return false;
+    }
     unsafe {
         let hwnd = hwnd_from_isize(hwnd_id);
-        if !crate::windows::window_belongs_to_process(hwnd_id, pid)
+        if pid == 0
+            || !crate::windows::window_belongs_to_process(hwnd_id, pid)
             || !IsWindowVisible(hwnd).as_bool()
             || !IsIconic(hwnd).as_bool()
             || IsHungAppWindow(hwnd).as_bool()
@@ -1165,31 +1448,64 @@ pub fn begin_offscreen_preview(hwnd_id: isize, pid: u32) -> bool {
         {
             return false;
         }
-        let restore_style = |hwnd: HWND| {
-            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, original_exstyle);
+        let Some(process_start_time) =
+            macdesk_preview_lease::recovery::process_start_time(pid)
+        else {
+            return false;
+        };
+        // Record the lease in the guard-visible shared table BEFORE mutating the target
+        // window. Any later crash (including mid-mutation) leaves a recoverable record.
+        let Some(slot) = crate::preview_lease::publish_lease(
+            hwnd_id,
+            pid,
+            process_start_time,
+            &original,
+            original_exstyle,
+        ) else {
+            return false;
+        };
+        let entry = OffscreenPreview {
+            original,
+            original_exstyle,
+            pid,
+            process_start_time,
+            slot,
+        };
+        let rollback_or_retain = |hwnd: HWND| -> bool {
+            // Failure after the lease was published: try to put the window back exactly
+            // as it was. If that cannot be verified, retain the lease for a later retry
+            // (and for the guard) instead of silently leaving the window half-mutated.
+            let restored = SetWindowPlacement(hwnd, &original).is_ok()
+                && wait_until_iconic(hwnd)
+                && macdesk_preview_lease::recovery::set_exstyle_verified(hwnd, original_exstyle);
+            if !restored {
+                OFFSCREEN_PREVIEWS
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .insert(hwnd_id, entry);
+            } else {
+                crate::preview_lease::clear_lease(slot, hwnd_id);
+            }
+            false
         };
         // Make the window fully transparent while it is still minimized, before restoring it.
-        let _ = SetWindowLongPtrW(
+        SetWindowLongPtrW(
             hwnd,
             GWL_EXSTYLE,
             original_exstyle | WS_EX_LAYERED.0 as isize | WS_EX_TRANSPARENT.0 as isize,
         );
         let hidden_style = WS_EX_LAYERED.0 as isize | WS_EX_TRANSPARENT.0 as isize;
         if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & hidden_style != hidden_style {
-            restore_style(hwnd);
-            return false;
+            return rollback_or_retain(hwnd);
         }
         if SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA).is_err() {
-            restore_style(hwnd);
-            return false;
+            return rollback_or_retain(hwnd);
         }
         let mut placement = original;
         placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
         placement.flags.0 = 0;
         if SetWindowPlacement(hwnd, &placement).is_err() || IsIconic(hwnd).as_bool() {
-            let _ = SetWindowPlacement(hwnd, &original);
-            restore_style(hwnd);
-            return false;
+            return rollback_or_retain(hwnd);
         }
         // WGC cannot capture hardware video from an off-screen window. The restored window
         // must overlap the desktop, but alpha 0 keeps it invisible to the user.
@@ -1201,23 +1517,17 @@ pub fn begin_offscreen_preview(hwnd_id: isize, pid: u32) -> bool {
             || actual.top >= GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN)
             || crate::windows::is_window_foreground(hwnd_id)
         {
-            let _ = SetWindowPlacement(hwnd, &original);
-            restore_style(hwnd);
-            return false;
+            return rollback_or_retain(hwnd);
         }
-        let mut active = OFFSCREEN_PREVIEWS.lock().unwrap_or_else(|e| e.into_inner());
-        if active.contains_key(&hwnd_id) {
-            let _ = SetWindowPlacement(hwnd, &original);
-            restore_style(hwnd);
-            return false;
+        // The guard could have exited between publishing and now; re-check before keeping
+        // the window on-screen at alpha 0.
+        if !crate::preview_lease::store_available() {
+            return rollback_or_retain(hwnd);
         }
-        active.insert(
-            hwnd_id,
-            OffscreenPreview {
-                original,
-                original_exstyle,
-            },
-        );
+        OFFSCREEN_PREVIEWS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(hwnd_id, entry);
         true
     }
 }
@@ -1228,80 +1538,107 @@ pub fn offscreen_preview_active(hwnd_id: isize) -> bool {
         .map_or(false, |active| active.contains_key(&hwnd_id))
 }
 
+/// Reports the explicit health of a lease so callers can distinguish a confirmed user
+/// takeover (forget style only) from owner stops, state drift and guard loss (restore the
+/// original minimized placement).
+pub fn offscreen_preview_health(hwnd_id: isize) -> LeaseHealth {
+    let _op = lock_lease_op();
+    let Some(entry) = lease_entry(hwnd_id) else {
+        return LeaseHealth::NoLease;
+    };
+    health_locked(hwnd_id, &entry)
+}
+
 pub fn offscreen_preview_still_valid(hwnd_id: isize, pid: u32) -> bool {
-    let Some(entry) = OFFSCREEN_PREVIEWS
-        .lock()
-        .ok()
-        .and_then(|active| active.get(&hwnd_id).cloned())
-    else {
+    let _op = lock_lease_op();
+    let Some(entry) = lease_entry(hwnd_id) else {
         return false;
     };
-    if !crate::windows::window_belongs_to_process(hwnd_id, pid)
-        || crate::windows::is_window_foreground(hwnd_id)
-    {
+    if entry.pid != pid {
         return false;
     }
-    let mut placement = WINDOWPLACEMENT {
-        length: size_of::<WINDOWPLACEMENT>() as u32,
-        ..Default::default()
+    health_locked(hwnd_id, &entry) == LeaseHealth::Healthy
+}
+
+/// Restores the saved minimized placement and style, verified. Returns `true` once no lease
+/// remains (already restored, dropped because the window/process is gone, or just restored);
+/// returns `false` only when a lease had to be kept after a failed restore for retry.
+/// Idempotent: repeated calls without a lease return `true` and touch nothing.
+pub fn restore_offscreen_preview(hwnd_id: isize) -> bool {
+    let _op = lock_lease_op();
+    let Some(entry) = lease_entry(hwnd_id) else {
+        return true;
     };
-    unsafe {
-        let hwnd = hwnd_from_isize(hwnd_id);
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
-        };
-        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let hidden_style = WS_EX_LAYERED.0 as isize | WS_EX_TRANSPARENT.0 as isize;
-        GetWindowPlacement(hwnd, &mut placement).is_ok()
-            && !IsIconic(hwnd).as_bool()
-            && style & hidden_style == hidden_style
-            && placement.rcNormalPosition.left == entry.original.rcNormalPosition.left
-            && placement.rcNormalPosition.top == entry.original.rcNormalPosition.top
-            && placement.rcNormalPosition.right == entry.original.rcNormalPosition.right
-            && placement.rcNormalPosition.bottom == entry.original.rcNormalPosition.bottom
+    unsafe { restore_entry_locked(hwnd_id, &entry) }
+}
+
+/// Drops the lease without restoring minimized placement only after re-confirming that the
+/// user took the target over (foreground). Any other state falls back to a full verified
+/// restore. Returns `true` once no lease remains, `false` if clearing the style failed and
+/// the lease was retained for retry.
+pub fn forget_offscreen_preview(hwnd_id: isize) -> bool {
+    let _op = lock_lease_op();
+    let Some(entry) = lease_entry(hwnd_id) else {
+        return true;
+    };
+    unsafe { forget_entry_locked(hwnd_id, &entry) }
+}
+
+/// One release attempt chosen from the current lease health: owner stop / state drift /
+/// guard loss restore minimized; confirmed user takeover only clears our style; destroyed
+/// or reused handles drop the record without touching the window.
+pub fn release_offscreen_preview(hwnd_id: isize) -> bool {
+    let _op = lock_lease_op();
+    let Some(entry) = lease_entry(hwnd_id) else {
+        return true;
+    };
+    match health_locked(hwnd_id, &entry).action() {
+        LeaseAction::Keep | LeaseAction::Restore => unsafe { restore_entry_locked(hwnd_id, &entry) },
+        LeaseAction::ForgetOnly => unsafe { forget_entry_locked(hwnd_id, &entry) },
+        LeaseAction::Drop => {
+            clear_local_and_shared(hwnd_id, &entry);
+            true
+        }
     }
 }
 
-/// Restores the saved minimized placement and forgets the hidden-preview lease.
-pub fn restore_offscreen_preview(hwnd_id: isize) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SetWindowLongPtrW, SetWindowPlacement, GWL_EXSTYLE,
-    };
-    let entry = OFFSCREEN_PREVIEWS
-        .lock()
-        .ok()
-        .and_then(|mut active| active.remove(&hwnd_id));
-    let Some(entry) = entry else {
-        return false;
-    };
-    unsafe {
-        let hwnd = hwnd_from_isize(hwnd_id);
-        if IsWindow(Some(hwnd)).as_bool() {
-            let _ = SetWindowPlacement(hwnd, &entry.original);
-            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, entry.original_exstyle);
+/// Releases a lease with bounded backoff retries (10, 20, 40, 80, 160, 320 ms). A failed
+/// restore/forget keeps the lease locally and in the shared table for the next retry and,
+/// ultimately, for the guard's crash/clean-exit drain.
+pub fn settle_offscreen_preview(hwnd_id: isize) -> bool {
+    const RETRY_DELAYS_MS: [u64; 6] = [10, 20, 40, 80, 160, 320];
+    if release_offscreen_preview(hwnd_id) {
+        return true;
+    }
+    for delay in RETRY_DELAYS_MS {
+        std::thread::sleep(Duration::from_millis(delay));
+        if release_offscreen_preview(hwnd_id) {
             return true;
         }
     }
-    false
+    !offscreen_preview_active(hwnd_id)
 }
 
-/// Drops the lease without restoring placement (the user took over the window).
-pub fn forget_offscreen_preview(hwnd_id: isize) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SetWindowLongPtrW, GWL_EXSTYLE,
-    };
-    let entry = OFFSCREEN_PREVIEWS
+/// Best-effort synchronous cleanup of every remaining lease (worker shutdown/config off).
+pub fn restore_all_offscreen_previews() {
+    let hwnds: Vec<isize> = OFFSCREEN_PREVIEWS
         .lock()
-        .ok()
-        .and_then(|mut active| active.remove(&hwnd_id));
-    if let Some(entry) = entry {
-        unsafe {
-            let hwnd = hwnd_from_isize(hwnd_id);
-            if IsWindow(Some(hwnd)).as_bool() {
-                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, entry.original_exstyle);
-            }
-        }
+        .unwrap_or_else(|err| err.into_inner())
+        .keys()
+        .copied()
+        .collect();
+    for hwnd_id in hwnds {
+        settle_offscreen_preview(hwnd_id);
     }
+}
+
+#[cfg(test)]
+fn drop_local_mirror_without_restoring(hwnd_id: isize) -> bool {
+    OFFSCREEN_PREVIEWS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .remove(&hwnd_id)
+        .is_some()
 }
 
 /// Explicit Stage Wall live preview. The target keeps its own size, and DWM
@@ -2109,5 +2446,277 @@ mod tests {
             assert!(((w - 16) as f32 / (h - 8) as f32 - aspect).abs() < 0.01);
         }
         assert!(reflow_outer_size(1200, 1.0, (0, 0, 0, 0), (90, 100)).is_none());
+    }
+
+    static LEASE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_lease_tests() -> std::sync::MutexGuard<'static, ()> {
+        LEASE_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn ensure_test_store() {
+        assert!(
+            install_test_lease_harness(),
+            "in-process preview lease harness must install"
+        );
+    }
+
+    struct LeaseFixture {
+        hwnd: HWND,
+        keeper: HWND,
+    }
+
+    impl LeaseFixture {
+        fn new(title: &str) -> Self {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, GetForegroundWindow, SetForegroundWindow, ShowWindow,
+                SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WS_POPUP, WS_VISIBLE,
+            };
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            let make = |text: &str, x: i32, y: i32, w: i32, h: i32| {
+                let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+                unsafe {
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE(0),
+                        windows::core::PCWSTR(class.as_ptr()),
+                        windows::core::PCWSTR(text.as_ptr()),
+                        WS_POPUP | WS_VISIBLE,
+                        x,
+                        y,
+                        w,
+                        h,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .expect("create lease fixture window")
+                }
+            };
+            let keeper = make("lease fixture keeper", 40, 40, 240, 140);
+            let hwnd = make(title, 140, 140, 360, 220);
+            unsafe {
+                let _ = ShowWindow(keeper, SW_SHOWNOACTIVATE);
+                let _ = SetForegroundWindow(keeper);
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !unsafe { IsIconic(hwnd).as_bool() } && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(unsafe { IsIconic(hwnd).as_bool() }, "fixture must minimize");
+            unsafe {
+                if GetForegroundWindow() == hwnd {
+                    let _ = SetForegroundWindow(keeper);
+                }
+                assert_ne!(GetForegroundWindow(), hwnd, "fixture must not be foreground");
+            }
+            Self { hwnd, keeper }
+        }
+
+        fn id(&self) -> isize {
+            self.hwnd.0 as isize
+        }
+
+        fn original_exstyle(&self) -> isize {
+            use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWL_EXSTYLE};
+            unsafe { GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) }
+        }
+    }
+
+    impl Drop for LeaseFixture {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.hwnd);
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.keeper);
+            }
+        }
+    }
+
+    fn hidden_exstyle_bits() -> isize {
+        use windows::Win32::UI::WindowsAndMessaging::{WS_EX_LAYERED, WS_EX_TRANSPARENT};
+        (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize
+    }
+
+    #[test]
+    fn lease_health_classification_is_explicit_and_fail_safe() {
+        let healthy = LeaseProbe {
+            window_alive: true,
+            same_process: true,
+            foreground: false,
+            guard_available: true,
+            placement_ok: true,
+            iconic: false,
+            hidden_style: true,
+            alpha_zero: true,
+            normal_rect_matches: true,
+        };
+        assert_eq!(classify_lease_probe(healthy), LeaseHealth::Healthy);
+        assert_eq!(LeaseHealth::Healthy.action(), LeaseAction::Keep);
+
+        let with = |f: fn(&mut LeaseProbe)| {
+            let mut probe = healthy;
+            f(&mut probe);
+            classify_lease_probe(probe)
+        };
+        // Only a confirmed foreground takeover may forget without minimizing.
+        let takeover = with(|p| p.foreground = true);
+        assert_eq!(takeover, LeaseHealth::UserTakeover);
+        assert_eq!(takeover.action(), LeaseAction::ForgetOnly);
+
+        // Gone/reused targets drop the record without touching the window.
+        for probe in [
+            with(|p| p.window_alive = false),
+            with(|p| p.same_process = false),
+        ] {
+            assert!(matches!(
+                probe,
+                LeaseHealth::WindowGone | LeaseHealth::ProcessReplaced
+            ));
+            assert_eq!(probe.action(), LeaseAction::Drop);
+        }
+        assert_eq!(LeaseHealth::NoLease.action(), LeaseAction::Drop);
+
+        // Every other failure must try restoring the original minimized state.
+        for health in [
+            with(|p| p.guard_available = false),
+            with(|p| p.placement_ok = false),
+            with(|p| p.iconic = true),
+            with(|p| p.hidden_style = false),
+            with(|p| p.alpha_zero = false),
+            with(|p| p.normal_rect_matches = false),
+        ] {
+            assert_eq!(health.action(), LeaseAction::Restore, "{health:?}");
+        }
+        assert_eq!(
+            with(|p| p.guard_available = false),
+            LeaseHealth::GuardUnavailable
+        );
+        assert_eq!(with(|p| p.iconic = true), LeaseHealth::HiddenStateLost);
+        assert_eq!(
+            with(|p| p.normal_rect_matches = false),
+            LeaseHealth::NormalRectChanged
+        );
+    }
+
+    #[test]
+    fn begin_fails_closed_when_no_guard_backed_store_is_ready() {
+        let _serial = lock_lease_tests();
+        crate::preview_lease::uninstall_for_test();
+        let fixture = LeaseFixture::new("macdesk no-guard lease fixture");
+        let id = fixture.id();
+        let original_exstyle = fixture.original_exstyle();
+        assert!(!begin_offscreen_preview(id, std::process::id()));
+        assert!(unsafe { IsIconic(fixture.hwnd).as_bool() }, "window must stay minimized");
+        assert_eq!(fixture.original_exstyle(), original_exstyle);
+        assert!(!offscreen_preview_active(id));
+    }
+
+    #[test]
+    fn lease_begin_publishes_shared_slot_and_owner_restore_clears_it() {
+        let _serial = lock_lease_tests();
+        ensure_test_store();
+        let fixture = LeaseFixture::new("macdesk lease restore fixture");
+        let id = fixture.id();
+        let original_exstyle = fixture.original_exstyle();
+        assert_eq!(original_exstyle & hidden_exstyle_bits(), 0);
+        assert!(begin_offscreen_preview(id, std::process::id()));
+        assert!(offscreen_preview_active(id));
+        assert_eq!(offscreen_preview_health(id), LeaseHealth::Healthy);
+        assert!(!unsafe { IsIconic(fixture.hwnd).as_bool() });
+        assert_eq!(
+            fixture.original_exstyle() & hidden_exstyle_bits(),
+            hidden_exstyle_bits()
+        );
+        crate::preview_lease::with_store_for_test(|store| {
+            let active: Vec<_> = store.active_slots().collect();
+            assert_eq!(active.len(), 1);
+            assert_eq!(active[0].1.hwnd, id as usize as u64);
+            assert_eq!(active[0].1.pid, std::process::id());
+        })
+        .expect("shared store installed");
+
+        assert!(settle_offscreen_preview(id));
+        assert!(unsafe { IsIconic(fixture.hwnd).as_bool() }, "owner stop must minimize");
+        assert_eq!(fixture.original_exstyle(), original_exstyle);
+        assert!(!offscreen_preview_active(id));
+        assert_eq!(offscreen_preview_health(id), LeaseHealth::NoLease);
+        crate::preview_lease::with_store_for_test(|store| {
+            assert_eq!(store.active_slots().count(), 0);
+        })
+        .expect("shared store installed");
+
+        // Repeated restore is idempotent and does not touch anything without a lease.
+        assert!(restore_offscreen_preview(id));
+        assert!(restore_offscreen_preview(id));
+    }
+
+    #[test]
+    fn crash_recovery_after_local_mirror_loss_uses_shared_table() {
+        let _serial = lock_lease_tests();
+        ensure_test_store();
+        let fixture = LeaseFixture::new("macdesk crash recovery fixture");
+        let id = fixture.id();
+        let original_exstyle = fixture.original_exstyle();
+        assert!(begin_offscreen_preview(id, std::process::id()));
+        assert!(drop_local_mirror_without_restoring(id));
+        assert!(!offscreen_preview_active(id));
+        assert!(!unsafe { IsIconic(fixture.hwnd).as_bool() });
+
+        crate::preview_lease::with_store_for_test(|store| {
+            let lease = store.active_slots().next().expect("shared lease survives local loss");
+            assert_eq!(lease.1.hwnd, id as usize as u64);
+            assert_eq!(
+                macdesk_preview_lease::recovery::drain_preview_leases(
+                    store,
+                    Duration::from_millis(500)
+                ),
+                1
+            );
+            assert_eq!(store.active_slots().count(), 0);
+        })
+        .expect("shared store installed");
+        assert!(unsafe { IsIconic(fixture.hwnd).as_bool() }, "guard routine must minimize");
+        assert_eq!(fixture.original_exstyle(), original_exstyle);
+    }
+
+    #[test]
+    fn confirmed_takeover_forget_clears_only_style_and_not_minimized() {
+        let _serial = lock_lease_tests();
+        ensure_test_store();
+        let fixture = LeaseFixture::new("macdesk forget fixture");
+        let id = fixture.id();
+        let original_exstyle = fixture.original_exstyle();
+        assert!(begin_offscreen_preview(id, std::process::id()));
+        let entry = lease_entry(id).expect("lease entry");
+        let _op = lock_lease_op();
+        assert!(unsafe { forget_only_locked(id, &entry) });
+        assert!(
+            !unsafe { IsIconic(fixture.hwnd).as_bool() },
+            "user takeover must not yank the window back to minimized"
+        );
+        assert_eq!(fixture.original_exstyle(), original_exstyle);
+        assert!(!offscreen_preview_active(id));
+    }
+
+    #[test]
+    fn forget_without_foreground_takeover_falls_back_to_restore() {
+        let _serial = lock_lease_tests();
+        ensure_test_store();
+        let fixture = LeaseFixture::new("macdesk non-takeover forget fixture");
+        let id = fixture.id();
+        if crate::windows::is_window_foreground(id) {
+            return;
+        }
+        let original_exstyle = fixture.original_exstyle();
+        assert!(begin_offscreen_preview(id, std::process::id()));
+        assert!(forget_offscreen_preview(id));
+        assert!(
+            unsafe { IsIconic(fixture.hwnd).as_bool() },
+            "forget without confirmed takeover must restore minimized"
+        );
+        assert_eq!(fixture.original_exstyle(), original_exstyle);
+        assert!(!offscreen_preview_active(id));
     }
 }

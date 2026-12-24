@@ -3,6 +3,7 @@ resolver = "2"
 exclude = ["crates/macdesk-trayhook"]
 members = [
     "crates/macdesk-core",
+    "crates/macdesk-preview-lease",
     "crates/macdesk-win32",
     "crates/macdesk-gfx",
     "crates/macdesk-guard",
