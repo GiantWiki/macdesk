@@ -2351,9 +2351,10 @@ pub(crate) fn focus_live_app_window(
         }
     }
     // Chrome/Edge can end up with a tiny normal window (e.g. inherited 645x88 from a
-    // previously off-screen window). Repair every undersized visible browser window of
-    // this process so the Dock click lands on a usable window instead of a toolbar strip.
-    let _ = repair_undersized_browser_windows(pid);
+    // previously off-screen window) showing only browser chrome and no web content
+    // (BUGS.md #92/#93). Repair only the window that is actually being activated, and only
+    // on missing-content evidence; user-resized and app-mode windows keep their geometry.
+    let _ = repair_broken_browser_window(hwnd_id, pid, monitor);
     let _ = unsafe { AllowSetForegroundWindow(pid) };
     let ok = focus_window_inner(hwnd_id, false);
     if !is_live_app_window(hwnd_id, pid) {
@@ -2379,68 +2380,271 @@ fn browser_exe_path(path: &str) -> bool {
     .any(|name| exe.ends_with(name))
 }
 
-fn browser_window_needs_repair(width: i32, height: i32) -> bool {
-    width < 480 || height < 300
+// Browser-window repair thresholds and targets are DPI-independent logical pixels (DIP,
+// 1/96 inch). MacDesk runs as Per-Monitor DPI v2 (see macdesk-app main), so `GetWindowRect`
+// and monitor rectangles are physical pixels; they are converted to DIP with the effective
+// DPI of the window's monitor before comparing. The original repair was validated only on a
+// single 4K display, so non-100% scaling, low-resolution and mixed-DPI layouts were not
+// exercised then.
+const BROWSER_REPAIR_TARGET_WIDTH_DIP: f32 = 1100.0;
+const BROWSER_REPAIR_TARGET_HEIGHT_DIP: f32 = 760.0;
+/// Outer rectangles below this logical size are probed for missing web content. The range
+/// deliberately includes legitimately small windows; the content probe makes the decision.
+const BROWSER_CANDIDATE_WIDTH_DIP: f32 = 480.0;
+const BROWSER_CANDIDATE_HEIGHT_DIP: f32 = 300.0;
+/// A visible Chromium render-widget child shorter than this has no usable web content.
+const BROWSER_MIN_CONTENT_HEIGHT_DIP: f32 = 48.0;
+/// Without content-probe evidence, only repair unmistakably unusable strips.
+const BROWSER_FALLBACK_WIDTH_DIP: f32 = 220.0;
+const BROWSER_FALLBACK_HEIGHT_DIP: f32 = 140.0;
+
+fn px_to_dip(px: i32, dpi: u32) -> f32 {
+    px as f32 * 96.0 / dpi.max(1) as f32
 }
 
-/// Repairs visible, non-minimized, non-tool Chromium browser windows whose window
-/// rectangle is too small to show web content (e.g. Chrome's 645x88 strip inherited
-/// from a lost off-screen window). Returns the number of repaired windows.
-pub fn repair_undersized_browser_windows(pid: u32) -> usize {
-    if !browser_exe_path(&query_exe_path(pid)) {
-        return 0;
+fn dip_to_px(dip: f32, dpi: u32) -> i32 {
+    (dip * dpi.max(1) as f32 / 96.0).round() as i32
+}
+
+/// Physical-pixel measurements of one browser window plus its monitor DPI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BrowserWindowMetrics {
+    outer_width_px: i32,
+    outer_height_px: i32,
+    /// Height in physical pixels of the tallest visible Chromium render-widget child.
+    /// `None` means the probe could not run (no recognizable render-widget child).
+    render_content_height_px: Option<i32>,
+    dpi: u32,
+}
+
+/// True only when a Chromium-family browser window has collapsed to browser chrome with no
+/// usable web content. Outer size alone never condemns a window: normal user-resized windows
+/// (e.g. 1000x280 or 400x700 DIP) and app-mode/PWA windows have a tall render widget and are
+/// left untouched. When the content probe is unavailable, only an unmistakable strip is
+/// repaired; merely small or uncertain windows are not touched.
+fn browser_window_needs_repair(metrics: BrowserWindowMetrics) -> bool {
+    let outer_w_dip = px_to_dip(metrics.outer_width_px.max(0), metrics.dpi);
+    let outer_h_dip = px_to_dip(metrics.outer_height_px.max(0), metrics.dpi);
+    let candidate =
+        outer_w_dip < BROWSER_CANDIDATE_WIDTH_DIP || outer_h_dip < BROWSER_CANDIDATE_HEIGHT_DIP;
+    if !candidate {
+        return false;
     }
-    let snap = scan_desktop_windows(&Default::default(), 0, 0);
-    let mut repaired = 0;
-    for window in snap.windows.iter().filter(|w| w.pid == pid) {
-        if window.minimized || window.maximized || window.hwnd == 0 {
-            continue;
+    match metrics.render_content_height_px {
+        Some(content_px) => {
+            px_to_dip(content_px.max(0), metrics.dpi) < BROWSER_MIN_CONTENT_HEIGHT_DIP
         }
-        let hwnd = hwnd_from_isize(window.hwnd);
+        None => {
+            outer_w_dip < BROWSER_FALLBACK_WIDTH_DIP || outer_h_dip < BROWSER_FALLBACK_HEIGHT_DIP
+        }
+    }
+}
+
+/// Physical repair rectangle `(left, top, width, height)` for a collapsed browser window.
+/// The 1100x760 DIP target is converted with the monitor DPI and capped to the work area;
+/// the current outer size is never reduced. An origin already on the work area is kept
+/// (clamped so the enlarged window remains inside it); otherwise the window is centered
+/// within the work area.
+fn browser_repair_target_rect(
+    work: ScreenRect,
+    dpi: u32,
+    current_left: i32,
+    current_top: i32,
+    current_width: i32,
+    current_height: i32,
+) -> (i32, i32, i32, i32) {
+    let work_w = work.width().max(1);
+    let work_h = work.height().max(1);
+    let desired_w = dip_to_px(BROWSER_REPAIR_TARGET_WIDTH_DIP, dpi).max(1);
+    let desired_h = dip_to_px(BROWSER_REPAIR_TARGET_HEIGHT_DIP, dpi).max(1);
+    let width = current_width.max(desired_w).clamp(1, work_w);
+    let height = current_height.max(desired_h).clamp(1, work_h);
+    let origin_on_work = current_left >= work.left
+        && current_left < work.right
+        && current_top >= work.top
+        && current_top < work.bottom;
+    let left = if origin_on_work {
+        current_left.clamp(work.left, work.right - width)
+    } else {
+        work.left + (work_w - width) / 2
+    };
+    let top = if origin_on_work {
+        current_top.clamp(work.top, work.bottom - height)
+    } else {
+        work.top + (work_h - height) / 2
+    };
+    (left, top, width, height)
+}
+
+/// Height in physical pixels of the tallest visible Chromium render-widget child, if any.
+/// RenderWidgetHost children are the real web-content surface; the tab strip, toolbar and
+/// other browser UI are sibling child windows, so their height is not mistaken for content.
+/// Returns `None` when no recognizable render-widget class exists (probe unavailable).
+fn chromium_render_widget_height_px(hwnd: HWND) -> Option<i32> {
+    struct Ctx {
+        found: bool,
+        measured: bool,
+        tallest_visible_px: i32,
+    }
+    unsafe extern "system" fn enum_child(child: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
+        let class = get_window_class(child).to_ascii_lowercase();
+        if !class.contains("renderwidgethost") {
+            return BOOL(1);
+        }
         unsafe {
-            if !IsWindow(Some(hwnd)).as_bool()
-                || !IsWindowVisible(hwnd).as_bool()
-                || IsIconic(hwnd).as_bool()
-                || IsZoomed(hwnd).as_bool()
-            {
-                continue;
-            }
-            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-            if ex & (WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) != 0 {
-                continue;
-            }
+            ctx.found = true;
             let mut rc = RECT::default();
-            if GetWindowRect(hwnd, &mut rc).is_err() {
-                continue;
-            }
-            let width = rc.right - rc.left;
-            let height = rc.bottom - rc.top;
-            if !browser_window_needs_repair(width, height) {
-                continue;
-            }
-            let work = window_monitor_work_area(window.hwnd);
-            let work_w = work.width().max(1);
-            let work_h = work.height().max(1);
-            let target_w = work_w.min(1100).max(1);
-            let target_h = work_h.min(760).max(1);
-            let left = work.left + (work_w - target_w) / 2;
-            let top = work.top + (work_h - target_h) / 2;
-            if SetWindowPos(
-                hwnd,
-                None,
-                left,
-                top,
-                target_w,
-                target_h,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            )
-            .is_ok()
-            {
-                repaired += 1;
+            if GetWindowRect(child, &mut rc).is_ok() {
+                ctx.measured = true;
+                // A hidden render widget paints no content even if it keeps a stale rect.
+                let height = if IsWindowVisible(child).as_bool() {
+                    (rc.bottom - rc.top).max(0)
+                } else {
+                    0
+                };
+                ctx.tallest_visible_px = ctx.tallest_visible_px.max(height);
             }
         }
+        BOOL(1)
     }
-    repaired
+    let mut ctx = Ctx {
+        found: false,
+        measured: false,
+        tallest_visible_px: 0,
+    };
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(hwnd),
+            Some(enum_child),
+            LPARAM(&mut ctx as *mut Ctx as isize),
+        );
+    }
+    (ctx.found && ctx.measured).then_some(ctx.tallest_visible_px)
+}
+
+/// Undocked Chromium DevTools are ordinary top-level windows; skip them by their title.
+/// A localized title not listed here is still protected by the content probe because
+/// DevTools renders real content of its own.
+fn browser_window_title_is_devtools(title: &str) -> bool {
+    let lower = title.to_ascii_lowercase();
+    lower.contains("devtools")
+        || lower.contains("developer tools")
+        || title.contains("开发者工具")
+        || title.contains("開發者工具")
+        || title.contains("開発者ツール")
+}
+
+/// Work area and effective DPI for the monitor a repair should target: the pinned target
+/// monitor when `focus_live_app_window` has one, otherwise the window's current monitor.
+fn repair_monitor_geometry(hwnd: HWND, monitor_hint: Option<ScreenRect>) -> (ScreenRect, u32) {
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+
+    let hmon = monitor_hint
+        .and_then(monitor_handle)
+        .unwrap_or_else(|| unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) });
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let work = if unsafe { GetMonitorInfoW(hmon, &mut info) }.as_bool() {
+        let r = info.rcWork;
+        ScreenRect {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        }
+    } else {
+        window_monitor_work_area(hwnd_to_isize(hwnd))
+    };
+    let mut dpi_x = 0u32;
+    let mut dpi_y = 0u32;
+    let mut dpi =
+        if unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_ok() {
+            dpi_x
+        } else {
+            0
+        };
+    if dpi == 0 {
+        dpi = unsafe { GetDpiForWindow(hwnd) };
+    }
+    (work, if dpi == 0 { 96 } else { dpi })
+}
+
+/// Repairs one specific Chromium-family top-level window in place when it is a collapsed
+/// strip with no usable web content. Returns true only when `SetWindowPos` resized it.
+fn repair_broken_browser_hwnd(hwnd: HWND, monitor_hint: Option<ScreenRect>) -> bool {
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() || is_cloaked(hwnd) {
+            return false;
+        }
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        // Skip tool/topmost helper windows, child windows and popups (WS_POPUP), plus owned
+        // windows (page popups and auxiliary frames); none of them is the browser frame.
+        if style & (WS_CHILD.0 | WS_POPUP.0) != 0
+            || ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) != 0
+        {
+            return false;
+        }
+        if GetWindow(hwnd, GW_OWNER)
+            .map(|owner| !owner.0.is_null())
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        if browser_window_title_is_devtools(&get_window_title(hwnd)) {
+            return false;
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err() {
+            return false;
+        }
+        let outer_width_px = rc.right - rc.left;
+        let outer_height_px = rc.bottom - rc.top;
+        let (work, dpi) = repair_monitor_geometry(hwnd, monitor_hint);
+        let metrics = BrowserWindowMetrics {
+            outer_width_px,
+            outer_height_px,
+            render_content_height_px: chromium_render_widget_height_px(hwnd),
+            dpi,
+        };
+        if !browser_window_needs_repair(metrics) {
+            return false;
+        }
+        let (left, top, width, height) =
+            browser_repair_target_rect(work, dpi, rc.left, rc.top, outer_width_px, outer_height_px);
+        SetWindowPos(
+            hwnd,
+            None,
+            left,
+            top,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+        .is_ok()
+    }
+}
+
+/// Repairs only the browser window the user is activating, never every window of the
+/// process. Non-Chromium processes and foreign windows are ignored.
+fn repair_broken_browser_window(
+    hwnd_id: isize,
+    pid: u32,
+    monitor_hint: Option<ScreenRect>,
+) -> bool {
+    if !browser_exe_path(&query_exe_path(pid)) {
+        return false;
+    }
+    if window_process_id(hwnd_id) != pid {
+        return false;
+    }
+    repair_broken_browser_hwnd(hwnd_from_isize(hwnd_id), monitor_hint)
 }
 
 /// The activation itself, shared by `focus_window` and `focus_window_serial`.
@@ -5369,14 +5573,347 @@ mod tests {
     }
 
     #[test]
-    fn undersized_browser_strip_is_repaired_but_normal_window_is_not() {
-        assert!(browser_window_needs_repair(645, 88));
-        assert!(browser_window_needs_repair(320, 700));
-        assert!(!browser_window_needs_repair(1100, 760));
-        assert!(!browser_window_needs_repair(480, 300));
-        assert!(browser_exe_path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
-        assert!(browser_exe_path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"));
+    fn browser_strip_detection_uses_content_evidence_not_outer_size_alone() {
+        let metrics = |w, h, content: Option<i32>| BrowserWindowMetrics {
+            outer_width_px: w,
+            outer_height_px: h,
+            render_content_height_px: content,
+            dpi: 96,
+        };
+        // Real BUGS.md #92/#93 corruption: outer 645x88 with the render widget gone/empty/
+        // hidden (0 px or only a sliver below the usable-content threshold).
+        assert!(browser_window_needs_repair(metrics(645, 88, Some(0))));
+        assert!(browser_window_needs_repair(metrics(645, 88, Some(24))));
+        // Probe unavailable: the unmistakable strip still hits the conservative fallback.
+        assert!(browser_window_needs_repair(metrics(645, 88, None)));
+
+        // User-resized normal windows keep their size whether the probe runs or not.
+        assert!(!browser_window_needs_repair(metrics(1000, 280, Some(200))));
+        assert!(!browser_window_needs_repair(metrics(1000, 280, None)));
+        assert!(!browser_window_needs_repair(metrics(400, 700, Some(620))));
+        assert!(!browser_window_needs_repair(metrics(400, 700, None)));
+        assert!(!browser_window_needs_repair(metrics(1100, 760, Some(680))));
+        assert!(!browser_window_needs_repair(metrics(480, 300, Some(240))));
+
+        // App-mode / PWA windows have no toolbar but render real content; they pass the
+        // content probe even when narrow or short enough to enter the candidate range.
+        assert!(!browser_window_needs_repair(metrics(320, 480, Some(440))));
+        assert!(!browser_window_needs_repair(metrics(360, 200, Some(160))));
+        assert!(!browser_window_needs_repair(metrics(430, 160, Some(90))));
+
+        // Merely small with no probe evidence is uncertain: leave the window alone.
+        assert!(!browser_window_needs_repair(metrics(500, 160, None)));
+        assert!(!browser_window_needs_repair(metrics(300, 400, None)));
+    }
+
+    #[test]
+    fn browser_repair_geometry_is_logical_and_scales_with_dpi() {
+        // The original repair was validated on one 4K display only, so low-resolution,
+        // non-100% scaling and mixed-DPI layouts were not exercised. Cover 100%, 125%,
+        // 150% and 200% explicitly, including a 4K-200% vs 1080p-100% comparison.
+        assert_eq!(dip_to_px(1100.0, 96), 1100);
+        assert_eq!(dip_to_px(760.0, 96), 760);
+        assert_eq!(dip_to_px(1100.0, 120), 1375);
+        assert_eq!(dip_to_px(760.0, 120), 950);
+        assert_eq!(dip_to_px(1100.0, 144), 1650);
+        assert_eq!(dip_to_px(760.0, 144), 1140);
+        assert_eq!(dip_to_px(1100.0, 192), 2200);
+        assert_eq!(dip_to_px(760.0, 192), 1520);
+
+        for dpi in [96u32, 120, 144, 192] {
+            let strip = BrowserWindowMetrics {
+                outer_width_px: dip_to_px(645.0, dpi),
+                outer_height_px: dip_to_px(88.0, dpi),
+                render_content_height_px: Some(0),
+                dpi,
+            };
+            assert!(browser_window_needs_repair(strip), "strip at {dpi} DPI");
+            let normal = |w_dip: f32, h_dip: f32| BrowserWindowMetrics {
+                outer_width_px: dip_to_px(w_dip, dpi),
+                outer_height_px: dip_to_px(h_dip, dpi),
+                render_content_height_px: Some(dip_to_px(h_dip - 90.0, dpi)),
+                dpi,
+            };
+            assert!(
+                !browser_window_needs_repair(normal(1000.0, 280.0)),
+                "1000x280 DIP at {dpi} DPI"
+            );
+            assert!(
+                !browser_window_needs_repair(normal(400.0, 700.0)),
+                "400x700 DIP at {dpi} DPI"
+            );
+            assert!(
+                !browser_window_needs_repair(normal(320.0, 480.0)),
+                "PWA 320x480 DIP at {dpi} DPI"
+            );
+        }
+        // A physically inherited 645x88 strip stays detectable on a 200% monitor too.
+        assert!(browser_window_needs_repair(BrowserWindowMetrics {
+            outer_width_px: 645,
+            outer_height_px: 88,
+            render_content_height_px: Some(0),
+            dpi: 192,
+        }));
+
+        // On a 4K display at 200%, the old physical 1100x760 constant produced only
+        // 550x380 DIP. The logical target must become 2200x1520 physical there, while a
+        // 1080p display at 100% keeps 1100x760 physical (1100x760 DIP).
+        let uhd_200_work = ScreenRect {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2100,
+        };
+        let (left, top, width, height) =
+            browser_repair_target_rect(uhd_200_work, 192, 128, 200, 1290, 176);
+        assert_eq!((width, height), (2200, 1520));
+        assert_eq!(
+            (left, top),
+            (128, 200),
+            "origin on the work area is preserved"
+        );
+
+        let fhd_100_work = ScreenRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        let (left, top, width, height) =
+            browser_repair_target_rect(fhd_100_work, 96, 128, 200, 645, 88);
+        assert_eq!((width, height), (1100, 760));
+        assert_eq!((left, top), (128, 200));
+
+        // Enlarging near an edge stays inside the work area instead of overflowing it.
+        let (left, top, width, height) =
+            browser_repair_target_rect(fhd_100_work, 96, 1800, 1000, 645, 88);
+        assert_eq!((width, height), (1100, 760));
+        assert_eq!((left + width, top + height), (1920, 1032));
+
+        // 150% on 1080p: 1650x1140 physical would overflow the work-area height; cap it.
+        let (_, _, width, height) =
+            browser_repair_target_rect(fhd_100_work, 144, 100, 100, 645, 88);
+        assert_eq!((width, height), (1650, 1032));
+
+        // A wider-than-target broken strip is not narrowed just to fit the default target.
+        let (_, _, width, height) =
+            browser_repair_target_rect(fhd_100_work, 96, 100, 100, 1500, 88);
+        assert_eq!((width, height), (1500, 760));
+
+        // An origin that is not on the work area (lost window) is centered inside it.
+        let second_work = ScreenRect {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1040,
+        };
+        let (left, top, width, height) =
+            browser_repair_target_rect(second_work, 96, -21333, -21333, 645, 88);
+        assert_eq!((width, height), (1100, 760));
+        assert_eq!((left, top), (1920 + (1920 - 1100) / 2, (1040 - 760) / 2));
+    }
+
+    #[test]
+    fn broken_strip_target_window_is_repaired_and_normal_small_windows_are_not() {
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
+
+        let _test = RESTORE_TEST.lock();
+        // Match the app's Per-Monitor v2 context so GetWindowRect/GetDpiForWindow report
+        // physical pixels on this host regardless of its scaling.
+        let previous_ctx =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let class = to_wide("STATIC");
+        let make_ex =
+            |ex_style: WINDOW_EX_STYLE, title: &str, x: i32, y: i32, w: i32, h: i32| -> HWND {
+                let title = to_wide(title);
+                unsafe {
+                    CreateWindowExW(
+                        ex_style,
+                        PCWSTR(class.as_ptr()),
+                        PCWSTR(title.as_ptr()),
+                        WS_OVERLAPPEDWINDOW,
+                        x,
+                        y,
+                        w,
+                        h,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap()
+                }
+            };
+        let make = |title: &str, x: i32, y: i32, w: i32, h: i32| -> HWND {
+            make_ex(WINDOW_EX_STYLE(0), title, x, y, w, h)
+        };
+        unsafe {
+            let strip = make("macdesk strip repair fixture", 200, 160, 645, 88);
+            let _ = ShowWindow(strip, SW_SHOWNOACTIVATE);
+            assert!(
+                !repair_broken_browser_window(hwnd_to_isize(strip), std::process::id(), None),
+                "non-browser processes must never have windows repaired"
+            );
+            let (work, dpi) = repair_monitor_geometry(strip, None);
+            let expected_w = dip_to_px(1100.0, dpi).clamp(1, work.width().max(1));
+            let expected_h = dip_to_px(760.0, dpi).clamp(1, work.height().max(1));
+            assert!(
+                repair_broken_browser_hwnd(strip, None),
+                "645x88 strip with no render widget must be repaired (dpi {dpi})"
+            );
+            let mut repaired = RECT::default();
+            assert!(GetWindowRect(strip, &mut repaired).is_ok());
+            assert_eq!(repaired.right - repaired.left, expected_w);
+            assert_eq!(repaired.bottom - repaired.top, expected_h);
+            assert!(
+                repaired.left >= work.left
+                    && repaired.right <= work.right
+                    && repaired.top >= work.top
+                    && repaired.bottom <= work.bottom,
+                "repaired rect must stay inside the work area"
+            );
+            // Once repaired the outer size is no longer a candidate, so a second focus no-ops.
+            assert!(!repair_broken_browser_hwnd(strip, None));
+            let _ = DestroyWindow(strip);
+
+            // Normal fixtures are sized in DIP for this monitor too, so the assertion
+            // keeps testing the DIP thresholds on 125%/150%/200% hosts.
+            for (w_dip, h_dip) in [(1000.0f32, 280.0f32), (400.0, 700.0)] {
+                let w = dip_to_px(w_dip, dpi);
+                let h = dip_to_px(h_dip, dpi);
+                let normal = make("macdesk normal size fixture", 180, 180, w, h);
+                let _ = ShowWindow(normal, SW_SHOWNOACTIVATE);
+                let mut before = RECT::default();
+                assert!(GetWindowRect(normal, &mut before).is_ok());
+                assert!(
+                    !repair_broken_browser_hwnd(normal, None),
+                    "normal {w_dip}x{h_dip} DIP ({w}x{h} px at {dpi} DPI) must not be repaired"
+                );
+                let mut after = RECT::default();
+                assert!(GetWindowRect(normal, &mut after).is_ok());
+                assert_eq!(
+                    (before.left, before.top, before.right, before.bottom),
+                    (after.left, after.top, after.right, after.bottom)
+                );
+                let _ = DestroyWindow(normal);
+            }
+
+            // Render-widget probe path on real child windows: a candidate-sized window with a
+            // visible render child tall enough for content is kept, while a zero-height
+            // render child marks the collapsed 645x88 strip as broken.
+            let render_class = to_wide("Chrome_RenderWidgetHostHWND");
+            let module = GetModuleHandleW(None).unwrap();
+            unsafe extern "system" fn fixture_proc(
+                hwnd: HWND,
+                msg: u32,
+                wp: WPARAM,
+                lp: LPARAM,
+            ) -> LRESULT {
+                unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            }
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(fixture_proc),
+                hInstance: HINSTANCE(module.0),
+                lpszClassName: PCWSTR(render_class.as_ptr()),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&wc), 0);
+            let make_with_content = |title: &str, w_dip: f32, h_dip: f32, content_dip: f32| {
+                let w = dip_to_px(w_dip, dpi);
+                let h = dip_to_px(h_dip, dpi);
+                let parent = make(title, 200, 160, w, h);
+                let _ = ShowWindow(parent, SW_SHOWNOACTIVATE);
+                let child = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    PCWSTR(render_class.as_ptr()),
+                    PCWSTR::null(),
+                    WS_CHILD | windows::Win32::UI::WindowsAndMessaging::WS_VISIBLE,
+                    0,
+                    0,
+                    w.max(1),
+                    dip_to_px(content_dip, dpi).max(0),
+                    Some(parent),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                (parent, child)
+            };
+
+            for (w_dip, h_dip, content_dip) in
+                [(430.0f32, 160.0f32, 90.0f32), (400.0, 250.0, 170.0)]
+            {
+                let (parent, child) =
+                    make_with_content("macdesk healthy content fixture", w_dip, h_dip, content_dip);
+                let mut before = RECT::default();
+                assert!(GetWindowRect(parent, &mut before).is_ok());
+                assert!(
+                    !repair_broken_browser_hwnd(parent, None),
+                    "visible render content ({content_dip} DIP) must protect a {w_dip}x{h_dip} DIP window"
+                );
+                let mut after = RECT::default();
+                assert!(GetWindowRect(parent, &mut after).is_ok());
+                assert_eq!(
+                    (before.left, before.top, before.right, before.bottom),
+                    (after.left, after.top, after.right, after.bottom)
+                );
+                let _ = DestroyWindow(child);
+                let _ = DestroyWindow(parent);
+            }
+
+            for content_dip in [0.0f32, 20.0] {
+                let (parent, child) =
+                    make_with_content("macdesk empty content fixture", 645.0, 88.0, content_dip);
+                assert!(
+                    repair_broken_browser_hwnd(parent, None),
+                    "645x88 DIP strip with only {content_dip} DIP render content must be repaired"
+                );
+                let mut repaired_content = RECT::default();
+                assert!(GetWindowRect(parent, &mut repaired_content).is_ok());
+                assert!(
+                    repaired_content.right - repaired_content.left
+                        >= dip_to_px(1100.0, dpi).min(work.width().max(1))
+                );
+                let _ = DestroyWindow(child);
+                let _ = DestroyWindow(parent);
+            }
+
+            let tool = make_ex(WS_EX_TOOLWINDOW, "macdesk tool fixture", 220, 180, 645, 88);
+            let _ = ShowWindow(tool, SW_SHOWNOACTIVATE);
+            assert!(
+                !repair_broken_browser_hwnd(tool, None),
+                "tool windows must be skipped"
+            );
+            let _ = DestroyWindow(tool);
+
+            let devtools = make("DevTools - macdesk fixture", 220, 180, 645, 88);
+            let _ = ShowWindow(devtools, SW_SHOWNOACTIVATE);
+            assert!(
+                !repair_broken_browser_hwnd(devtools, None),
+                "devtools windows must be skipped"
+            );
+            let _ = DestroyWindow(devtools);
+        }
+        unsafe {
+            let _ = SetThreadDpiAwarenessContext(previous_ctx);
+        }
+
+        assert!(browser_exe_path(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+        ));
+        assert!(browser_exe_path(
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+        ));
         assert!(!browser_exe_path(r"C:\Windows\System32\notepad.exe"));
+        assert!(browser_window_title_is_devtools(
+            "DevTools - localhost:3000"
+        ));
+        assert!(browser_window_title_is_devtools("开发者工具 - 示例"));
+        assert!(!browser_window_title_is_devtools("Homarr - Google Chrome"));
     }
 
     #[test]
