@@ -9,6 +9,11 @@
 //! - If `clean_exit_event` fires: parent exited gracefully -> guard exits immediately without touching anything.
 //! - If `parent_process_handle` signals first: parent crashed or was force-killed -> guard immediately restores
 //!   Windows Taskbar visibility, secondary taskbars, auto-hide state, and neutral display gamma ramp.
+//! - When spawned with `--lease-handle <raw>`: the inherited pagefile-backed preview lease
+//!   table is mapped and marked ready; hidden offscreen preview windows are restored both on
+//!   parent crash and (defense in depth) on clean exit before the guard returns.
+
+mod preview_lease;
 
 use std::env;
 use windows::core::PCWSTR;
@@ -18,8 +23,8 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::Threading::{
-    OpenEventW, OpenProcess, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
-    PROCESS_SYNCHRONIZE, SYNCHRONIZATION_SYNCHRONIZE,
+    GetCurrentProcessId, OpenEventW, OpenProcess, WaitForMultipleObjects, WaitForSingleObject,
+    INFINITE, PROCESS_SYNCHRONIZE, SYNCHRONIZATION_SYNCHRONIZE,
 };
 use windows::Win32::UI::ColorSystem::SetDeviceGammaRamp;
 use windows::Win32::UI::HiDpi::{
@@ -247,6 +252,7 @@ fn main() {
     let mut proc_handle_raw: usize = 0;
     let mut event_handle_raw: usize = 0;
     let mut gamma_event_raw: usize = 0;
+    let mut lease_handle_raw: usize = 0;
     let mut event_name = String::new();
     let mut restore_autohide: Option<bool> = None;
     let mut restore_gamma = false;
@@ -271,6 +277,10 @@ fn main() {
                 gamma_event_raw = args[i + 1].parse().unwrap_or(0);
                 i += 2;
             }
+            "--lease-handle" if i + 1 < args.len() => {
+                lease_handle_raw = args[i + 1].parse().unwrap_or(0);
+                i += 2;
+            }
             "--event" if i + 1 < args.len() => {
                 event_name = args[i + 1].clone();
                 i += 2;
@@ -291,7 +301,23 @@ fn main() {
         }
     }
 
+    // Map the inherited preview-lease table before signalling readiness. A missing/invalid
+    // handle is not fatal for the existing taskbar/gamma recovery, but MacDesk fails closed
+    // on preview leases until this guard has marked the table ready.
+    let mut lease_store = if lease_handle_raw != 0 {
+        let mapped = unsafe { preview_lease::MappedLeaseStore::from_inherited_handle(lease_handle_raw) };
+        if let Some(store) = &mapped {
+            store.mark_ready(unsafe { GetCurrentProcessId() });
+        }
+        mapped
+    } else {
+        None
+    };
+
     if restore_now {
+        if let Some(store) = lease_store.as_mut() {
+            store.drain();
+        }
         restore_taskbar(restore_autohide.or(Some(false)));
         if restore_gamma {
             restore_gamma_ramp();
@@ -309,6 +335,9 @@ fn main() {
                 Err(_) => {
                     // Parent already exited before legacy PID-mode guard attached.
                     // Only restore if clean event was NOT already missing from clean exit.
+                    if let Some(store) = lease_store.as_mut() {
+                        store.drain();
+                    }
                     restore_taskbar(restore_autohide);
                     if restore_gamma {
                         restore_gamma_ramp();
@@ -359,6 +388,12 @@ fn main() {
         };
 
         let _ = CloseHandle(proc_handle);
+
+        // Crash recovery and clean-exit defense in depth: any lease still active in the
+        // shared table is validated and restored before the guard exits.
+        if let Some(store) = lease_store.as_mut() {
+            store.drain();
+        }
 
         if should_restore {
             restore_taskbar(restore_autohide);

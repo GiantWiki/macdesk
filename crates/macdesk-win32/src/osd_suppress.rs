@@ -419,6 +419,7 @@ impl CrashGuardHandle {
                 None
             }
         };
+        let mut lease = crate::preview_lease::create_inheritable_store();
 
         let mut child = None;
         if let (Some(dp), Some(ev)) = (dup_parent, clean_event) {
@@ -438,10 +439,30 @@ impl CrashGuardHandle {
                         if let Some(gev) = gamma_event {
                             cmd.args(["--gamma-handle", &(gev.0 as usize).to_string()]);
                         }
+                        if let Some(mapping) = lease.as_ref() {
+                            cmd.args(["--lease-handle", &mapping.raw_handle().to_string()]);
+                        }
                         child = cmd.spawn().ok();
                     }
                 }
             }
+        }
+        // Handshake: the guard maps the shared lease table and marks it ready. Until then
+        // (or if the guard fails/exits) preview leases fail closed in `begin_offscreen_preview`.
+        match (child.as_mut(), lease.take()) {
+            (Some(ch), Some(mapping)) => {
+                let ready = mapping.wait_until_ready(
+                    std::time::Duration::from_millis(2500),
+                    || matches!(ch.try_wait(), Ok(None)),
+                );
+                if !ready {
+                    mapping.release();
+                } else {
+                    let _ = crate::preview_lease::activate_process_store(mapping, ch.id());
+                }
+            }
+            (_, Some(mapping)) => mapping.release(),
+            _ => {}
         }
 
         Self {
@@ -472,7 +493,9 @@ impl CrashGuardHandle {
                 let _ = SetEvent(ev);
                 // Reap guard quickly so macdesk-guard.exe is NEVER left lingering/locking the binary!
                 if let Some(mut ch) = self.child.take() {
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(450);
+                    // Let the guard drain any residual preview leases (its own drain budget
+                    // is 900 ms) before force-reaping it.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
                     let mut exited = false;
                     while std::time::Instant::now() < deadline {
                         if let Ok(Some(_)) = ch.try_wait() {

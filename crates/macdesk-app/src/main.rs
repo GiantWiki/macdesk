@@ -1033,6 +1033,16 @@ fn run() -> anyhow::Result<()> {
         .map(|o| o.taskbar_auto_hide)
         .unwrap_or(false);
     let mut guard = if is_test_run {
+        // Isolated smoke/benchmark runs intentionally skip `macdesk-guard.exe`. Give their
+        // opt-in preview smoke paths an explicit in-process lease table; production launches
+        // always use the real guard handshake (and fail closed if it is unavailable).
+        let installed = macdesk_win32::window_preview::install_test_lease_harness();
+        logger.info(
+            "preview",
+            format!(
+                "isolated test run: in-process preview lease harness installed={installed} (not crash-safe)"
+            ),
+        );
         None
     } else {
         Some(CrashGuardHandle::spawn(orig_autohide))
