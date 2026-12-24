@@ -75,10 +75,11 @@ impl MediaState {
 
     pub fn is_browser_source(&self) -> bool {
         let name = self.app_name.rsplit(['\\', '/']).next().unwrap_or_default();
-        ["msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "vivaldi.exe",
-            "opera.exe", "opera_gx.exe", "chromium.exe", "arc.exe", "zen.exe",
+        let stem = name.strip_suffix(".exe").or_else(|| name.strip_suffix(".EXE")).unwrap_or(name);
+        ["msedge", "chrome", "firefox", "brave", "vivaldi",
+            "opera", "opera_gx", "chromium", "arc", "zen",
             "Microsoft.MicrosoftEdge_8wekyb3d8bbwe!MicrosoftEdge"]
-            .iter().any(|browser| name.eq_ignore_ascii_case(browser))
+            .iter().any(|browser| stem.eq_ignore_ascii_case(browser) || name.eq_ignore_ascii_case(browser))
     }
 
     pub fn can_lookup_lyrics(&self) -> bool {
@@ -428,5 +429,32 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(bt.pin_key(), "sys:蓝牙设备");
+    }
+
+    #[test]
+    fn netease_web_track_is_eligible_for_synced_lyrics() {
+        let track = MediaState {
+            active: true,
+            playing: true,
+            kind: MediaKind::Music,
+            title: "原点 (Stasis)".into(),
+            artist: "TREEZY".into(),
+            app_name: "msedge.exe".into(),
+            dur_sec: 160.0,
+            ..MediaState::default()
+        };
+        assert!(track.is_browser_source());
+        assert!(track.can_lookup_lyrics());
+
+        let mut paused = track.clone();
+        paused.playing = false;
+        paused.app_name = "MSEdge".into();
+        assert!(paused.is_browser_source());
+        assert!(paused.can_lookup_lyrics());
+
+        let mut missing_duration = track.clone();
+        missing_duration.dur_sec = 0.0;
+        missing_duration.artist.clear();
+        assert!(!missing_duration.can_lookup_lyrics());
     }
 }

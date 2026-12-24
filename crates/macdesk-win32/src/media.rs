@@ -1,3 +1,4 @@
+use crate::browser_media::merge_media_with_browser_fallback;
 use macdesk_core::state::{MediaKind, MediaState};
 use macdesk_core::lyrics::Lyrics;
 use serde::Deserialize;
@@ -163,7 +164,7 @@ impl MediaWatcher {
         }
         let Some(watched) = sessions.first().and_then(|selected|
             self.sessions.iter_mut().find(|watched| &watched.session == selected)) else {
-            return MediaState::default();
+            return merge_media_with_browser_fallback(MediaState::default());
         };
 
         // Playback and seek events carry no new title or artist. Keep the last metadata
@@ -182,7 +183,8 @@ impl MediaWatcher {
             }
         }
         let empty = MediaMetadata::default();
-        read_session_state(&watched.session, watched.metadata.as_ref().unwrap_or(&empty))
+        let smtc = read_session_state(&watched.session, watched.metadata.as_ref().unwrap_or(&empty));
+        merge_media_with_browser_fallback(smtc)
     }
 }
 
@@ -297,19 +299,50 @@ pub fn seek_track(track: &(String, String, String), position: f64) -> Option<boo
     session.TryChangePlaybackPositionAsync(target.clamp(lo, hi)).ok()?.join().ok()
 }
 
+fn app_ids_match(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    let normalize = |value: &str| {
+        value
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(value)
+            .trim()
+            .trim_end_matches(".exe")
+            .to_ascii_lowercase()
+    };
+    let left = normalize(left);
+    let right = normalize(right);
+    !left.is_empty() && left == right
+}
+
 /// Run only on a cover worker. Never wait for a player on the event hub or UI thread.
 pub fn track_cover(track: &(String, String, String)) -> Option<Vec<u8>> {
     let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?.join().ok()?;
-    let sessions = available_sessions(&mgr);
-    let session = sessions.first()?;
-    if session.SourceAppUserModelId().ok()?.to_string() != track.0 { return None; }
-    let props = session.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
-    if props.Title().ok()?.to_string() != track.1
-        || props.Artist().map(|a| a.to_string()).unwrap_or_default() != track.2 {
-        return None;
+    for session in available_sessions(&mgr) {
+        let app_name = session.SourceAppUserModelId().ok().map(|id| id.to_string()).unwrap_or_default();
+        let props = match session.TryGetMediaPropertiesAsync().ok().and_then(|op| op.join().ok()) {
+            Some(props) => props,
+            None => continue,
+        };
+        let title = props.Title().ok().map(|s| s.to_string()).unwrap_or_default();
+        let artist = props.Artist().map(|a| a.to_string()).unwrap_or_default();
+        if title != track.1 || artist != track.2 {
+            continue;
+        }
+        if !track.0.is_empty() && !app_name.is_empty() && !app_ids_match(&app_name, &track.0) {
+            continue;
+        }
+        if let Ok(thumbnail) = props.Thumbnail() {
+            if let Ok(stream) = thumbnail.OpenReadAsync().and_then(|op| op.join()) {
+                if let Some(pixels) = decode_cover(stream) {
+                    return Some(pixels);
+                }
+            }
+        }
     }
-    let stream = props.Thumbnail().ok()?.OpenReadAsync().ok()?.join().ok()?;
-    decode_cover(stream)
+    None
 }
 
 fn decode_cover(stream: windows::Storage::Streams::IRandomAccessStreamWithContentType) -> Option<Vec<u8>> {
@@ -336,10 +369,14 @@ pub fn query_media_state() -> MediaState {
     let Ok(mgr) = op.join() else {
         return MediaState::default();
     };
-    available_sessions(&mgr).first().map(|session| {
-        let metadata = read_media_metadata(session).unwrap_or_default();
-        read_session_state(session, &metadata)
-    }).unwrap_or_default()
+    let smtc = available_sessions(&mgr)
+        .first()
+        .map(|session| {
+            let metadata = read_media_metadata(session).unwrap_or_default();
+            read_session_state(session, &metadata)
+        })
+        .unwrap_or_default();
+    merge_media_with_browser_fallback(smtc)
 }
 
 #[derive(Deserialize)]
@@ -495,7 +532,7 @@ fn lookup_netease(track: &MediaState) -> anyhow::Result<Option<Lyrics>> {
         value: song.id,
     }).collect();
     for id in ranked_recordings(track, recordings).into_iter().take(2) {
-        let url = format!("https://music.163.com/api/song/lyric?id={id}&lv=1");
+        let url = format!("https://music.163.com/api/song/lyric?id={id}&lv=-1&kv=-1&tv=-1");
         let response = crate::winhttp::http_get_text_timeout(&url, None, 3500)?;
         let result: NetEaseLyrics = serde_json::from_str(&response)?;
         if let Some(lyrics) = result.lrc.and_then(|lrc| Lyrics::parse(&lrc.lyric)) {
@@ -572,6 +609,36 @@ mod lyrics_tests {
     }
 
     #[test]
+    fn matches_netease_web_title_with_parenthetical_alias() {
+        let track = MediaState {
+            active: true,
+            kind: MediaKind::Music,
+            app_name: "msedge.exe".into(),
+            title: "原点 (Stasis)".into(),
+            artist: "TREEZY".into(),
+            dur_sec: 160.0,
+            ..MediaState::default()
+        };
+        assert!(track.can_lookup_lyrics());
+        let recordings = vec![
+            Recording {
+                title: "原点".into(),
+                artists: vec!["孙燕姿".into()],
+                duration: 248.0,
+                value: 1u64,
+            },
+            Recording {
+                title: "原点 (Stasis)".into(),
+                artists: vec!["TREEZY".into()],
+                duration: 160.0,
+                value: 3463419865u64,
+            },
+        ];
+        assert_eq!(ranked_recordings(&track, recordings), vec![3463419865]);
+        assert!(Lyrics::parse("").is_none());
+    }
+
+    #[test]
     #[ignore = "depends on live LRCLIB availability"]
     fn fetches_synced_lyrics_for_a_known_recording() {
         let track = MediaState {
@@ -599,6 +666,22 @@ mod lyrics_tests {
         };
         let lyrics = lookup_synced_lyrics(&track).unwrap().expect("known browser recording");
         assert!(lyrics.line_at(50.0).is_some());
+    }
+
+    #[test]
+    #[ignore = "depends on live NetEase Music availability"]
+    fn fetches_synced_lyrics_for_netease_web_stasis_track() {
+        let track = MediaState {
+            active: true,
+            kind: MediaKind::Music,
+            app_name: "msedge.exe".into(),
+            title: "原点 (Stasis)".into(),
+            artist: "TREEZY".into(),
+            dur_sec: 160.0,
+            ..MediaState::default()
+        };
+        let lyrics = lookup_synced_lyrics(&track).unwrap().expect("netease web recording");
+        assert!(lyrics.line_at(30.0).is_some());
     }
 
     #[test]

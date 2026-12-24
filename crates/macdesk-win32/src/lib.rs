@@ -1,6 +1,7 @@
 pub mod ai_relay;
 pub mod apps;
 pub mod audio;
+pub mod browser_media;
 pub mod brightness;
 pub mod drag_drop;
 pub mod dwm_thumb;
