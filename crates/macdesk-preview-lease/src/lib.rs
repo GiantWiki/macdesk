@@ -4,7 +4,9 @@
 //! handle to `macdesk-guard.exe`, and records every hidden-in-place preview lease in the
 //! table *before* it makes the target window transparent and on-screen. The parent dies:
 //! the guard (which already outlives it) validates each slot and restores the original
-//! minimized placement and extended style. Nothing is stored on disk.
+//! minimized placement and extended style. The parent also mirrors each live record to an
+//! atomically replaced file in its data directory, so if both processes die (or the guard
+//! never started) the next MacDesk launch can validate and restore still-matching windows.
 //!
 //! Writers publish a slot by writing the payload first and atomically setting
 //! `state = ACTIVE` last. Readers load `state` with acquire ordering and verify the magic
@@ -15,7 +17,9 @@
 
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU32, Ordering, fence};
+use serde::{Deserialize, Serialize};
 
+pub mod persist;
 pub mod recovery;
 
 pub const STORE_MAGIC: u32 = 0x4D44_5056;
@@ -30,14 +34,16 @@ pub const STORE_READY_NONE: u32 = 0;
 pub const STORE_READY_READY: u32 = 1;
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LeasePoint {
     pub x: i32,
     pub y: i32,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LeaseRect {
     pub left: i32,
     pub top: i32,
@@ -47,7 +53,8 @@ pub struct LeaseRect {
 
 /// Mirror of `WINDOWPLACEMENT` without a dependency on the `windows` crate in the data layout.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LeasePlacement {
     pub length: u32,
     pub flags: u32,
@@ -71,6 +78,17 @@ pub struct PreviewLeaseSlot {
     pub placement: LeasePlacement,
     pub original_exstyle: i64,
     pub checksum: u64,
+}
+
+/// The window-scoped part of a lease, shared by the in-memory slot and the on-disk copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaseRecord {
+    pub hwnd: u64,
+    pub pid: u32,
+    pub process_start_time: u64,
+    pub placement: LeasePlacement,
+    pub original_exstyle: i64,
 }
 
 #[repr(C)]
@@ -205,6 +223,16 @@ impl PreviewLeaseSlot {
 
     pub fn is_valid_snapshot(&self) -> bool {
         self.magic == SLOT_MAGIC && self.checksum == self.compute_checksum()
+    }
+
+    pub fn record(&self) -> LeaseRecord {
+        LeaseRecord {
+            hwnd: self.hwnd,
+            pid: self.pid,
+            process_start_time: self.process_start_time,
+            placement: self.placement,
+            original_exstyle: self.original_exstyle,
+        }
     }
 
     /// Atomically takes a validated snapshot of an active slot.

@@ -6,10 +6,12 @@
 //! installed, while the guard has not marked the table ready, or once the guard process
 //! has exited: the hidden-in-place restore must never run without a crash restorer.
 
+use macdesk_preview_lease::persist;
 use macdesk_preview_lease::recovery::process_start_time;
-use macdesk_preview_lease::{LeasePlacement, PreviewLeaseStore};
+use macdesk_preview_lease::{LeasePlacement, LeaseRecord, PreviewLeaseStore};
 use parking_lot::RwLock;
 use std::mem::size_of;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
@@ -28,6 +30,13 @@ use windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT;
 use windows::core::{BOOL, PCWSTR};
 
 static PROCESS_STORE: RwLock<Option<ProcessLeaseStore>> = RwLock::new(None);
+/// Data directory used for the durable lease mirror (`preview-leases.json`).
+static DATA_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+/// Startup sweep may retry a transient restore failure briefly. Keeping the record is safe:
+/// the next launch sees either our hidden signature and retries, or a repaired window and
+/// drops it untouched.
+const DURABLE_RECOVERY_BUDGET: Duration = Duration::from_millis(400);
 
 struct ProcessLeaseStore {
     mapping: HANDLE,
@@ -191,6 +200,12 @@ pub fn install_test_harness() -> bool {
     if PROCESS_STORE.read().is_some() {
         return true;
     }
+    if DATA_DIR.read().is_none() {
+        *DATA_DIR.write() = Some(
+            std::env::temp_dir()
+                .join(format!("macdesk-preview-lease-test-{}", std::process::id())),
+        );
+    }
     let Some(mapping) = create_mapping(false) else {
         return false;
     };
@@ -241,7 +256,35 @@ pub(crate) fn store_available() -> bool {
     guard.as_ref().is_some_and(ProcessLeaseStore::available)
 }
 
-/// Records a lease in the shared table *before* the caller mutates the window.
+/// Configures the data directory where every live lease is mirrored synchronously.
+pub(crate) fn set_data_dir(dir: &Path) {
+    *DATA_DIR.write() = Some(dir.to_path_buf());
+}
+
+pub(crate) fn data_dir() -> Option<PathBuf> {
+    DATA_DIR.read().clone()
+}
+
+/// Runs the next-launch cleanup for records left by a previous process.
+pub(crate) fn recover_persisted_previews() -> persist::RecoverySummary {
+    match data_dir() {
+        Some(dir) => persist::recover_persisted_leases(&dir, DURABLE_RECOVERY_BUDGET),
+        None => persist::RecoverySummary::default(),
+    }
+}
+
+fn clear_shared_slot(index: usize, hwnd_id: isize) {
+    let guard = PROCESS_STORE.read();
+    if let Some(state) = guard.as_ref() {
+        unsafe {
+            (*state.store).clear_slot_for_hwnd(index, hwnd_id as usize as u64);
+        }
+    }
+}
+
+/// Records a lease in the shared table and the durable data-directory mirror *before* the
+/// caller mutates the window. Returns `None` (fail closed) when either record cannot be
+/// written, so no window is made transparent without both a guard and an on-disk trail.
 pub(crate) fn publish_lease(
     hwnd_id: isize,
     pid: u32,
@@ -269,20 +312,33 @@ pub(crate) fn publish_lease(
     // Re-check after writing: if the guard disappeared in that window, clear the record
     // and refuse to mutate the target window unprotected.
     if !store_available() {
-        clear_lease(index, hwnd_id);
+        clear_shared_slot(index, hwnd_id);
+        return None;
+    }
+    let Some(dir) = data_dir() else {
+        clear_shared_slot(index, hwnd_id);
+        return None;
+    };
+    let record = LeaseRecord {
+        hwnd: hwnd_id as usize as u64,
+        pid,
+        process_start_time,
+        placement,
+        original_exstyle: original_exstyle as i64,
+    };
+    if persist::add_lease(&dir, record).is_err() {
+        clear_shared_slot(index, hwnd_id);
         return None;
     }
     Some(index)
 }
 
 /// Clears one shared slot only after a verified restore/forget (or when dropping a lease
-/// whose window no longer exists or was reused).
+/// whose window no longer exists or was reused), and removes its durable mirror.
 pub(crate) fn clear_lease(index: usize, hwnd_id: isize) {
-    let guard = PROCESS_STORE.read();
-    if let Some(state) = guard.as_ref() {
-        unsafe {
-            (*state.store).clear_slot_for_hwnd(index, hwnd_id as usize as u64);
-        }
+    clear_shared_slot(index, hwnd_id);
+    if let Some(dir) = data_dir() {
+        let _ = persist::remove_lease(&dir, hwnd_id as usize as u64);
     }
 }
 
@@ -292,6 +348,7 @@ pub(crate) fn uninstall_for_test() {
     if let Some(state) = guard.take() {
         drop(state);
     }
+    *DATA_DIR.write() = None;
 }
 
 #[cfg(test)]

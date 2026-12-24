@@ -9,6 +9,7 @@ use crate::icons::IconBitmap;
 use crate::util::hwnd_from_isize;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -1370,6 +1371,19 @@ pub fn install_test_lease_harness() -> bool {
     crate::preview_lease::install_test_harness()
 }
 
+/// Selects the MacDesk data directory used for the durable lease mirror. Must be called
+/// before the first preview lease is published.
+pub fn set_preview_lease_data_dir(path: &Path) {
+    crate::preview_lease::set_data_dir(path);
+}
+
+/// Startup sweep for leases left on disk by a previous MacDesk/guard lifetime (both killed
+/// together, power loss, or a guard that never started). Restores only windows whose
+/// identity, recorded placement and hidden signature still match; never touches others.
+pub fn recover_persisted_previews() -> macdesk_preview_lease::persist::RecoverySummary {
+    crate::preview_lease::recover_persisted_previews()
+}
+
 /// Chromium/Electron apps that keep rendering a composited surface while restored hidden.
 pub fn supports_live_minimized_preview(exe_path: &str) -> bool {
     let exe = exe_path.trim().to_ascii_lowercase();
@@ -2461,6 +2475,35 @@ mod tests {
         );
     }
 
+    static LEASE_DIR_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    /// Isolated data directory for one lease test (serialized by `LEASE_TEST_LOCK`).
+    struct LeaseDataDir(std::path::PathBuf);
+
+    impl LeaseDataDir {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "macdesk-preview-lease-test-{label}-{}-{}",
+                std::process::id(),
+                LEASE_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create test lease data dir");
+            crate::preview_lease::set_data_dir(&dir);
+            Self(dir)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for LeaseDataDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     struct LeaseFixture {
         hwnd: HWND,
         keeper: HWND,
@@ -2617,6 +2660,7 @@ mod tests {
     fn lease_begin_publishes_shared_slot_and_owner_restore_clears_it() {
         let _serial = lock_lease_tests();
         ensure_test_store();
+        let lease_dir = LeaseDataDir::new("owner-restore");
         let fixture = LeaseFixture::new("macdesk lease restore fixture");
         let id = fixture.id();
         let original_exstyle = fixture.original_exstyle();
@@ -2637,11 +2681,37 @@ mod tests {
         })
         .expect("shared store installed");
 
+        let lease_path = macdesk_preview_lease::persist::lease_file(lease_dir.path());
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&lease_path).expect(
+                "durable lease must be flushed to the data directory before restoring the window",
+            ))
+            .expect("valid persisted lease JSON");
+        assert_eq!(persisted["version"], 1);
+        let leases = persisted["leases"].as_array().expect("leases array");
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0]["hwnd"].as_u64(), Some(id as usize as u64));
+        assert_eq!(
+            leases[0]["pid"].as_u64(),
+            Some(std::process::id() as u64)
+        );
+        assert!(leases[0]["processStartTime"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(
+            leases[0]["originalExstyle"].as_i64(),
+            Some(original_exstyle as i64)
+        );
+        assert_eq!(leases[0]["placement"]["length"].as_u64(), Some(44));
+        assert!(leases[0]["placement"]["normalPosition"]["right"].is_i64());
+
         assert!(settle_offscreen_preview(id));
         assert!(unsafe { IsIconic(fixture.hwnd).as_bool() }, "owner stop must minimize");
         assert_eq!(fixture.original_exstyle(), original_exstyle);
         assert!(!offscreen_preview_active(id));
         assert_eq!(offscreen_preview_health(id), LeaseHealth::NoLease);
+        assert!(
+            !lease_path.exists(),
+            "verified owner restore must remove the durable lease"
+        );
         crate::preview_lease::with_store_for_test(|store| {
             assert_eq!(store.active_slots().count(), 0);
         })
@@ -2656,6 +2726,7 @@ mod tests {
     fn crash_recovery_after_local_mirror_loss_uses_shared_table() {
         let _serial = lock_lease_tests();
         ensure_test_store();
+        let lease_dir = LeaseDataDir::new("shared-table");
         let fixture = LeaseFixture::new("macdesk crash recovery fixture");
         let id = fixture.id();
         let original_exstyle = fixture.original_exstyle();
@@ -2679,12 +2750,63 @@ mod tests {
         .expect("shared store installed");
         assert!(unsafe { IsIconic(fixture.hwnd).as_bool() }, "guard routine must minimize");
         assert_eq!(fixture.original_exstyle(), original_exstyle);
+
+        // The guard restored from shared memory; the durable copy is now stale and the
+        // next launch sweep drops it without touching the already-repaired window.
+        let lease_path = macdesk_preview_lease::persist::lease_file(lease_dir.path());
+        assert!(lease_path.exists(), "guard-side drain does not own the disk mirror");
+        let summary = recover_persisted_previews();
+        assert_eq!(summary.restored, 0);
+        assert_eq!(summary.dropped, 1);
+        assert_eq!(summary.pending, 0);
+        assert!(!lease_path.exists(), "startup sweep removes the stale record");
+        assert!(unsafe { IsIconic(fixture.hwnd).as_bool() });
+        assert_eq!(fixture.original_exstyle(), original_exstyle);
+    }
+
+    #[test]
+    fn double_kill_recovery_sweeps_and_restores_hidden_window_from_disk() {
+        let _serial = lock_lease_tests();
+        ensure_test_store();
+        let lease_dir = LeaseDataDir::new("double-kill");
+        let fixture = LeaseFixture::new("macdesk double kill fixture");
+        let id = fixture.id();
+        let original_exstyle = fixture.original_exstyle();
+        assert!(begin_offscreen_preview(id, std::process::id()));
+        assert!(!unsafe { IsIconic(fixture.hwnd).as_bool() });
+
+        // Both MacDesk and the guard die: the local mirror disappears and shared memory
+        // is gone, but the window is still hidden on-screen and only the file remembers it.
+        assert!(drop_local_mirror_without_restoring(id));
+        crate::preview_lease::with_store_for_test(|store| {
+            for slot in store.slots.iter_mut() {
+                slot.clear_active();
+            }
+            assert_eq!(store.active_slots().count(), 0);
+        })
+        .expect("shared store installed");
+        let lease_path = macdesk_preview_lease::persist::lease_file(lease_dir.path());
+        assert!(lease_path.exists(), "the durable copy survives losing shared memory");
+        assert!(!unsafe { IsIconic(fixture.hwnd).as_bool() });
+
+        let summary = recover_persisted_previews();
+        assert_eq!(summary.restored, 1);
+        assert_eq!(summary.dropped, 0);
+        assert_eq!(summary.pending, 0);
+        assert!(
+            unsafe { IsIconic(fixture.hwnd).as_bool() },
+            "startup sweep must return the hidden window to minimized"
+        );
+        assert_eq!(fixture.original_exstyle(), original_exstyle);
+        assert!(!lease_path.exists(), "restored record is removed from disk");
+        assert!(!offscreen_preview_active(id));
     }
 
     #[test]
     fn confirmed_takeover_forget_clears_only_style_and_not_minimized() {
         let _serial = lock_lease_tests();
         ensure_test_store();
+        let lease_dir = LeaseDataDir::new("takeover");
         let fixture = LeaseFixture::new("macdesk forget fixture");
         let id = fixture.id();
         let original_exstyle = fixture.original_exstyle();
@@ -2698,12 +2820,17 @@ mod tests {
         );
         assert_eq!(fixture.original_exstyle(), original_exstyle);
         assert!(!offscreen_preview_active(id));
+        assert!(
+            !macdesk_preview_lease::persist::lease_file(lease_dir.path()).exists(),
+            "confirmed takeover forget must remove the durable lease"
+        );
     }
 
     #[test]
     fn forget_without_foreground_takeover_falls_back_to_restore() {
         let _serial = lock_lease_tests();
         ensure_test_store();
+        let lease_dir = LeaseDataDir::new("forget-fallback");
         let fixture = LeaseFixture::new("macdesk non-takeover forget fixture");
         let id = fixture.id();
         if crate::windows::is_window_foreground(id) {
@@ -2718,5 +2845,6 @@ mod tests {
         );
         assert_eq!(fixture.original_exstyle(), original_exstyle);
         assert!(!offscreen_preview_active(id));
+        assert!(!macdesk_preview_lease::persist::lease_file(lease_dir.path()).exists());
     }
 }

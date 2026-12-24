@@ -2,17 +2,19 @@
 //!
 //! These routines only run after the MacDesk parent is gone (or during its clean-exit
 //! drain). Every record is re-validated against the live target window before it is
-//! touched: same window, same process instance (PID + creation time), not foreground,
-//! normal placement unchanged, hidden layered style and alpha 0 still present. Records
-//! for destroyed/reused windows, foreign processes or user-taken-over windows are
-//! dropped without touching the window.
+//! touched: same window, same process instance (PID + creation time) and still carrying
+//! our hidden layered/transparent style (plus alpha 0 when it is on-screen). A hidden
+//! target that became foreground keeps its position and only loses our style; every other
+//! hidden target is returned to the recorded minimized placement, even if the app changed
+//! its normal rectangle meanwhile. Records for destroyed/reused windows or windows that
+//! no longer carry our hidden signature are dropped without touching the window.
 
-use crate::{PreviewLeaseSlot, PreviewLeaseStore, STORE_SLOT_COUNT};
+use crate::{LeaseRecord, PreviewLeaseStore, STORE_SLOT_COUNT};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
-    COLORREF, CloseHandle, ERROR_SUCCESS, FILETIME, GetLastError, HWND, RECT, SetLastError,
+    COLORREF, CloseHandle, ERROR_SUCCESS, FILETIME, GetLastError, HWND, SetLastError,
     WIN32_ERROR,
 };
 use windows::Win32::System::Threading::{
@@ -20,7 +22,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetForegroundWindow, GetLayeredWindowAttributes, GetWindowLongPtrW,
-    GetWindowPlacement, GetWindowThreadProcessId, IsIconic, IsWindow,
+    GetWindowThreadProcessId, IsIconic, IsWindow,
     LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SetWindowLongPtrW, SetWindowPlacement,
     WINDOWPLACEMENT, WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
@@ -50,10 +52,6 @@ pub fn process_start_time(pid: u32) -> Option<u64> {
     }
 }
 
-fn same_rect(a: RECT, b: RECT) -> bool {
-    a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
-}
-
 /// Restores `GWL_EXSTYLE` and verifies the read-back. `SetWindowLongPtrW` returns 0 both
 /// for "previous style was 0" and failure, so the documented last-error dance is needed.
 pub unsafe fn set_exstyle_verified(hwnd: HWND, original_exstyle: isize) -> bool {
@@ -80,7 +78,7 @@ unsafe fn wait_until_iconic(hwnd: HWND) -> bool {
     }
 }
 
-enum Attempt {
+pub(crate) enum Attempt {
     /// Restored and verified; the slot can be cleared.
     Done,
     /// Window or record is no longer ours; clear the slot without touching the window.
@@ -89,9 +87,30 @@ enum Attempt {
     Retry,
 }
 
-unsafe fn restore_attempt(lease: &PreviewLeaseSlot) -> Attempt {
+pub(crate) unsafe fn restore_attempt(lease: &LeaseRecord) -> Attempt {
+    if lease.hwnd == 0 {
+        return Attempt::Drop;
+    }
+    let hwnd = HWND(lease.hwnd as usize as *mut c_void);
+    let foreground = unsafe { IsWindow(Some(hwnd)).as_bool() && GetForegroundWindow() == hwnd };
+    unsafe { restore_attempt_with_foreground(lease, foreground) }
+}
+
+/// Applies the hidden-preview recovery semantics to a target. `foreground` is injected so
+/// both branches are deterministically testable; production passes the live comparison.
+///
+/// - Identity mismatch / destroyed window / no hidden signature: `Drop` untouched.
+/// - Hidden target that is foreground (the user just took it over): clear only our
+///   layered/transparent style; never move or minimize it.
+/// - Any other hidden target: restore the recorded original minimized placement and
+///   style, even if the app or user changed the normal rectangle meanwhile.
+unsafe fn restore_attempt_with_foreground(lease: &LeaseRecord, foreground: bool) -> Attempt {
     unsafe {
-        if lease.hwnd == 0 || lease.pid == 0 || lease.process_start_time == 0 {
+        if lease.hwnd == 0
+            || lease.pid == 0
+            || lease.process_start_time == 0
+            || lease.placement.length != size_of::<WINDOWPLACEMENT>() as u32
+        {
             return Attempt::Drop;
         }
         let hwnd = HWND(lease.hwnd as usize as *mut c_void);
@@ -100,7 +119,7 @@ unsafe fn restore_attempt(lease: &PreviewLeaseSlot) -> Attempt {
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 || pid != lease.pid || GetForegroundWindow() == hwnd {
+        if pid == 0 || pid != lease.pid {
             return Attempt::Drop;
         }
         match process_start_time(pid) {
@@ -108,22 +127,10 @@ unsafe fn restore_attempt(lease: &PreviewLeaseSlot) -> Attempt {
             _ => return Attempt::Drop,
         }
 
-        let original = lease.placement.to_window_placement();
-        let mut current = WINDOWPLACEMENT {
-            length: size_of::<WINDOWPLACEMENT>() as u32,
-            ..Default::default()
-        };
-        if GetWindowPlacement(hwnd, &mut current).is_err() {
-            return Attempt::Retry;
-        }
-        // The user or the app moved the restore rectangle: not the state we created.
-        if !same_rect(current.rcNormalPosition, original.rcNormalPosition) {
-            return Attempt::Drop;
-        }
-
         let hidden_bits = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
         let exstyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         if exstyle & hidden_bits != hidden_bits {
+            // Someone already repaired the style (or the record is stale): not ours anymore.
             return Attempt::Drop;
         }
         // An iconic window with our hidden style bits is a crash between setting the style
@@ -144,9 +151,20 @@ unsafe fn restore_attempt(lease: &PreviewLeaseSlot) -> Attempt {
             }
         }
 
+        if foreground {
+            // The user took the window over while it was still hidden. Restore visibility
+            // only; moving or minimizing it would fight the user's foreground action.
+            return if set_exstyle_verified(hwnd, lease.original_exstyle as isize) {
+                Attempt::Done
+            } else {
+                Attempt::Retry
+            };
+        }
+
         // Order: minimize/place first (verify IsIconic), then strip the hidden style and
         // verify the read-back. An already-iconic window may come from a partial begin or
         // a previous partially-failed restore; SetWindowPlacement is idempotent there.
+        let original = lease.placement.to_window_placement();
         if SetWindowPlacement(hwnd, &original).is_err() || !wait_until_iconic(hwnd) {
             return Attempt::Retry;
         }
@@ -171,7 +189,7 @@ pub fn drain_preview_leases(store: &mut PreviewLeaseStore, budget: Duration) -> 
             let Some(lease) = store.slots[index].snapshot() else {
                 continue;
             };
-            match unsafe { restore_attempt(&lease) } {
+            match unsafe { restore_attempt(&lease.record()) } {
                 Attempt::Done | Attempt::Drop => {
                     store.slots[index].clear_active();
                     resolved += 1;
@@ -191,14 +209,18 @@ pub fn drain_preview_leases(store: &mut PreviewLeaseStore, budget: Duration) -> 
 mod tests {
     use super::*;
     use crate::LeasePlacement;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GetForegroundWindow, LWA_ALPHA,
-        SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SetForegroundWindow, SetLayeredWindowAttributes,
-        ShowWindow, WINDOW_EX_STYLE, WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+        CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GetForegroundWindow, GetWindowPlacement,
+        LWA_ALPHA, SW_SHOW, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SetForegroundWindow,
+        SetLayeredWindowAttributes, ShowWindow, WINDOW_EX_STYLE, WS_EX_LAYERED,
+        WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
     };
     use windows::core::PCWSTR;
 
     static FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static PERSIST_DIR_SEQ: AtomicU32 = AtomicU32::new(0);
 
     struct Fixture {
         hwnd: HWND,
@@ -340,6 +362,31 @@ mod tests {
             .expect("slot available")
     }
 
+    /// Best-effort foreground acquisition from a background test process.
+    unsafe fn force_foreground(hwnd: HWND) -> bool {
+        unsafe {
+            if GetForegroundWindow() == hwnd {
+                return true;
+            }
+            let foreground = GetForegroundWindow();
+            let foreground_thread = if foreground.0.is_null() {
+                0
+            } else {
+                GetWindowThreadProcessId(foreground, None)
+            };
+            let current_thread = GetCurrentThreadId();
+            let attached = foreground_thread != 0
+                && foreground_thread != current_thread
+                && AttachThreadInput(current_thread, foreground_thread, true).as_bool();
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+            if attached {
+                let _ = AttachThreadInput(current_thread, foreground_thread, false);
+            }
+            GetForegroundWindow() == hwnd
+        }
+    }
+
     #[test]
     fn guard_restores_hidden_fixture_window_and_clears_slot() {
         let _serial = FIXTURE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
@@ -474,7 +521,7 @@ mod tests {
     }
 
     #[test]
-    fn guard_skips_record_when_normal_position_changed() {
+    fn guard_restores_hidden_fixture_even_when_normal_rect_changed() {
         let _serial = FIXTURE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let fixture = Fixture::new("guard moved fixture");
         let state = original_state(&fixture);
@@ -491,8 +538,93 @@ mod tests {
         assert!(store.slots[index].snapshot().is_none());
         unsafe {
             assert!(
+                IsIconic(fixture.hwnd()).as_bool(),
+                "a hidden window whose normal rect drifted must still be restored minimized"
+            );
+            assert_eq!(
+                GetWindowLongPtrW(fixture.hwnd(), GWL_EXSTYLE),
+                state.original_exstyle,
+                "hidden style must be stripped even after normal rect drift"
+            );
+            let mut after = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            GetWindowPlacement(fixture.hwnd(), &mut after).expect("placement after restore");
+            assert_eq!(after.rcNormalPosition.left, placement.normal_position.left);
+            assert_eq!(after.rcNormalPosition.top, placement.normal_position.top);
+        }
+    }
+
+    #[test]
+    fn guard_clears_hidden_style_when_hidden_target_took_foreground() {
+        let _serial = FIXTURE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let fixture = Fixture::new("guard foreground fixture");
+        let state = original_state(&fixture);
+        make_hidden_like_begin(&fixture, &state);
+        let placement = LeasePlacement::from_window_placement(&state.original);
+        let mut store = Box::new(PreviewLeaseStore::default());
+        store.init(std::process::id(), state.start);
+        let index = publish(&state, fixture.hwnd(), &mut store, placement);
+        unsafe {
+            let _ = force_foreground(fixture.hwnd());
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while GetForegroundWindow() != fixture.hwnd() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(
+            unsafe { GetForegroundWindow() },
+            fixture.hwnd(),
+            "fixture must become foreground for this branch"
+        );
+
+        assert_eq!(
+            drain_preview_leases(&mut store, Duration::from_millis(500)),
+            1
+        );
+        assert!(store.slots[index].snapshot().is_none());
+        unsafe {
+            assert!(
                 !IsIconic(fixture.hwnd()).as_bool(),
-                "moved normal rect is no longer our hidden record"
+                "foreground takeover must not minimize the user's active window"
+            );
+            assert_eq!(
+                GetWindowLongPtrW(fixture.hwnd(), GWL_EXSTYLE),
+                state.original_exstyle,
+                "foreground takeover must strip our hidden style"
+            );
+        }
+    }
+
+    #[test]
+    fn guard_drops_record_when_window_no_longer_has_hidden_style() {
+        let _serial = FIXTURE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let fixture = Fixture::new("guard already repaired fixture");
+        let state = original_state(&fixture);
+        make_hidden_like_begin(&fixture, &state);
+        // Simulate the user/app clearing our style before the guard runs: the window is
+        // visible again and no longer ours to move.
+        unsafe {
+            SetWindowLongPtrW(fixture.hwnd(), GWL_EXSTYLE, state.original_exstyle);
+        }
+        let placement = LeasePlacement::from_window_placement(&state.original);
+        let mut store = Box::new(PreviewLeaseStore::default());
+        store.init(std::process::id(), state.start);
+        let index = publish(&state, fixture.hwnd(), &mut store, placement);
+        assert_eq!(
+            drain_preview_leases(&mut store, Duration::from_millis(50)),
+            1
+        );
+        assert!(store.slots[index].snapshot().is_none());
+        unsafe {
+            assert!(
+                !IsIconic(fixture.hwnd()).as_bool(),
+                "a repaired window must not be minimized by a stale record"
+            );
+            assert_eq!(
+                GetWindowLongPtrW(fixture.hwnd(), GWL_EXSTYLE),
+                state.original_exstyle
             );
         }
     }
@@ -553,5 +685,55 @@ mod tests {
             assert!(IsIconic(first.hwnd()).as_bool());
             assert!(!IsIconic(second.hwnd()).as_bool());
         }
+    }
+
+    #[test]
+    fn startup_persisted_record_restores_hidden_fixture_and_removes_file() {
+        let _serial = FIXTURE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let fixture = Fixture::new("persisted recovery fixture");
+        let state = original_state(&fixture);
+        make_hidden_like_begin(&fixture, &state);
+        let placement = LeasePlacement::from_window_placement(&state.original);
+        let dir = std::env::temp_dir().join(format!(
+            "macdesk-persisted-recovery-{}-{}",
+            std::process::id(),
+            PERSIST_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create persisted lease test dir");
+        crate::persist::add_lease(
+            &dir,
+            LeaseRecord {
+                hwnd: fixture.hwnd().0 as usize as u64,
+                pid: state.pid,
+                process_start_time: state.start,
+                placement,
+                original_exstyle: state.original_exstyle as i64,
+            },
+        )
+        .expect("persist record before mutation");
+
+        let summary = crate::persist::recover_persisted_leases(
+            &dir,
+            Duration::from_millis(500),
+        );
+        assert_eq!(summary.restored, 1);
+        assert_eq!(summary.dropped, 0);
+        assert_eq!(summary.pending, 0);
+        assert!(
+            !crate::persist::lease_file(&dir).exists(),
+            "resolved persisted record must be removed"
+        );
+        unsafe {
+            assert!(
+                IsIconic(fixture.hwnd()).as_bool(),
+                "startup recovery must restore the recorded minimized state"
+            );
+            assert_eq!(
+                GetWindowLongPtrW(fixture.hwnd(), GWL_EXSTYLE),
+                state.original_exstyle
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

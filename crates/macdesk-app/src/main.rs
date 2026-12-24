@@ -1015,6 +1015,23 @@ fn run() -> anyhow::Result<()> {
         }));
     }
 
+    // Durable preview-lease sweep: the guard's shared table only survives a single MacDesk
+    // crash. If both processes died together (or power was lost), restore still-matching
+    // windows from the data-directory mirror before any UI/worker can publish a new lease.
+    macdesk_win32::window_preview::set_preview_lease_data_dir(cfg_store.data_dir());
+    let preview_lease_sweep = macdesk_win32::window_preview::recover_persisted_previews();
+    if !preview_lease_sweep.is_empty() {
+        logger.info(
+            "preview",
+            format!(
+                "persisted preview lease sweep: restored={} dropped={} pending={}",
+                preview_lease_sweep.restored,
+                preview_lease_sweep.dropped,
+                preview_lease_sweep.pending
+            ),
+        );
+    }
+
     if cfg_store.data.original.is_none() {
         let orig = snapshot_original_system_state();
         let _ = cfg_store.save_original_once(orig);
